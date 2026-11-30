@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Matrix-Free Implicit Elastic & Cloth Solver with Stiff-GIPC MAS Preconditioner & OGC."""
+
+from .mas_preconditioner import (
+    MASLevelCPU,
+    MASPreconditionerGPU,
+    build_mas_hierarchy_cpu,
+    edges_from_tets,
+    edges_from_tris,
+)
+from .ogc_contact import OGCContactConfig, eval_ogc_cubic_barrier_cpu
+from .solver_elastic_ogc import (
+    ElasticOGCConfig,
+    SolverElasticOGC,
+    build_cloth_hinges_cpu,
+    build_unique_edges_cpu,
+)
+
+__all__ = [
+    "ElasticOGCConfig",
+    "MASLevelCPU",
+    "MASPreconditionerGPU",
+    "OGCContactConfig",
+    "SolverElasticOGC",
+    "build_cloth_hinges_cpu",
+    "build_mas_hierarchy_cpu",
+    "build_unique_edges_cpu",
+    "edges_from_tets",
+    "edges_from_tris",
+    "eval_ogc_cubic_barrier_cpu",
+]

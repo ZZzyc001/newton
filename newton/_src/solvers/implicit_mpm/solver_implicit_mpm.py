@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+
 import math
 import operator
 import re
@@ -66,6 +68,7 @@ from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldPara
 
 __all__ = ["SolverImplicitMPM"]
 
+from .lazy_vdb_cache import LazyVDBCache
 from .implicit_mpm_solver_kernels import (
     EPSILON,
     GIMP_MIN_OVERLAP_FRACTION,
@@ -331,68 +334,6 @@ def _resolve_solver_spec(
     return tuple(resolve_auto(solver_name) for solver_name in solvers)
 
 
-@wp.kernel
-def _p1b_check_particles_in_volume(
-    vol_id: wp.uint64,
-    positions: wp.array[wp.vec3],
-    flags: wp.array[wp.int32],
-    inv_voxel_size: float,
-    max_coord: float,
-    dirty: wp.array[wp.int32],
-):
-    tid = wp.tid()
-    if (flags[tid] & wp.int32(1)) == 0:
-        return
-    p = positions[tid]
-    if not wp.isfinite(p[0]) or not wp.isfinite(p[1]) or not wp.isfinite(p[2]):
-        return
-    if max_coord > 0.0 and (
-        wp.abs(p[0]) > max_coord or wp.abs(p[1]) > max_coord or wp.abs(p[2]) > max_coord
-    ):
-        return
-    # Check particle voxel AND its 8-cell Q1 stencil (+/- 0.5 voxel) so Q1 basis nodes stay inside VDB
-    ijk = wp.volume_world_to_index(vol_id, p)
-    i0 = int(wp.floor(ijk[0]))
-    j0 = int(wp.floor(ijk[1]))
-    k0 = int(wp.floor(ijk[2]))
-    if wp.volume_lookup_index(vol_id, i0, j0, k0) < 0:
-        dirty[0] = 1
-        return
-    # Also check +1 neighbor along each axis to guarantee Q1 nodal support
-    if (
-        wp.volume_lookup_index(vol_id, i0 + 1, j0, k0) < 0
-        or wp.volume_lookup_index(vol_id, i0, j0 + 1, k0) < 0
-        or wp.volume_lookup_index(vol_id, i0, j0, k0 + 1) < 0
-        or wp.volume_lookup_index(vol_id, i0 - 1, j0, k0) < 0
-        or wp.volume_lookup_index(vol_id, i0, j0 - 1, k0) < 0
-        or wp.volume_lookup_index(vol_id, i0, j0, k0 - 1) < 0
-    ):
-        dirty[0] = 1
-
-
-@wp.kernel
-def _p1b_build_bounded_particle_mask(
-    positions: wp.array[wp.vec3],
-    flags: wp.array[wp.int32],
-    max_coord: float,
-    out_mask: wp.array[wp.int32],
-):
-    tid = wp.tid()
-    if (flags[tid] & wp.int32(1)) == 0:
-        out_mask[tid] = 0
-        return
-    p = positions[tid]
-    if not wp.isfinite(p[0]) or not wp.isfinite(p[1]) or not wp.isfinite(p[2]):
-        out_mask[tid] = 0
-        return
-    if max_coord > 0.0 and (
-        wp.abs(p[0]) > max_coord or wp.abs(p[1]) > max_coord or wp.abs(p[2]) > max_coord
-    ):
-        out_mask[tid] = 0
-        return
-    out_mask[tid] = 1
-
-
 class ImplicitMPMScratchpad:
     """Per-step spaces, fields, and temporaries for the implicit MPM solver."""
 
@@ -478,7 +419,6 @@ class ImplicitMPMScratchpad:
         use_pic_strain_basis = strain_basis_str[:3] == "pic"
 
         if vdb_cache_hit and self.domain.geometry is self.grid:
-            # VDB topology is bit-identical to previous step: reuse all grid-based spaces & partitions!
             if use_pic_strain_basis:
                 self._strain_basis = _make_pic_basis_space(pic, strain_basis_str)
                 self._create_strain_function_space(temporary_store, max_cell_count, environment_first)
@@ -1099,6 +1039,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         grid_padding: int = 0
         """Number of empty cells to add around particles when allocating the grid."""
+        lazy_vdb_cache: bool = False
+        """Enable GPU dirty-check lazy NanoVDB topology caching on plain sparse grids."""
+        lazy_vdb_halo: int = 2
+        """Halo padding [voxels] used when :attr:`lazy_vdb_cache` is enabled."""
+        domain_max_coord: float = 0.0
+        """Optional finite coordinate bound [m] filtering escaped particles on plain sparse grids (0 disables)."""
         max_active_cell_count: int = -1
         """Maximum number of active grid cells across all worlds.
 
@@ -1906,22 +1852,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.strain_basis = config.strain_basis
         self.velocity_basis = config.velocity_basis
 
-        import os as _os
         self.grid_padding = config.grid_padding
-        _env_pad = _os.environ.get("NEWTON_MPM_GRID_PADDING")
+        _env_pad = os.environ.get("NEWTON_MPM_GRID_PADDING")
         if _env_pad is not None and _env_pad != "":
             self.grid_padding = int(_env_pad)
-        self._lazy_vdb_enabled = _os.environ.get("NEWTON_MPM_LAZY_VDB", "0") == "1"
-        self._lazy_vdb_halo = int(_os.environ.get("NEWTON_MPM_LAZY_HALO", "2"))
-        self._domain_max_coord = float(_os.environ.get("NEWTON_MPM_DOMAIN_MAX_COORD", "0.0"))
-        self._vdb_cache_hit = False
-        self._vdb_cache_hits = 0
-        self._vdb_cache_misses = 0
-        self._vdb_dirty_dev = None
-        self._vdb_dirty_host = None
-        self._cached_volume = None
-        self._cached_color_indices = None
-        self._cached_color_offsets = None
+        self._vdb_cache = LazyVDBCache(
+            enabled=config.lazy_vdb_cache,
+            halo=config.lazy_vdb_halo,
+            domain_max_coord=config.domain_max_coord,
+        )
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
@@ -3158,18 +3097,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                         point_mask = self._update_grid_point_mask(positions, particle_flags)
-                    elif self._domain_max_coord > 0.0:
-                        if self._grid_point_mask is None or self._grid_point_mask.shape != particle_flags.shape:
-                            self._grid_point_mask = wp.empty(
-                                shape=particle_flags.shape, dtype=wp.int32, device=particle_flags.device
-                            )
-                        wp.launch(
-                            _p1b_build_bounded_particle_mask,
-                            dim=particle_flags.shape[0],
-                            inputs=[positions, particle_flags, self._domain_max_coord, self._grid_point_mask],
-                            device=particle_flags.device,
-                        )
-                        point_mask = self._grid_point_mask
+                    else:
+                        point_mask = self._vdb_cache.build_domain_mask(positions, particle_flags, self._grid_point_mask)
+                        if point_mask is not None:
+                            self._grid_point_mask = point_mask
                     volume = allocate_by_voxels(
                         positions,
                         voxel_size,
@@ -3186,7 +3117,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.check_sparse_grid_rebuild_status()
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
                     else:
-                        self._cached_volume = volume
+                        self._vdb_cache.record_volume(volume)
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
                 # Compute bounds and transfer to host
@@ -3323,7 +3254,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 environment_first=self._separate_worlds,
                 contact_pic=scratch.contact_pic,
                 temporary_store=self.temporary_store,
-                vdb_cache_hit=self._vdb_cache_hit,
+                vdb_cache_hit=self._vdb_cache.hit,
             )
 
             scratch.allocate_temporaries(
@@ -3334,21 +3265,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 temporary_store=self.temporary_store,
             )
 
-            if self.coloring:
-                if (
-                    self._vdb_cache_hit
-                    and self._cached_color_indices is not None
-                    and self._cached_color_offsets is not None
-                    and self._cached_color_indices.shape == scratch.color_indices.shape
-                    and self._cached_color_offsets.shape == scratch.color_offsets.shape
-                ):
-                    wp.copy(scratch.color_indices, self._cached_color_indices)
-                    wp.copy(scratch.color_offsets, self._cached_color_offsets)
-                else:
-                    self._compute_coloring(pic, scratch=scratch)
-                    if self._lazy_vdb_enabled and self.strain_basis[:3] != "pic":
-                        self._cached_color_indices = wp.clone(scratch.color_indices)
-                        self._cached_color_offsets = wp.clone(scratch.color_offsets)
+            if self.coloring and not self._vdb_cache.try_reuse_coloring(
+                scratch.color_indices, scratch.color_offsets
+            ):
+                self._compute_coloring(pic, scratch=scratch)
+                self._vdb_cache.store_coloring(
+                    scratch.color_indices,
+                    scratch.color_offsets,
+                    eligible=(self.strain_basis[:3] != "pic"),
+                )
 
         return scratch
 
@@ -3362,8 +3287,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # The fixed grid and the rebuildable sparse grid both persist across steps: the
         # fixed grid is static, the sparse grid is refreshed in place from the current
         # particles. Plain sparse (no rebuild support) reallocates the grid each step.
-        self._vdb_cache_hit = False
+        sparse_plain = self.grid_type == "sparse" and not self._sparse_rebuildable and not self._separate_worlds
         if self._scratchpad.grid is not None and (self.grid_type == "fixed" or self._sparse_rebuildable):
+            self._vdb_cache.hit = False
             grid = self._scratchpad.grid
             if self._sparse_rebuildable:
                 point_mask = self._update_grid_point_mask(grid_positions, grid_flags)
@@ -3379,66 +3305,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     inputs=[self._grid_status, self._grid_accumulated_status],
                     device=positions.device,
                 )
-        elif (
-            self._lazy_vdb_enabled
-            and self.grid_type == "sparse"
-            and not self._sparse_rebuildable
-            and not self._separate_worlds
-            and self._scratchpad.grid is not None
-            and self._cached_volume is not None
-            and not positions.device.is_capturing
+        elif self._vdb_cache.try_reuse_grid(
+            self._scratchpad.grid, grid_positions, grid_flags, eligible=sparse_plain
         ):
-            if self._vdb_dirty_dev is None:
-                self._vdb_dirty_dev = wp.zeros(1, dtype=wp.int32, device=positions.device)
-                self._vdb_dirty_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=positions.device.is_cuda)
-            self._vdb_dirty_dev.zero_()
-            wp.launch(
-                _p1b_check_particles_in_volume,
-                dim=grid_positions.shape[0],
-                inputs=[
-                    self._cached_volume.id,
-                    grid_positions,
-                    grid_flags,
-                    1.0 / self._mpm_model.voxel_size,
-                    self._domain_max_coord,
-                    self._vdb_dirty_dev,
-                ],
-                device=positions.device,
-            )
-            wp.copy(self._vdb_dirty_host, self._vdb_dirty_dev)
-            wp.synchronize_stream()
-            if int(self._vdb_dirty_host.numpy()[0]) == 0:
-                grid = self._scratchpad.grid
-                self._vdb_cache_hit = True
-                self._vdb_cache_hits += 1
-            else:
-                self._vdb_cache_misses += 1
-                self._cached_color_indices = None
-                self._cached_color_offsets = None
-                eff_pad = max(self.grid_padding, self._lazy_vdb_halo)
-                grid = self._allocate_grid(
-                    grid_positions,
-                    grid_flags,
-                    voxel_size=self._mpm_model.voxel_size,
-                    temporary_store=self.temporary_store,
-                    padding_voxels=eff_pad,
-                    point_environment=grid_environment,
-                    particle_range_scale=point_stride,
-                )
+            grid = self._scratchpad.grid
         else:
-            eff_pad = max(self.grid_padding, self._lazy_vdb_halo) if (
-                self._lazy_vdb_enabled and self.grid_type == "sparse" and not self._sparse_rebuildable and not self._separate_worlds
-            ) else self.grid_padding
-            if self._lazy_vdb_enabled:
-                self._vdb_cache_misses += 1
-                self._cached_color_indices = None
-                self._cached_color_offsets = None
             grid = self._allocate_grid(
                 grid_positions,
                 grid_flags,
                 voxel_size=self._mpm_model.voxel_size,
                 temporary_store=self.temporary_store,
-                padding_voxels=eff_pad,
+                padding_voxels=self._vdb_cache.effective_padding(self.grid_padding, sparse_plain=sparse_plain),
                 point_environment=grid_environment,
                 particle_range_scale=point_stride,
             )

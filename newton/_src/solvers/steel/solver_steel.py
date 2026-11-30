@@ -6809,8 +6809,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 torsion_links=self._mfgs_torsion_links,
             )
             # CUDA static __shared__ limit is 48 KiB (49152 B); fall back to global-memory portable kernel
-            # above 45056 B to prevent NVRTC error 6 on large single-world scenes (N >= 500 bodies).
-            self._use_global_mf_gs_fallback = (not model.device.is_cuda) or (_mfgs_static_bytes > 45056)
+            # above _COLORED_STAGING_BYTES (44 KiB) to prevent NVRTC error 6 on large scenes (N >= 500 bodies).
+            self._use_global_mf_gs_fallback = (not model.device.is_cuda) or (
+                _mfgs_static_bytes > _COLORED_STAGING_BYTES
+            )
             if self._use_global_mf_gs_fallback:
                 # Global-memory fallback: _launch_mf_gs_phase runs the portable twin without static __shared__.
                 self._pack_mf_meta_kernel = None

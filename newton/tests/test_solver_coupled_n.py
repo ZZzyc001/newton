@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "newton" / "_src" / "solvers" / "coupled"))
-from solver_coupled_n import MultiRateConfig, update_multirate_factor
+from multirate_scheduler import MultiRateConfig, MultiRateScheduler, update_multirate_factor
 
 
 class TestSolverCoupledNLocal(unittest.TestCase):
@@ -94,6 +94,14 @@ class TestSolverCoupledNLocal(unittest.TestCase):
             dL_rigid = sum(T_macro * h for _ in range(M))
             self.assertLess(np.linalg.norm(dP_rigid - J_lin_total), 1e-12)
             self.assertLess(np.linalg.norm(dL_rigid - J_ang_total), 1e-12)
+
+    def test_scheduler_slow_domain_stride(self):
+        """MultiRateScheduler runs slow domain once every mpm_stride steps."""
+        sched = MultiRateScheduler(MultiRateConfig(initial_substeps=1, mpm_stride=2, dynamic_multirate=False))
+        flags = [sched.should_run_slow_domain()[0] for _ in range(6)]
+        self.assertEqual(flags, [True, False, True, False, True, False])
+        sched.reset()
+        self.assertEqual(sched.should_run_slow_domain(), (True, 2))
 
 
 if __name__ == "__main__":

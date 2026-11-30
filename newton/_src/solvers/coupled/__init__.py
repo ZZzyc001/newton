@@ -10,12 +10,24 @@ from .interface import CouplingInterface
 from .model_view import ModelView
 from .solver_coupled import SolverCoupled
 from .solver_coupled_admm import SolverCoupledADMM
+from .solver_coupled_n import (
+    CouplingInterfaceV2,
+    CouplingTelemetry,
+    MultiRateConfig,
+    SolverCoupledN,
+    update_multirate_factor,
+)
 from .solver_coupled_proxy import SolverCoupledProxy
 
 __all__ = [
     "CouplingInterface",
+    "CouplingInterfaceV2",
+    "CouplingTelemetry",
     "ModelView",
+    "MultiRateConfig",
     "SolverCoupled",
     "SolverCoupledADMM",
+    "SolverCoupledN",
     "SolverCoupledProxy",
+    "update_multirate_factor",
 ]

@@ -18,6 +18,12 @@ from typing import Any
 
 import numpy as np
 
+from .hex8_sri import (
+    build_hex_box_cpu,
+    edges_from_hexes,
+    get_hex8_sri_kernels,
+    precompute_hex8_sri_shape_grads_cpu,
+)
 from .mas_preconditioner import (
     MASPreconditionerGPU,
     build_mas_hierarchy_cpu,
@@ -38,6 +44,7 @@ class ElasticOGCConfig:
     max_mas_levels: int = 6
     mas_reg_eps: float = 1.0e-7
     use_rbm_coarse: bool = True  # 6-DOF Rigid-Body-Mode coarse correction (eliminates bending locking)
+    use_cuda_graph: bool = False  # Capture fixed-iteration PCG loop into a CUDA Graph (zero host syncs)
     quasi_static: bool = False
     ogc: OGCContactConfig | None = None
 
@@ -476,6 +483,39 @@ def _get_elastic_kernels():
         p[i] = z[i] + beta * p[i]
 
     @wp.kernel
+    def pcg_gpu_alpha_update_kernel(
+        dx: wp.array[wp.vec3],
+        r: wp.array[wp.vec3],
+        p: wp.array[wp.vec3],
+        Ap: wp.array[wp.vec3],
+        rz_old: wp.array[float],
+        pAp: wp.array[float],
+    ):
+        i = wp.tid()
+        denom = pAp[0]
+        alpha = (rz_old[0] / denom) if denom > 1.0e-24 else 0.0
+        dx[i] = dx[i] + alpha * p[i]
+        r[i] = r[i] - alpha * Ap[i]
+
+    @wp.kernel
+    def pcg_gpu_beta_update_kernel(
+        p: wp.array[wp.vec3],
+        z: wp.array[wp.vec3],
+        rz_old: wp.array[float],
+        rz_new: wp.array[float],
+    ):
+        i = wp.tid()
+        denom = rz_old[0]
+        beta = (rz_new[0] / denom) if denom > 1.0e-24 else 0.0
+        p[i] = z[i] + beta * p[i]
+
+    @wp.kernel
+    def pcg_gpu_swap_rz_kernel(rz_old: wp.array[float], rz_new: wp.array[float]):
+        tid = wp.tid()
+        if tid == 0:
+            rz_old[0] = rz_new[0]
+
+    @wp.kernel
     def update_vel_bdf1_kernel(
         x: wp.array[wp.vec3],
         x_prev: wp.array[wp.vec3],
@@ -503,6 +543,9 @@ def _get_elastic_kernels():
         "dot": vec3_dot_kernel,
         "axpy": axpy_vec3_kernel,
         "pcg_p": pcg_update_p_kernel,
+        "pcg_gpu_alpha": pcg_gpu_alpha_update_kernel,
+        "pcg_gpu_beta": pcg_gpu_beta_update_kernel,
+        "pcg_gpu_swap": pcg_gpu_swap_rz_kernel,
         "vel_bdf1": update_vel_bdf1_kernel,
     }
     return _ELASTIC_KERNELS
@@ -522,6 +565,7 @@ class SolverElasticOGC:
         verts0: np.ndarray,
         *,
         tets: np.ndarray | None = None,
+        hexes: np.ndarray | None = None,
         tris: np.ndarray | None = None,
         pinned: np.ndarray | None = None,
         mass: np.ndarray | None = None,
@@ -543,8 +587,10 @@ class SolverElasticOGC:
         self.ogc_cfg = self.config.ogc or OGCContactConfig()
         self.ek = _get_elastic_kernels()
         self.ok = get_ogc_kernels()
+        self.hk = get_hex8_sri_kernels()
 
         v0 = np.asarray(verts0, dtype=np.float32)
+        self.x0_wp = wp.array(v0, dtype=wp.vec3, device=device)
         self.num_verts = len(v0)
         self.mu = float(youngs_modulus) / (2.0 * (1.0 + float(poissons_ratio)))
         self.lam = (
@@ -590,6 +636,28 @@ class SolverElasticOGC:
                 for k in range(4):
                     mass_np[t_np[e_i, k]] += mv
             all_edges.append(edges_from_tets(t_np))
+
+        self.num_hexes = 0
+        self.hexes_wp = None
+        self.B_gauss_wp = None
+        self.w_gauss_wp = None
+        self.B_center_wp = None
+        self.vol_hex_wp = None
+
+        if hexes is not None and len(hexes) > 0:
+            h_np = np.asarray(hexes, dtype=np.int32).reshape(-1, 8)
+            self.num_hexes = len(h_np)
+            Bg, wg, Bc, vh = precompute_hex8_sri_shape_grads_cpu(v0, h_np)
+            self.hexes_wp = wp.array(h_np, dtype=int, device=device)
+            self.B_gauss_wp = wp.array(Bg, dtype=float, device=device)
+            self.w_gauss_wp = wp.array(wg, dtype=float, device=device)
+            self.B_center_wp = wp.array(Bc, dtype=float, device=device)
+            self.vol_hex_wp = wp.array(vh, dtype=float, device=device)
+            for e_i in range(self.num_hexes):
+                mv = 0.125 * float(density) * float(vh[e_i])
+                for k in range(8):
+                    mass_np[h_np[e_i, k]] += mv
+            all_edges.append(edges_from_hexes(h_np))
 
         self.num_edges = 0
         self.edges_wp = None
@@ -649,6 +717,10 @@ class SolverElasticOGC:
         self._p = wp.zeros(self.num_verts, dtype=wp.vec3, device=device)
         self._Ap = wp.zeros(self.num_verts, dtype=wp.vec3, device=device)
         self._dot_buf = wp.zeros(1, dtype=float, device=device)
+        self._rz_old_buf = wp.zeros(1, dtype=float, device=device)
+        self._pAp_buf = wp.zeros(1, dtype=float, device=device)
+        self._rz_new_buf = wp.zeros(1, dtype=float, device=device)
+        self._pcg_graph_cache: dict[tuple[float, int], Any] = {}
         self._hotspot_buf = wp.zeros(1, dtype=float, device=device)
 
         # Build 6-DOF Rigid-Body-Mode (translation + rotation) coarse basis from MAS clusters
@@ -719,6 +791,33 @@ class SolverElasticOGC:
                         self.pinned_wp,
                         self.mu,
                         self.lam,
+                        self.mas.fine_to_cluster_wp[lv],
+                        self.mas.fine_to_slot_wp[lv],
+                        self.mas.block_dims[lv],
+                        self.mas.blocks_wp[lv],
+                    ],
+                    device=self.device,
+                )
+
+        if self.num_hexes > 0:
+            wp.launch(
+                self.hk["grad"],
+                dim=self.num_hexes,
+                inputs=[
+                    self.x_wp, self.x0_wp, self.hexes_wp,
+                    self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
+                    self.mu, self.lam, self._grad,
+                ],
+                device=self.device,
+            )
+            for lv in range(self.mas.num_levels):
+                wp.launch(
+                    self.hk["mas"],
+                    dim=(self.num_hexes, 8, 8),
+                    inputs=[
+                        self.hexes_wp,
+                        self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
+                        self.pinned_wp, self.mu, self.lam,
                         self.mas.fine_to_cluster_wp[lv],
                         self.mas.fine_to_slot_wp[lv],
                         self.mas.block_dims[lv],
@@ -839,6 +938,17 @@ class SolverElasticOGC:
                 inputs=[self.x_wp, v_in, self.tets_wp, self.Dm_inv_wp, self.rest_vol_wp, self.mu, self.lam, v_out],
                 device=self.device,
             )
+        if self.num_hexes > 0:
+            wp.launch(
+                self.hk["matvec"],
+                dim=self.num_hexes,
+                inputs=[
+                    v_in, self.hexes_wp,
+                    self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
+                    self.mu, self.lam, v_out,
+                ],
+                device=self.device,
+            )
         if self.num_edges > 0:
             wp.launch(
                 self.ek["stretch_matvec"],
@@ -878,6 +988,53 @@ class SolverElasticOGC:
         wp.launch(self.ek["dot"], dim=self.num_verts, inputs=[a, b, self._dot_buf], device=self.device)
         return float(self._dot_buf.numpy()[0])
 
+    def _solve_pcg_gpu_graph(self, inv_h2: float) -> int:
+        """Execute fixed-iteration MAS-PCG inside a cached CUDA Graph (zero host syncs)."""
+        import warp as wp
+
+        key = (round(float(inv_h2), 8), int(self.config.pcg_iters))
+        graph = self._pcg_graph_cache.get(key)
+        if graph is None:
+            def _record_body() -> None:
+                self._dx.zero_()
+                self._r.zero_()
+                wp.launch(self.ek["axpy"], dim=self.num_verts, inputs=[self._r, self._grad, -1.0], device=self.device)
+                self._apply_precond(self._r, self._z)
+                wp.copy(self._p, self._z)
+                self._rz_old_buf.zero_()
+                wp.launch(self.ek["dot"], dim=self.num_verts, inputs=[self._r, self._z, self._rz_old_buf], device=self.device)
+                for _ in range(self.config.pcg_iters):
+                    self._matvec(self._p, self._Ap, inv_h2)
+                    self._pAp_buf.zero_()
+                    wp.launch(self.ek["dot"], dim=self.num_verts, inputs=[self._p, self._Ap, self._pAp_buf], device=self.device)
+                    wp.launch(
+                        self.ek["pcg_gpu_alpha"],
+                        dim=self.num_verts,
+                        inputs=[self._dx, self._r, self._p, self._Ap, self._rz_old_buf, self._pAp_buf],
+                        device=self.device,
+                    )
+                    self._apply_precond(self._r, self._z)
+                    self._rz_new_buf.zero_()
+                    wp.launch(self.ek["dot"], dim=self.num_verts, inputs=[self._r, self._z, self._rz_new_buf], device=self.device)
+                    wp.launch(
+                        self.ek["pcg_gpu_beta"],
+                        dim=self.num_verts,
+                        inputs=[self._p, self._z, self._rz_old_buf, self._rz_new_buf],
+                        device=self.device,
+                    )
+                    wp.launch(self.ek["pcg_gpu_swap"], dim=1, inputs=[self._rz_old_buf, self._rz_new_buf], device=self.device)
+
+            # Warmup once before capture so all kernels are JIT-compiled
+            _record_body()
+            with wp.ScopedCapture(device=self.device) as capture:
+                _record_body()
+            graph = capture.graph
+            self._pcg_graph_cache[key] = graph
+            return int(self.config.pcg_iters)
+
+        wp.capture_launch(graph)
+        return int(self.config.pcg_iters)
+
     def step_arrays(self, dt: float, f_ext_np: np.ndarray | None = None) -> dict[str, float]:
         """Advance internal positions/velocities by ``dt`` via Newton-PCG with MAS + OGC."""
         import warp as wp
@@ -894,9 +1051,24 @@ class SolverElasticOGC:
         self._hotspot_buf.zero_()
         total_pcg_iters = 0
         final_grad_norm = 0.0
+        use_graph = (
+            self.config.use_cuda_graph
+            and wp.get_device(self.device).is_cuda
+            and (not self.config.use_rbm_coarse)
+        )
 
         for _nit in range(self.config.newton_iters):
             self._assemble_grad_and_mas(inv_h2)
+            if use_graph:
+                total_pcg_iters += self._solve_pcg_gpu_graph(inv_h2)
+                wp.launch(
+                    self.ok["clamped_update"],
+                    dim=self.num_verts,
+                    inputs=[self.x_wp, self._dx, self.pinned_wp, self._safety_r, 1.0, self._hotspot_buf],
+                    device=self.device,
+                )
+                continue
+
             g_norm2 = self._dot(self._grad, self._grad)
             final_grad_norm = float(np.sqrt(max(0.0, g_norm2)))
             if g_norm2 < 1.0e-14:
@@ -951,6 +1123,134 @@ class SolverElasticOGC:
             "final_grad_norm": final_grad_norm,
             "hotspot_ratio": float(self._hotspot_buf.numpy()[0]),
         }
+
+    def step_coupled_implicit_spring_pan(
+        self,
+        dt: float,
+        f_ext_np: np.ndarray,
+        *,
+        pan_z: float,
+        pan_vz: float,
+        pan_mass: float,
+        pan_anchor_z: float,
+        spring_k: float,
+        spring_c: float,
+        gravity: float = 9.81,
+        coupled_iters: int = 4,
+    ) -> tuple[float, float, float]:
+        """Implicitly coupled rigid-spring pan + OGC soft body step (exact Newton Schur update).
+
+        Unconditionally stable for arbitrary OGC barrier stiffness and mass ratios (solves M4-09).
+        Returns ``(new_pan_z, new_pan_vz, max_penetration_m)``.
+        """
+        import warp as wp
+
+        self.f_ext_wp.assign(np.asarray(f_ext_np, dtype=np.float32))
+        h = float(dt)
+        inv_h2 = 1.0 / (h * h)
+        z_p_prev = float(pan_z)
+        z_p_tilde = z_p_prev + h * float(pan_vz)
+        z_p = z_p_tilde
+
+        wp.copy(self.x_prev_wp, self.x_wp)
+        wp.copy(self.x_tilde_wp, self.x_wp)
+        wp.launch(self.ek["axpy"], dim=self.num_verts, inputs=[self.x_tilde_wp, self.vel_wp, h], device=self.device)
+
+        d_hat = float(self.ogc_cfg.d_hat)
+        k_ogc = float(self.ogc_cfg.stiffness)
+
+        for _cit in range(coupled_iters):
+            # 1. Soft body implicit Newton-PCG step against current pan height z_p
+            self.ogc_cfg.floor_z = z_p
+            self._assemble_grad_and_mas(inv_h2)
+            self._dx.zero_()
+            self._r.zero_()
+            wp.launch(self.ek["axpy"], dim=self.num_verts, inputs=[self._r, self._grad, -1.0], device=self.device)
+            self._apply_precond(self._r, self._z)
+            wp.copy(self._p, self._z)
+            rz_old = self._dot(self._r, self._z)
+            if rz_old >= 1.0e-20:
+                tol_sq = (self.config.pcg_rel_tol ** 2) * max(1.0e-12, rz_old)
+                for _kit in range(self.config.pcg_iters):
+                    self._matvec(self._p, self._Ap, inv_h2)
+                    pAp = self._dot(self._p, self._Ap)
+                    if pAp <= 1.0e-24:
+                        break
+                    alpha = rz_old / pAp
+                    wp.launch(self.ek["axpy"], dim=self.num_verts, inputs=[self._dx, self._p, alpha], device=self.device)
+                    wp.launch(self.ek["axpy"], dim=self.num_verts, inputs=[self._r, self._Ap, -alpha], device=self.device)
+                    self._apply_precond(self._r, self._z)
+                    rz_new = self._dot(self._r, self._z)
+                    if rz_new <= tol_sq:
+                        break
+                    wp.launch(self.ek["pcg_p"], dim=self.num_verts, inputs=[self._p, self._z, rz_new / rz_old], device=self.device)
+                    rz_old = rz_new
+            wp.launch(
+                self.ok["clamped_update"],
+                dim=self.num_verts,
+                inputs=[self.x_wp, self._dx, self.pinned_wp, self._safety_r, 1.0, self._hotspot_buf],
+                device=self.device,
+            )
+
+            # 2. Exact 2x2 monolithic Schur complement for coupled (soft_z_shift, pan_z)
+            # Eliminates Gauss-Seidel stalling when k_ogc >> spring_k (exact weight balance!)
+            x_np = self.x_wp.numpy()
+            x_tilde_np = self.x_tilde_wp.numpy()
+            f_ext_z = np.asarray(f_ext_np, dtype=np.float64)[:, 2]
+            m_soft_np = self.mass_np.astype(np.float64)
+            M_s = float(np.sum(m_soft_np))
+            d = x_np[:, 2].astype(np.float64) - z_p
+            mask = d < d_hat
+            if np.any(mask):
+                s = np.maximum(0.0, (d_hat - d[mask]) / d_hat)
+                # dE_b/dz_p = +k_ogc * s^2 (pushes pan DOWN), dE_b/dx_z = -k_ogc * s^2 (pushes soft UP)
+                g_ogc_pan = float(np.sum(k_ogc * (s ** 2)))
+                h_ogc = float(np.sum((2.0 * k_ogc / d_hat) * s))
+            else:
+                g_ogc_pan = 0.0
+                h_ogc = 0.0
+
+            g_soft_z = float(np.sum(m_soft_np * inv_h2 * (x_np[:, 2] - x_tilde_np[:, 2]) - f_ext_z)) - g_ogc_pan
+            g_pan = (
+                pan_mass * inv_h2 * (z_p - z_p_tilde)
+                + spring_k * (z_p - pan_anchor_z)
+                + (spring_c / h) * (z_p - z_p_prev)
+                + pan_mass * gravity
+                + g_ogc_pan
+            )
+            a11 = M_s * inv_h2 + h_ogc
+            a22 = pan_mass * inv_h2 + spring_k + (spring_c / h) + h_ogc
+            a12 = -h_ogc
+            det = max(1.0e-12, a11 * a22 - a12 * a12)
+            dz_s = (-a22 * g_soft_z + a12 * g_pan) / det
+            dz_p = (a12 * g_soft_z - a11 * g_pan) / det
+
+            # Only clamp RELATIVE closing motion (dz_p - dz_s) to preserve d > 0 (never clamp co-motion!)
+            min_d = float(np.min(d)) if len(d) > 0 else 1.0
+            rel_close = dz_p - dz_s
+            max_close = 0.45 * max(min_d, 1.0e-5)
+            if rel_close > max_close:
+                scale = max_close / rel_close
+                mid = 0.5 * (dz_s + dz_p)
+                half_rel = 0.5 * max_close
+                dz_s = mid - half_rel
+                dz_p = mid + half_rel
+
+            if abs(dz_s) > 0.0:
+                x_np[:, 2] += float(dz_s)
+                self.x_wp.assign(x_np.astype(np.float32))
+            z_p += float(dz_p)
+
+        wp.launch(
+            self.ek["vel_bdf1"],
+            dim=self.num_verts,
+            inputs=[self.x_wp, self.x_prev_wp, self.pinned_wp, 1.0 / h, self.vel_wp],
+            device=self.device,
+        )
+        new_pan_vz = (z_p - z_p_prev) / h
+        x_np = self.x_wp.numpy()
+        max_pen = float(max(0.0, -(x_np[:, 2] - z_p).min()))
+        return z_p, new_pan_vz, max_pen
 
     def step_domain(
         self,

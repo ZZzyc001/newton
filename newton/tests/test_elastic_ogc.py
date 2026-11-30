@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "newton" / "_src" / "solvers"))
+from elastic_ogc.hex8_sri import build_hex_box_cpu, precompute_hex8_sri_shape_grads_cpu
 from elastic_ogc.mas_preconditioner import build_mas_hierarchy_cpu
 from elastic_ogc.ogc_contact import eval_ogc_cubic_barrier_cpu
 from elastic_ogc.solver_elastic_ogc import build_cloth_hinges_cpu
@@ -71,6 +72,14 @@ class TestElasticOGCLocal(unittest.TestCase):
         self.assertEqual(len(hinges), 1)
         q = sum(weights[0, a] * verts[hinges[0, a]] for a in range(4))
         self.assertLess(np.linalg.norm(q), 1.0e-5)
+
+    def test_hex8_sri_partition_of_unity_and_volume(self):
+        v, h = build_hex_box_cpu(4, 2, 2, 0.8, 0.2, 0.2)
+        Bg, wg, Bc, vh = precompute_hex8_sri_shape_grads_cpu(v, h)
+        self.assertAlmostEqual(float(vh.sum()), 0.8 * 0.2 * 0.2, places=6)
+        # Sum of shape gradients across 8 nodes must be identically zero (rigid translation invariance)
+        self.assertLess(float(np.max(np.abs(Bc.sum(axis=1)))), 1.0e-6)
+        self.assertLess(float(np.max(np.abs(Bg.sum(axis=2)))), 1.0e-6)
 
 
 if __name__ == "__main__":

@@ -6692,6 +6692,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._cpu_mf_meta_rhs = None
         self._cpu_mf_gs_v = None
         self._mf_gs_row_phases = False
+        self._use_global_mf_gs_fallback = not model.device.is_cuda
         self._pgs_solve_mf_gs_kernel = None
         self._mfgs_pair_cache = False
         self._mfgs_torsion_links = False
@@ -6797,8 +6798,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 else (1, 1)
             )
             self._momentum_scratch = wp.zeros(momentum_shape, dtype=float, device=model.device)
-            if not model.device.is_cuda:
-                # CPU fallback: _launch_mf_gs_phase runs the world-serial twin of the native kernel.
+            _mfgs_static_bytes = _mfgs_block_shared_bytes(
+                self._articulation_constraint_max,
+                mf_rows,
+                self._max_world_dofs,
+                shared_metadata=shared_metadata,
+                has_drive_rows=self._has_drive_rows,
+                fuse_vel_limits=self._velocity_limits_fused,
+                pair_cache=self._mfgs_pair_cache,
+                torsion_links=self._mfgs_torsion_links,
+            )
+            # CUDA static __shared__ limit is 48 KiB (49152 B); fall back to global-memory portable kernel
+            # above 45056 B to prevent NVRTC error 6 on large single-world scenes (N >= 500 bodies).
+            self._use_global_mf_gs_fallback = (not model.device.is_cuda) or (_mfgs_static_bytes > 45056)
+            if self._use_global_mf_gs_fallback:
+                # Global-memory fallback: _launch_mf_gs_phase runs the portable twin without static __shared__.
+                self._pack_mf_meta_kernel = None
                 self._pgs_solve_mf_gs_kernels = {}
                 self._pgs_solve_mf_gs_kernel = pgs_solve_mf_gs_cpu
                 self._cpu_mf_gs_v = wp.zeros(
@@ -6818,7 +6833,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 }
             else:
                 self._pgs_solve_mf_gs_kernels = {0: self._pgs_solve_mf_gs_kernel_for_phase()}
-            if model.device.is_cuda:
+            if model.device.is_cuda and not self._use_global_mf_gs_fallback:
                 self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
             self._init_local_solve_kernels(device_arch, mf_rows)
 
@@ -12520,7 +12535,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_offset: int = 0,
     ) -> None:
         """Run matrix-free sweeps restricted to the row families of ``row_phase`` (0 for all)."""
-        if not self.model.device.is_cuda:
+        if self._use_global_mf_gs_fallback:
             self._launch_cpu_mf_gs_phase(
                 row_phase if self._mf_gs_row_phases else 0,
                 iterations,

@@ -47,6 +47,14 @@ from .contact_torsion import (
     validate_torsion_step,
 )
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
+from .parallel_global_pgs import (
+    apply_dv_to_v_scratch_kernel,
+    count_mf_body_degree_kernel,
+    flush_scratch_to_v_out_kernel,
+    pgs_mf_parallel_contact_pass_kernel,
+    pgs_mf_parallel_friction_pass_kernel,
+    stage_v_out_to_scratch_kernel,
+)
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .kernels import (
@@ -6821,6 +6829,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._cpu_mf_gs_v = wp.zeros(
                     (self._world_count, self._max_world_dofs), dtype=float, device=model.device
                 )
+                self._cpu_mf_gs_dv = wp.zeros(
+                    (self._world_count, self._max_world_dofs), dtype=float, device=model.device
+                )
+                self._mf_body_degree = wp.zeros(
+                    (self._world_count, max(1, (self._max_world_dofs + 5) // 6)),
+                    dtype=int,
+                    device=model.device,
+                )
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
@@ -12579,6 +12595,115 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def _launch_parallel_global_mf_pgs(
+        self,
+        iterations: int,
+        *,
+        regularize: bool,
+        friction_start_iteration: int,
+        iteration_offset: int,
+    ) -> None:
+        """GPU degree-weighted parallel global-memory PGS for large free-body worlds (N >= 500)."""
+        dev = self.model.device
+        wc = self._world_count
+        dofs = self._max_world_dofs
+        max_mf = self._mf_impulses.shape[1]
+        if dofs <= 0 or max_mf <= 0:
+            return
+
+        wp.launch(
+            stage_v_out_to_scratch_kernel,
+            dim=(wc, dofs),
+            inputs=[self._world_dof_indices, self._v_out, self._cpu_mf_gs_v, self._cpu_mf_gs_dv],
+            device=dev,
+        )
+        self._mf_body_degree.zero_()
+        wp.launch(
+            count_mf_body_degree_kernel,
+            dim=(wc, max_mf),
+            inputs=[
+                self._mf_contact_rows_end,
+                self._mf_constraint_count,
+                self._mf_row_type,
+                self._mf_dof_a,
+                self._mf_dof_b,
+                self._mf_body_degree,
+            ],
+            device=dev,
+        )
+        for it in range(int(iterations)):
+            global_iter = int(iteration_offset) + it
+            wp.launch(
+                pgs_mf_parallel_contact_pass_kernel,
+                dim=(wc, max_mf),
+                inputs=[
+                    self._mf_contact_rows_end,
+                    self._mf_constraint_count,
+                    self._mf_row_type,
+                    self._mf_dof_a,
+                    self._mf_dof_b,
+                    self._mf_eff_mass_inv,
+                    self._cpu_mf_meta_rhs,
+                    self._mf_J_a,
+                    self._mf_J_b,
+                    self._mf_MiJt_a,
+                    self._mf_MiJt_b,
+                    self._mf_row_w,
+                    self._mf_body_degree,
+                    self._relaxation,
+                    int(regularize),
+                    self._cpu_mf_gs_v,
+                    self._mf_impulses,
+                    self._cpu_mf_gs_dv,
+                ],
+                device=dev,
+            )
+            wp.launch(
+                apply_dv_to_v_scratch_kernel,
+                dim=(wc, dofs),
+                inputs=[self._cpu_mf_gs_v, self._cpu_mf_gs_dv],
+                device=dev,
+            )
+            wp.launch(
+                pgs_mf_parallel_friction_pass_kernel,
+                dim=(wc, max_mf),
+                inputs=[
+                    self._mf_contact_rows_end,
+                    self._mf_constraint_count,
+                    self._mf_row_type,
+                    self._mf_row_parent,
+                    self._mf_row_mu,
+                    self._mf_dof_a,
+                    self._mf_dof_b,
+                    self._mf_eff_mass_inv,
+                    self._cpu_mf_meta_rhs,
+                    self._mf_J_a,
+                    self._mf_J_b,
+                    self._mf_MiJt_a,
+                    self._mf_MiJt_b,
+                    self._mf_body_degree,
+                    self._relaxation,
+                    int(global_iter >= int(friction_start_iteration)),
+                    self._cpu_mf_gs_v,
+                    self._mf_impulses,
+                    self._cpu_mf_gs_dv,
+                ],
+                device=dev,
+            )
+            wp.launch(
+                apply_dv_to_v_scratch_kernel,
+                dim=(wc, dofs),
+                inputs=[self._cpu_mf_gs_v, self._cpu_mf_gs_dv],
+                device=dev,
+            )
+
+        wp.launch(
+            flush_scratch_to_v_out_kernel,
+            dim=(wc, dofs),
+            inputs=[self._world_dof_indices, self._cpu_mf_gs_v, self._v_out],
+            device=dev,
+        )
+
     def _launch_cpu_mf_gs_phase(
         self,
         row_phase: int,
@@ -12590,7 +12715,20 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_start_iteration: int,
         iteration_offset: int,
     ) -> None:
-        """CPU fallback: run the world-serial twin of the native fused matrix-free sweep."""
+        """CPU / global-memory fallback: runs GPU parallel PGS on large free-body CUDA worlds."""
+        if (
+            self.model.device.is_cuda
+            and self._impulses.shape[1] == 0
+            and int(row_phase) in (0, 1, 4)
+            and self._mf_impulses.shape[1] > 0
+        ):
+            self._launch_parallel_global_mf_pgs(
+                iterations,
+                regularize=regularize,
+                friction_start_iteration=friction_start_iteration,
+                iteration_offset=iteration_offset,
+            )
+            return
         wp.launch(
             pgs_solve_mf_gs_cpu,
             dim=self._world_count,

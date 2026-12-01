@@ -1045,6 +1045,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Halo padding [voxels] used when :attr:`lazy_vdb_cache` is enabled."""
         domain_max_coord: float = 0.0
         """Optional finite coordinate bound [m] filtering escaped particles on plain sparse grids (0 disables)."""
+        use_colored_p2g: bool = False
+        """Enable deterministic conflict-free 8-color Block-Gather P2G acceleration."""
         max_active_cell_count: int = -1
         """Maximum number of active grid cells across all worlds.
 
@@ -1861,6 +1863,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             halo=config.lazy_vdb_halo,
             domain_max_coord=config.domain_max_coord,
         )
+        self._analytic_seal: Any | None = None
+        self.use_colored_p2g = bool(config.use_colored_p2g)
+        self._colored_p2g: Any | None = None
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
@@ -1946,6 +1951,35 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             self._scratchpad.velocity_nodes_per_element
             if self.strain_basis != "Q1" and self.velocity_basis == "Q1"
             else -1
+        )
+
+    def set_analytic_seal(self, seal_config: Any | None) -> None:
+        """Attach (or clear) a zero-sync GPU analytic vessel/piston SDF particle seal."""
+        if seal_config is None:
+            self._analytic_seal = None
+        else:
+            from .analytic_sdf_seal import AnalyticSDFSealGPU
+
+            self._analytic_seal = AnalyticSDFSealGPU(seal_config, device=self.model.device)
+
+    def colored_p2g_scatter(
+        self,
+        particle_q: wp.array,
+        particle_qd: wp.array,
+        particle_mass: wp.array,
+        grid_origin: tuple[float, float, float],
+        grid_dims: tuple[int, int, int],
+    ) -> tuple[wp.array, wp.array]:
+        """Run deterministic conflict-free 8-color Block-Gather P2G on the solver's voxel size."""
+        from .p2g_colored import ColoredBlockGatherP2G
+
+        if self._colored_p2g is None:
+            self._colored_p2g = ColoredBlockGatherP2G(
+                voxel_size=float(self._mpm_model.voxel_size),
+                device=self.model.device,
+            )
+        return self._colored_p2g.scatter_q1(
+            particle_q, particle_qd, particle_mass, grid_origin=grid_origin, grid_dims=grid_dims
         )
 
     def setup_collider(
@@ -3667,6 +3701,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # Update and advect particles
         self._update_particles(state_in, state_out, dt, pic, scratch)
+
+        # Optional analytic thin-wall vessel / moving-piston SDF seal (e.g., sub-voxel piston gaps)
+        if self._analytic_seal is not None:
+            self._analytic_seal.project(state_in, state_out, self.model, dt)
 
         # Save data for next step or further processing
         self._save_data(state_in, scratch, last_step_data, state_out)

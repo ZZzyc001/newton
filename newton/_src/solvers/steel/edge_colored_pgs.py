@@ -137,6 +137,14 @@ def get_edge_colored_pgs_kernels():
     from .friction_patches import patch_normal_load
     from .kernels import PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
 
+    @wp.func
+    def _jp_edge_priority(cur: int, color_id: int) -> int:
+        """Deterministic 30-bit unsigned hash priority breaking monotone index chains in Jones-Plassmann."""
+        x = wp.uint32(cur + 1) * wp.uint32(747796405) + wp.uint32(color_id + 1) * wp.uint32(2891336453)
+        x = ((x >> wp.uint32(16)) ^ x) * wp.uint32(277803737)
+        x = (x >> wp.uint32(16)) ^ x
+        return int(x & wp.uint32(0x3FFFFFFF)) + 1
+
     @wp.kernel(enable_backward=False)
     def init_edge_colors_kernel(row_color: wp.array2d[int]):
         world, cur = wp.tid()
@@ -149,22 +157,24 @@ def get_edge_colored_pgs_kernels():
         mf_row_type: wp.array2d[int],
         mf_dof_a: wp.array2d[int],
         mf_dof_b: wp.array2d[int],
+        color_id: int,
         row_color: wp.array2d[int],
         body_winner: wp.array2d[int],
     ):
-        """Phase 1 of parallel independent-set edge coloring: uncolored edges bid on both bodies."""
+        """Phase 1 of parallel independent-set edge coloring: uncolored edges bid with hashed priority."""
         world, cur = wp.tid()
         m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
         if cur >= m_end or row_color[world, cur] >= 0:
             return
         if mf_row_type[world, cur] != PGS_CONSTRAINT_TYPE_CONTACT:
             return
+        prio = _jp_edge_priority(cur, color_id)
         da = mf_dof_a[world, cur]
         db = mf_dof_b[world, cur]
         if da >= 0:
-            wp.atomic_max(body_winner, world, da // 6, cur + 1)
+            wp.atomic_max(body_winner, world, da // 6, prio)
         if db >= 0:
-            wp.atomic_max(body_winner, world, db // 6, cur + 1)
+            wp.atomic_max(body_winner, world, db // 6, prio)
 
     @wp.kernel(enable_backward=False)
     def jp_commit_color_kernel(
@@ -178,19 +188,20 @@ def get_edge_colored_pgs_kernels():
         row_color: wp.array2d[int],
         colored_count: wp.array[int],
     ):
-        """Phase 2: edge wins ``color_id`` iff it won every dynamic endpoint -> strictly conflict-free!"""
+        """Phase 2: edge wins ``color_id`` iff its hashed priority won every dynamic endpoint."""
         world, cur = wp.tid()
         m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
         if cur >= m_end or row_color[world, cur] >= 0:
             return
         if mf_row_type[world, cur] != PGS_CONSTRAINT_TYPE_CONTACT:
             return
+        prio = _jp_edge_priority(cur, color_id)
         da = mf_dof_a[world, cur]
         db = mf_dof_b[world, cur]
         ok = True
-        if da >= 0 and body_winner[world, da // 6] != cur + 1:
+        if da >= 0 and body_winner[world, da // 6] != prio:
             ok = False
-        if db >= 0 and body_winner[world, db // 6] != cur + 1:
+        if db >= 0 and body_winner[world, db // 6] != prio:
             ok = False
         if ok:
             row_color[world, cur] = color_id
@@ -410,6 +421,7 @@ class EdgeColoredParallelPGS:
                     mf_row_type,
                     mf_dof_a,
                     mf_dof_b,
+                    c,
                     self.row_color,
                     self.body_winner,
                 ],

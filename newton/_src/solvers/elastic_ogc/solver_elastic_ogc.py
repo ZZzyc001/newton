@@ -895,6 +895,28 @@ class SolverElasticOGC:
             device=self.device,
         )
         if refactor_precond:
+            sys_diag = None
+            if (
+                self._coarse_gpu is not None
+                and float(self.config.sa_amg_omega) > 0.0
+                and self.mas.num_levels >= 1
+            ):
+                wp.launch(
+                    self._coarse_gpu.kernels["extract_diag"],
+                    dim=self.num_verts,
+                    inputs=[
+                        self.mas.fine_to_cluster_wp[0],
+                        self.mas.fine_to_slot_wp[0],
+                        self.mas.block_dims[0],
+                        self.mas.blocks_wp[0],
+                        self._nodal_diag,
+                        self.pinned_wp,
+                        self._coarse_gpu._sys_diag_buf,
+                    ],
+                    device=self.device,
+                )
+                sys_diag = self._coarse_gpu._sys_diag_buf
+
             self.mas.add_nodal_diagonals_and_factorize(
                 self.pinned_wp, self._nodal_diag, reg_eps=self.config.mas_reg_eps
             )
@@ -904,7 +926,7 @@ class SolverElasticOGC:
                     self._matvec,
                     inv_h2,
                     smooth_omega=float(self.config.sa_amg_omega),
-                    nodal_diag=self._nodal_diag,
+                    sys_diag=sys_diag,
                     pinned=self.pinned_wp,
                 )
             self._precond_ready = True

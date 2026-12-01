@@ -69,7 +69,7 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         plan = self.pol.PolicySynthesizer.synthesize(desc, self.pol.UserPreference(priority="high_fidelity"))
         self.assertEqual(plan.discretization.elastic_element, "sri_hex8")
         self.assertEqual(plan.preconditioner.elastic_precond, "morton_sa_amg_gpu")
-        self.assertGreater(plan.preconditioner.elastic_sa_omega, 0.5)
+        self.assertGreaterEqual(plan.preconditioner.elastic_sa_omega, 0.45)
         self.assertEqual(plan.graph_ownership["elastic"], "recordable")
 
     def test_dense_large_rigid_stack_auto_sizes_buffers_and_selects_edge_colored_gs(self):

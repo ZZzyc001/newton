@@ -156,7 +156,7 @@ class PolicySynthesizer:
         if "elastic" in domains or "cloth" in domains:
             use_sa = desc.max_aspect_ratio >= 3.0 or desc.stiffness_contrast >= 10.0 or p.priority == "high_fidelity"
             el_precond = "morton_sa_amg_gpu" if use_sa else "mas_rbm_gpu"
-            sa_omega = 0.67 if use_sa else 0.0
+            sa_omega = 0.50 if use_sa else 0.0
             reuse_steps = 4 if p.priority == "realtime" else (2 if p.priority == "balanced" else 0)
             rationale["preconditioner.elastic"] = (
                 f"PCA isotropic Morton + GPU SA-AMG (omega={sa_omega}) for high aspect/stiffness contrast."

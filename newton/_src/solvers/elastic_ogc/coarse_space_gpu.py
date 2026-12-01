@@ -182,26 +182,48 @@ def _get_coarse_kernels():
         z[v] = acc
 
     @wp.kernel(enable_backward=False)
+    def extract_mas_level0_diag_kernel(
+        fine_to_cluster: wp.array[int],
+        fine_to_slot: wp.array[int],
+        block_dim: int,
+        level0_blocks: wp.array[float],
+        nodal_diag: wp.array[wp.mat33],
+        pinned: wp.array[int],
+        out_diag: wp.array[wp.vec3],
+    ):
+        """Extract true system diagonal diag(A) (elastic + inertia + OGC) before Cholesky overwrite."""
+        v = wp.tid()
+        if pinned[v] != 0:
+            out_diag[v] = wp.vec3(1.0, 1.0, 1.0)
+            return
+        c = fine_to_cluster[v]
+        s = fine_to_slot[v]
+        base = c * (block_dim * block_dim)
+        r0 = s * 3
+        nd = nodal_diag[v]
+        d0 = level0_blocks[base + (r0 + 0) * block_dim + (r0 + 0)] + nd[0, 0]
+        d1 = level0_blocks[base + (r0 + 1) * block_dim + (r0 + 1)] + nd[1, 1]
+        d2 = level0_blocks[base + (r0 + 2) * block_dim + (r0 + 2)] + nd[2, 2]
+        out_diag[v] = wp.vec3(wp.max(d0, 1.0e-12), wp.max(d1, 1.0e-12), wp.max(d2, 1.0e-12))
+
+    @wp.kernel(enable_backward=False)
     def smooth_prolongator_col_kernel(
         P_tent: wp.array2d[wp.vec3],
         ap_col: wp.array[wp.vec3],
-        nodal_diag: wp.array[wp.mat33],
+        sys_diag: wp.array[wp.vec3],
         pinned: wp.array[int],
         col_j: int,
         omega: float,
         P_smooth: wp.array2d[wp.vec3],
     ):
-        """1-step damped Jacobi prolongation smoothing: P_SA[:, j] = P[:, j] - omega * D^{-1} (A P[:, j])."""
+        """1-step damped Jacobi prolongation smoothing: P_SA[:, j] = P[:, j] - omega * diag(A)^{-1} (A P[:, j])."""
         v = wp.tid()
         if pinned[v] != 0:
             P_smooth[col_j, v] = wp.vec3(0.0)
             return
-        D = nodal_diag[v]
-        d0 = wp.max(D[0, 0], 1.0e-12)
-        d1 = wp.max(D[1, 1], 1.0e-12)
-        d2 = wp.max(D[2, 2], 1.0e-12)
+        D = sys_diag[v]
         ap = ap_col[v]
-        dinv_ap = wp.vec3(ap[0] / d0, ap[1] / d1, ap[2] / d2)
+        dinv_ap = wp.vec3(ap[0] / wp.max(D[0], 1.0e-12), ap[1] / wp.max(D[1], 1.0e-12), ap[2] / wp.max(D[2], 1.0e-12))
         P_smooth[col_j, v] = P_tent[col_j, v] - omega * dinv_ap
 
     _COARSE_KERNELS = {
@@ -211,6 +233,7 @@ def _get_coarse_kernels():
         "restrict": restrict_coarse_kernel,
         "chol_solve": cholesky_solve_coarse_kernel,
         "prolongate_add": prolongate_add_coarse_kernel,
+        "extract_diag": extract_mas_level0_diag_kernel,
         "smooth_col": smooth_prolongator_col_kernel,
     }
     return _COARSE_KERNELS
@@ -244,6 +267,7 @@ class GPUCoarseSpace:
         self.u_c_wp = wp.zeros(self.k_cols, dtype=float, device=device)
         self._col_buf = wp.zeros(self.num_verts, dtype=wp.vec3, device=device)
         self._ap_buf = wp.zeros(self.num_verts, dtype=wp.vec3, device=device)
+        self._sys_diag_buf = wp.ones(self.num_verts, dtype=wp.vec3, device=device)
 
         self.factorizations: int = 0
         self.reuses: int = 0
@@ -254,18 +278,18 @@ class GPUCoarseSpace:
         inv_h2: float,
         *,
         smooth_omega: float = 0.0,
-        nodal_diag: Any | None = None,
+        sys_diag: Any | None = None,
         pinned: Any | None = None,
     ) -> None:
         """Assemble ``A_c = P^T A P`` and Cholesky-factorize completely on GPU.
 
-        When ``smooth_omega > 0`` and ``nodal_diag``/``pinned`` are provided, builds the
-        1-step Smoothed Aggregation prolongator ``P_SA = (I - omega D^{-1} A) P_tent``
+        When ``smooth_omega > 0`` and ``sys_diag`` (true ``diag(A)``) + ``pinned`` are provided,
+        builds the 1-step Smoothed Aggregation prolongator ``P_SA = (I - omega D^{-1} A) P_tent``
         on GPU prior to Galerkin assembly (SA-AMG).
         """
         import warp as wp
 
-        if smooth_omega > 0.0 and nodal_diag is not None and pinned is not None:
+        if smooth_omega > 0.0 and sys_diag is not None and pinned is not None:
             for j in range(self.k_cols):
                 wp.launch(
                     self.kernels["extract"],
@@ -280,7 +304,7 @@ class GPUCoarseSpace:
                     inputs=[
                         self.P_tent_wp,
                         self._ap_buf,
-                        nodal_diag,
+                        sys_diag,
                         pinned,
                         j,
                         float(smooth_omega),

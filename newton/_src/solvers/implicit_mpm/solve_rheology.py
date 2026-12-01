@@ -656,6 +656,10 @@ class RheologyData:
     strain_velocity_node_count: int = -1
     strain_nodes_per_cell: int = 0
     include_unconverged_strain: bool = False
+    cell_ijk: wp.array[wp.vec3i] | None = None
+    use_coarse_voxel_precond: bool = False
+    coarse_voxel_weight: float = 0.8
+    coarse_voxel_iters: int = 1
 
 
 @dataclass
@@ -1691,6 +1695,25 @@ class _LinearSolver:
             matvec=self._preconditioner_matvec,
             batch_offsets=self._batch_offsets,
         )
+        self._coarse_voxel_precond = None
+        if self.rheology.use_coarse_voxel_precond and self.rheology.cell_ijk is not None:
+            from .coarse_voxel_mg import CoarseVoxelDelassusPreconditioner
+
+            cv = CoarseVoxelDelassusPreconditioner(
+                self.rheology.cell_ijk,
+                self.delassus_operator.size,
+                max(1, int(self.rheology.strain_nodes_per_cell)),
+                self._delassus_matvec,
+                self.delassus_operator.delassus_diagonal,
+                self.delassus_operator.delassus_scale,
+                environment_offsets=self.rheology.strain_environment_offsets,
+                coarse_weight=float(self.rheology.coarse_voxel_weight),
+                coarse_iters=int(self.rheology.coarse_voxel_iters),
+                temporary_store=temporary_store,
+                device=device,
+            )
+            if cv.active:
+                self._coarse_voxel_precond = cv
 
     def _delassus_matvec(self, x: wp.array[vec6], y: wp.array[vec6], z: wp.array[vec6], alpha: float, beta: float):
         # dv = B^T x
@@ -1703,6 +1726,17 @@ class _LinearSolver:
         sp.bsr_mv(self.rheology.compliance_mat, x, z, alpha=alpha, beta=1.0)
 
     def _preconditioner_matvec(self, x, y, z, alpha, beta):
+        if self._coarse_voxel_precond is not None:
+            self._coarse_voxel_precond.apply_precond(
+                self.delassus_operator.delassus_diagonal,
+                self.delassus_operator.delassus_rotation,
+                x,
+                y,
+                z,
+                alpha,
+                beta,
+            )
+            return
         wp.launch(
             kernel=jacobi_preconditioner,
             dim=self.delassus_operator.size,
@@ -1788,6 +1822,9 @@ class _LinearSolver:
         return self._method_name.upper()
 
     def release(self):
+        if self._coarse_voxel_precond is not None:
+            self._coarse_voxel_precond.release()
+            self._coarse_voxel_precond = None
         self.delta_velocity.release()
         if self._batch_offsets is not None:
             self._batch_offsets.release()

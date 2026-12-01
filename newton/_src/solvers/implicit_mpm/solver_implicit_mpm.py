@@ -1047,6 +1047,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Optional finite coordinate bound [m] filtering escaped particles on plain sparse grids (0 disables)."""
         use_colored_p2g: bool = False
         """Enable deterministic conflict-free 8-color Block-Gather P2G acceleration."""
+        use_coarse_voxel_precond: bool = False
+        """Enable 2-level NanoVDB Coarse-Voxel preconditioner inside Krylov rheology solves (CR/CG)."""
+        coarse_voxel_weight: float = 0.8
+        """Weight of the exact-Galerkin coarse-voxel hydrostatic correction in the 2-level SPD preconditioner."""
+        coarse_voxel_iters: int = 1
+        """Polynomial level (Chebyshev degree ``2 + 2 * coarse_voxel_iters``) for the coarse NanoVDB voxel smoother."""
         max_active_cell_count: int = -1
         """Maximum number of active grid cells across all worlds.
 
@@ -1866,6 +1872,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._analytic_seal: Any | None = None
         self.use_colored_p2g = bool(config.use_colored_p2g)
         self._colored_p2g: Any | None = None
+        self.use_coarse_voxel_precond = bool(config.use_coarse_voxel_precond)
+        self.coarse_voxel_weight = float(config.coarse_voxel_weight)
+        self.coarse_voxel_iters = max(1, int(config.coarse_voxel_iters))
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
@@ -4684,6 +4693,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     else 0
                 ),
                 include_unconverged_strain=self.carry_residual_strain == "unconverged",
+                cell_ijk=scratch.grid._cell_ijk if isinstance(scratch.grid, fem.Nanogrid) else None,
+                use_coarse_voxel_precond=self.use_coarse_voxel_precond,
+                coarse_voxel_weight=self.coarse_voxel_weight,
+                coarse_voxel_iters=self.coarse_voxel_iters,
             )
             contact_temporaries = []
             contact_cell_offsets = None

@@ -48,6 +48,8 @@ class CouplingTelemetry:
     hotspot_history: list[float] = field(default_factory=list)
     max_linear_impulse_err: float = 0.0
     max_angular_impulse_err: float = 0.0
+    fast_graph_captures: int = 0
+    fast_graph_hits: int = 0
 
 
 def update_multirate_factor(

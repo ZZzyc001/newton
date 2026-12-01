@@ -99,6 +99,9 @@ class SolverCoupledN:
         else:
             self._sub_contacts = None
 
+        # Pre-captured CUDA Graph Pool keyed by (M, round(H, 8), id(state_in), id(state_out))
+        self._fast_graph_pool: dict[tuple[int, float, int, int], Any] = {}
+
     def enrich_state(self, state: Any) -> None:
         for dom in self.slow_domains:
             dom.enrich_state(state)
@@ -201,40 +204,75 @@ class SolverCoupledN:
         h = float(H) / float(M)
         n_bodies = int(getattr(self.model, "body_count", 0) or 0)
 
-        if self._saved_ext_body_f is not None and state_in.body_f is not None:
-            wp.copy(self._saved_ext_body_f, state_in.body_f)
+        def _run_fast_body() -> None:
+            if self._saved_ext_body_f is not None and state_in.body_f is not None:
+                wp.copy(self._saved_ext_body_f, state_in.body_f)
 
-        cur_in = state_in
-        for sub in range(M):
-            cur_out = state_out if (sub == M - 1) else (self._sub_state_a if sub % 2 == 0 else self._sub_state_b)
+            cur_in = state_in
+            for sub in range(M):
+                cur_out = state_out if (sub == M - 1) else (self._sub_state_a if sub % 2 == 0 else self._sub_state_b)
 
-            if self._saved_ext_body_f is not None and cur_in.body_f is not None:
-                wp.copy(cur_in.body_f, self._saved_ext_body_f)
-                if self._eff_body_wrench is not None:
-                    wp.launch(
-                        add_coupling_wrench_to_body_f_kernel,
-                        dim=n_bodies,
-                        inputs=[self._eff_body_wrench, self.model.body_inv_mass, cur_in.body_f],
-                        device=self.device,
-                    )
+                if self._saved_ext_body_f is not None and cur_in.body_f is not None:
+                    wp.copy(cur_in.body_f, self._saved_ext_body_f)
+                    if self._eff_body_wrench is not None:
+                        wp.launch(
+                            add_coupling_wrench_to_body_f_kernel,
+                            dim=n_bodies,
+                            inputs=[self._eff_body_wrench, self.model.body_inv_mass, cur_in.body_f],
+                            device=self.device,
+                        )
 
-            step_contacts = contacts
-            if self.rigid_collision_pipeline is not None and self._sub_contacts is not None:
-                self.rigid_collision_pipeline.collide(cur_in, self._sub_contacts)
-                step_contacts = self._sub_contacts
+                step_contacts = contacts
+                if self.rigid_collision_pipeline is not None and self._sub_contacts is not None:
+                    self.rigid_collision_pipeline.collide(cur_in, self._sub_contacts)
+                    step_contacts = self._sub_contacts
 
-            for idx, dom in enumerate(self.fast_domains):
-                in_s = cur_in if idx == 0 else cur_out
-                dom.step_domain(in_s, cur_out, control, step_contacts, h)
-                if dom.domain_kind == "rigid":
-                    self.telemetry.rigid_substeps += 1
-                elif dom.domain_kind == "elastic":
-                    self.telemetry.elastic_substeps += 1
+                for idx, dom in enumerate(self.fast_domains):
+                    in_s = cur_in if idx == 0 else cur_out
+                    dom.step_domain(in_s, cur_out, control, step_contacts, h)
 
-            cur_in = cur_out
+                cur_in = cur_out
 
-        if self._saved_ext_body_f is not None and state_in.body_f is not None:
-            wp.copy(state_in.body_f, self._saved_ext_body_f)
+            if self._saved_ext_body_f is not None and state_in.body_f is not None:
+                wp.copy(state_in.body_f, self._saved_ext_body_f)
+
+        # Account telemetry for M fast substeps
+        for dom in self.fast_domains:
+            if dom.domain_kind == "rigid":
+                self.telemetry.rigid_substeps += M
+            elif dom.domain_kind == "elastic":
+                self.telemetry.elastic_substeps += M
+
+        # CUDA forbids nested wp_cuda_graph_launch inside wp.ScopedCapture (error 900);
+        # skip outer capture automatically if any fast domain manages its own internal CUDA Graph (e.g. SolverMuJoCo).
+        has_nested_graph_domain = any(
+            getattr(dom, "uses_internal_cuda_graph", False)
+            or type(getattr(dom, "solver", dom)).__name__ == "SolverMuJoCo"
+            for dom in self.fast_domains
+        )
+        if self.config.enable_fast_graph and self.device.is_cuda and M in (1, 2, 4) and not has_nested_graph_domain:
+            key = (int(M), round(float(H), 8), id(state_in), id(state_out))
+            graph = self._fast_graph_pool.get(key)
+            if graph is not None:
+                wp.capture_launch(graph)
+                self.telemetry.fast_graph_hits += 1
+                return
+            # Warmup once eagerly, then capture on next invocation or immediately if already warmed
+            _run_fast_body()
+            if (key, "warmed") in self._fast_graph_pool:
+                try:
+                    with wp.ScopedCapture(device=self.device) as cap:
+                        _run_fast_body()
+                    self._fast_graph_pool[key] = cap.graph
+                    self.telemetry.fast_graph_captures += 1
+                except Exception:
+                    # Fallback gracefully if a fast domain allocates during capture
+                    self.config.enable_fast_graph = False
+            else:
+                self._fast_graph_pool[(key, "warmed")] = True
+            return
+
+        _run_fast_body()
 
     def _update_hotspot_and_M(self, state_out: Any, H: float) -> None:
         import warp as wp

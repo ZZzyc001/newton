@@ -102,6 +102,21 @@ class SolverCoupledN:
         # Pre-captured CUDA Graph Pool keyed by (M, round(H, 8), id(state_in), id(state_out))
         self._fast_graph_pool: dict[tuple[int, float, int, int], Any] = {}
 
+    def resolve_graph_ownership(self) -> dict[str, str]:
+        """Resolve single-owner CUDA Graph execution plan across all registered domains."""
+        domain_modes: dict[str, str] = {}
+        for dom in self.slow_domains + self.fast_domains:
+            domain_modes[str(getattr(dom, "name", dom.domain_kind))] = str(
+                getattr(dom, "graph_mode", "dynamic")
+            )
+        fast_recordable = bool(self.fast_domains) and all(
+            getattr(dom, "graph_mode", "dynamic") == "recordable" for dom in self.fast_domains
+        )
+        domain_modes["coordinator_fast_graph"] = (
+            "enabled" if (self.config.enable_fast_graph and fast_recordable) else "delegated_or_eager"
+        )
+        return domain_modes
+
     def enrich_state(self, state: Any) -> None:
         for dom in self.slow_domains:
             dom.enrich_state(state)
@@ -243,14 +258,11 @@ class SolverCoupledN:
             elif dom.domain_kind == "elastic":
                 self.telemetry.elastic_substeps += M
 
-        # CUDA forbids nested wp_cuda_graph_launch inside wp.ScopedCapture (error 900);
-        # skip outer capture automatically if any fast domain manages its own internal CUDA Graph (e.g. SolverMuJoCo).
-        has_nested_graph_domain = any(
-            getattr(dom, "uses_internal_cuda_graph", False)
-            or type(getattr(dom, "solver", dom)).__name__ == "SolverMuJoCo"
-            for dom in self.fast_domains
+        # Explicit single-owner CUDA Graph contract: outer capture only wraps "recordable" domains
+        fast_all_recordable = all(
+            getattr(dom, "graph_mode", "dynamic") == "recordable" for dom in self.fast_domains
         )
-        if self.config.enable_fast_graph and self.device.is_cuda and M in (1, 2, 4) and not has_nested_graph_domain:
+        if self.config.enable_fast_graph and self.device.is_cuda and M in (1, 2, 4) and fast_all_recordable:
             key = (int(M), round(float(H), 8), id(state_in), id(state_out))
             graph = self._fast_graph_pool.get(key)
             if graph is not None:

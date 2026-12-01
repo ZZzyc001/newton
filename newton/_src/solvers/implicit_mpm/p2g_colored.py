@@ -244,6 +244,78 @@ class ColoredBlockGatherP2G:
         self.vals = wp.empty(self.n_particles * 2, dtype=int, device=device)
         self.cell_start = wp.zeros(self.nx * self.ny * self.nz, dtype=int, device=device)
         self.cell_end = wp.zeros(self.nx * self.ny * self.nz, dtype=int, device=device)
+        self._zero_C: wp.array | None = None
+        self._zero_stress: wp.array | None = None
+        self._zero_vol: wp.array | None = None
+        self._grid_m: wp.array | None = None
+        self._grid_mv: wp.array | None = None
+
+    def scatter_q1(
+        self,
+        particle_q: object,
+        particle_qd: object,
+        particle_mass: object,
+        *,
+        grid_origin: tuple[float, float, float],
+        grid_dims: tuple[int, int, int],
+        voxel_size: float,
+        C_mat: object | None = None,
+        stress: object | None = None,
+        vol: object | None = None,
+        dt: float = 0.0,
+    ) -> tuple[object, object]:
+        """Single-pass conflict-free 8-color Q1 PIC/APIC scatter returning ``(grid_m, grid_mv)``."""
+        import warp as wp
+
+        n_p = int(particle_q.shape[0])
+        nx, ny, nz = int(grid_dims[0]), int(grid_dims[1]), int(grid_dims[2])
+        if n_p > self.n_particles:
+            self.n_particles = n_p
+            self.keys = wp.empty(n_p * 2, dtype=int, device=self.device)
+            self.vals = wp.empty(n_p * 2, dtype=int, device=self.device)
+            self._zero_C = None
+            self._zero_stress = None
+            self._zero_vol = None
+        if (nx, ny, nz) != (self.nx, self.ny, self.nz):
+            self.nx, self.ny, self.nz = nx, ny, nz
+            self.cell_start = wp.zeros(nx * ny * nz, dtype=int, device=self.device)
+            self.cell_end = wp.zeros(nx * ny * nz, dtype=int, device=self.device)
+            self._grid_m = None
+            self._grid_mv = None
+
+        n_nodes = (self.nx + 1) * (self.ny + 1) * (self.nz + 1)
+        if self._grid_m is None or self._grid_m.shape[0] != n_nodes:
+            self._grid_m = wp.zeros(n_nodes, dtype=float, device=self.device)
+            self._grid_mv = wp.zeros(n_nodes, dtype=wp.vec3, device=self.device)
+
+        if C_mat is None:
+            if self._zero_C is None or self._zero_C.shape[0] != n_p:
+                self._zero_C = wp.zeros(n_p, dtype=wp.mat33, device=self.device)
+            C_mat = self._zero_C
+        if stress is None:
+            if self._zero_stress is None or self._zero_stress.shape[0] != n_p:
+                self._zero_stress = wp.zeros(n_p, dtype=wp.mat33, device=self.device)
+            stress = self._zero_stress
+        if vol is None:
+            if self._zero_vol is None or self._zero_vol.shape[0] != n_p:
+                self._zero_vol = wp.zeros(n_p, dtype=float, device=self.device)
+            vol = self._zero_vol
+
+        self.transfer(
+            pos=particle_q,
+            vel=particle_qd,
+            C_mat=C_mat,
+            stress=stress,
+            mass=particle_mass,
+            vol=vol,
+            origin=grid_origin,
+            dx=float(voxel_size),
+            dt=float(dt),
+            grid_m=self._grid_m,
+            grid_mv=self._grid_mv,
+            resort=True,
+        )
+        return self._grid_m, self._grid_mv
 
     def sort_particles(self, pos: object, origin: tuple[float, float, float], dx: float) -> None:
         import warp as wp

@@ -1969,17 +1969,33 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle_mass: wp.array,
         grid_origin: tuple[float, float, float],
         grid_dims: tuple[int, int, int],
+        *,
+        C_mat: wp.array | None = None,
+        stress: wp.array | None = None,
+        vol: wp.array | None = None,
+        dt: float = 0.0,
     ) -> tuple[wp.array, wp.array]:
         """Run deterministic conflict-free 8-color Block-Gather P2G on the solver's voxel size."""
         from .p2g_colored import ColoredBlockGatherP2G
 
+        n_p = int(particle_q.shape[0])
         if self._colored_p2g is None:
             self._colored_p2g = ColoredBlockGatherP2G(
-                voxel_size=float(self._mpm_model.voxel_size),
+                n_particles=max(1, n_p),
+                grid_res=grid_dims,
                 device=self.model.device,
             )
         return self._colored_p2g.scatter_q1(
-            particle_q, particle_qd, particle_mass, grid_origin=grid_origin, grid_dims=grid_dims
+            particle_q,
+            particle_qd,
+            particle_mass,
+            grid_origin=grid_origin,
+            grid_dims=grid_dims,
+            voxel_size=float(self._mpm_model.voxel_size),
+            C_mat=C_mat,
+            stress=stress,
+            vol=vol,
+            dt=float(dt),
         )
 
     def setup_collider(
@@ -2492,7 +2508,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 and last_step_data.gimp_warmstart_state is not state_in
             ):
                 last_step_data.gimp_stress[1].zero_()
-            pic = self._particles_to_cells(state_in.particle_q)
+            pic = self._particles_to_cells(state_in.particle_q, velocities=state_in.particle_qd, dt=dt)
             if self.collider_basis[:3] == "pic" and self.collider_basis[3:].isdigit():
                 contact_pic = self._scratchpad.contact_pic if self.gimp else pic
                 if contact_pic is not None:
@@ -3311,10 +3327,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         return scratch
 
-    def _particles_to_cells(self, positions: wp.array) -> fem.PicQuadrature:
+    def _particles_to_cells(
+        self,
+        positions: wp.array,
+        velocities: wp.array | None = None,
+        dt: float = 0.0,
+    ) -> fem.PicQuadrature:
         """Rebuild the grid and grid partition around particles, then assign particles to grid cells."""
 
         grid_positions, grid_flags, grid_environment, point_stride = self._grid_points(positions)
+        grid_velocities = velocities if (velocities is not None and velocities.shape[0] == grid_positions.shape[0]) else None
 
         # Rebuild grid
 
@@ -3340,7 +3362,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     device=positions.device,
                 )
         elif self._vdb_cache.try_reuse_grid(
-            self._scratchpad.grid, grid_positions, grid_flags, eligible=sparse_plain
+            self._scratchpad.grid,
+            grid_positions,
+            grid_flags,
+            eligible=sparse_plain,
+            velocities=grid_velocities,
+            dt=dt,
+            voxel_size=float(self._mpm_model.voxel_size),
         ):
             grid = self._scratchpad.grid
         else:

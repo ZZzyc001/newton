@@ -3,6 +3,7 @@
 
 """Matrix-Free Implicit Elastic & Cloth Solver with Stiff-GIPC MAS Preconditioner & OGC."""
 
+from .coarse_space_gpu import GPUCoarseSpace, build_rbm_basis_cpu
 from .hex8_sri import (
     build_hex_box_cpu,
     edges_from_hexes,
@@ -25,6 +26,7 @@ from .solver_elastic_ogc import (
 
 __all__ = [
     "ElasticOGCConfig",
+    "GPUCoarseSpace",
     "MASLevelCPU",
     "MASPreconditionerGPU",
     "OGCContactConfig",
@@ -32,6 +34,7 @@ __all__ = [
     "build_cloth_hinges_cpu",
     "build_hex_box_cpu",
     "build_mas_hierarchy_cpu",
+    "build_rbm_basis_cpu",
     "build_unique_edges_cpu",
     "edges_from_hexes",
     "edges_from_tets",

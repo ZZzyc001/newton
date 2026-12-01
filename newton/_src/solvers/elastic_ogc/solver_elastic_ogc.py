@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from .coarse_space_gpu import GPUCoarseSpace, build_rbm_basis_cpu
 from .hex8_sri import (
     build_hex_box_cpu,
     edges_from_hexes,
@@ -43,7 +44,8 @@ class ElasticOGCConfig:
     max_cluster_size: int = 8
     max_mas_levels: int = 6
     mas_reg_eps: float = 1.0e-7
-    use_rbm_coarse: bool = True  # 6-DOF Rigid-Body-Mode coarse correction (eliminates bending locking)
+    use_rbm_coarse: bool = True  # 6-DOF Rigid-Body-Mode coarse correction (100% GPU-resident)
+    sa_amg_omega: float = 0.0  # > 0 enables 1-step Smoothed Aggregation prolongator P_SA = (I - w D^-1 A) P
     use_cuda_graph: bool = False  # Capture fixed-iteration PCG loop into a CUDA Graph (zero host syncs)
     quasi_static: bool = False
     ogc: OGCContactConfig | None = None
@@ -559,6 +561,7 @@ class SolverElasticOGC:
     """
 
     domain_kind = "elastic"
+    graph_mode = "recordable"
 
     def __init__(
         self,
@@ -723,44 +726,18 @@ class SolverElasticOGC:
         self._pcg_graph_cache: dict[tuple[float, int], Any] = {}
         self._hotspot_buf = wp.zeros(1, dtype=float, device=device)
 
-        # Build 6-DOF Rigid-Body-Mode (translation + rotation) coarse basis from MAS clusters
-        # Eliminates bending locking on slender cantilevers (M2-04) and draped cloth (M2-05)
-        self._rbm_P_np: np.ndarray | None = None
-        self._rbm_L_np: np.ndarray | None = None
+        # Build 100% GPU-resident 6-DOF Rigid-Body-Mode / SA-AMG coarse space from MAS clusters
+        # Eliminates bending locking with ZERO host-device syncs (100% CUDA-Graph capturable)
+        self._coarse_gpu: GPUCoarseSpace | None = None
         if self.config.use_rbm_coarse and self.mas.num_levels >= 1:
-            # Pick coarsest level with <= 16 clusters (6 * 16 = 96 DOFs)
             chosen_lv = self.mas.levels_cpu[-1]
             for lv in self.mas.levels_cpu:
                 if lv.num_clusters <= 16:
                     chosen_lv = lv
                     break
-            nc = chosen_lv.num_clusters
-            f2c = chosen_lv.fine_to_cluster
-            n_rbm = nc * 6
-            P = np.zeros((self.num_verts * 3, n_rbm), dtype=np.float64)
-            for c in range(nc):
-                idx = np.where((f2c == c) & (pin_np == 0))[0]
-                if len(idx) == 0:
-                    continue
-                com = v0[idx].mean(axis=0)
-                rel = v0[idx] - com
-                col0 = c * 6
-                # 3 translation modes
-                P[idx * 3 + 0, col0 + 0] = 1.0
-                P[idx * 3 + 1, col0 + 1] = 1.0
-                P[idx * 3 + 2, col0 + 2] = 1.0
-                # 3 rotation modes: e_k x (x - com)
-                P[idx * 3 + 1, col0 + 3] = -rel[:, 2]
-                P[idx * 3 + 2, col0 + 3] = rel[:, 1]
-                P[idx * 3 + 0, col0 + 4] = rel[:, 2]
-                P[idx * 3 + 2, col0 + 4] = -rel[:, 0]
-                P[idx * 3 + 0, col0 + 5] = -rel[:, 1]
-                P[idx * 3 + 1, col0 + 5] = rel[:, 0]
-            # Keep non-zero columns and normalize
-            col_norms = np.linalg.norm(P, axis=0)
-            keep = col_norms > 1.0e-8
-            if np.any(keep):
-                self._rbm_P_np = (P[:, keep] / col_norms[keep]).astype(np.float64)
+            P_tent = build_rbm_basis_cpu(v0, chosen_lv.fine_to_cluster, chosen_lv.num_clusters, pin_np)
+            if P_tent is not None:
+                self._coarse_gpu = GPUCoarseSpace(P_tent, device=device, reg_rel=1.0e-7)
 
     def enrich_state(self, state: Any) -> None:
         del state
@@ -900,32 +877,20 @@ class SolverElasticOGC:
         self.mas.add_nodal_diagonals_and_factorize(
             self.pinned_wp, self._nodal_diag, reg_eps=self.config.mas_reg_eps
         )
-        # Assemble & Cholesky-factorize tiny (<= 96x96) 6-DOF Rigid-Body-Mode coarse Galerkin matrix
-        if self._rbm_P_np is not None:
-            P = self._rbm_P_np
-            k_cols = P.shape[1]
-            AP = np.zeros_like(P)
-            for j in range(k_cols):
-                self._p.assign(P[:, j].reshape(self.num_verts, 3).astype(np.float32))
-                self._matvec(self._p, self._Ap, inv_h2)
-                AP[:, j] = self._Ap.numpy().reshape(-1)
-            A_c = P.T @ AP
-            A_c = 0.5 * (A_c + A_c.T) + (1.0e-8 * max(1.0, float(np.max(np.diag(A_c))))) * np.eye(k_cols)
-            try:
-                self._rbm_L_np = np.linalg.cholesky(A_c)
-            except np.linalg.LinAlgError:
-                self._rbm_L_np = None
+        # Assemble & Cholesky-factorize 6-DOF RBM / SA-AMG coarse Galerkin matrix 100% on GPU
+        if self._coarse_gpu is not None:
+            self._coarse_gpu.assemble_and_factorize(
+                self._matvec,
+                inv_h2,
+                smooth_omega=float(self.config.sa_amg_omega),
+                nodal_diag=self._nodal_diag,
+                pinned=self.pinned_wp,
+            )
 
     def _apply_precond(self, r_wp: Any, z_wp: Any) -> None:
         self.mas.apply(self.pinned_wp, r_wp, z_wp)
-        if self._rbm_P_np is not None and self._rbm_L_np is not None:
-            r_np = r_wp.numpy().reshape(-1).astype(np.float64)
-            rhs_c = self._rbm_P_np.T @ r_np
-            y_c = np.linalg.solve(self._rbm_L_np, rhs_c)
-            u_c = np.linalg.solve(self._rbm_L_np.T, y_c)
-            z_add = (self._rbm_P_np @ u_c).reshape(self.num_verts, 3).astype(np.float32)
-            z_cur = z_wp.numpy()
-            z_wp.assign(z_cur + z_add)
+        if self._coarse_gpu is not None:
+            self._coarse_gpu.apply_add(r_wp, z_wp)
 
     def _matvec(self, v_in: Any, v_out: Any, inv_h2: float) -> None:
         import warp as wp
@@ -1051,11 +1016,7 @@ class SolverElasticOGC:
         self._hotspot_buf.zero_()
         total_pcg_iters = 0
         final_grad_norm = 0.0
-        use_graph = (
-            self.config.use_cuda_graph
-            and wp.get_device(self.device).is_cuda
-            and (not self.config.use_rbm_coarse)
-        )
+        use_graph = self.config.use_cuda_graph and wp.get_device(self.device).is_cuda
 
         for _nit in range(self.config.newton_iters):
             self._assemble_grad_and_mas(inv_h2)

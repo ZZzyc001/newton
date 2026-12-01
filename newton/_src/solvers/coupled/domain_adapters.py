@@ -5,7 +5,32 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
+
+GraphMode = Literal["recordable", "owns_graph", "dynamic"]
+
+
+def infer_solver_graph_mode(solver: Any) -> GraphMode:
+    """Infer single-owner CUDA Graph capability of a sub-solver.
+
+    Returns:
+        - ``"recordable"``: Sub-solver performs fixed-topology GPU launches safely capturable
+          inside an outer ``wp.ScopedCapture``.
+        - ``"owns_graph"``: Sub-solver internally manages/launches its own ``wp.Graph``
+          (e.g., ``SolverMuJoCo``), so outer graph capture must not wrap it (avoids CUDA error 900).
+        - ``"dynamic"``: Sub-solver performs host-driven or dynamic topology rebuilds per step.
+    """
+    explicit = getattr(solver, "graph_mode", None)
+    if explicit in ("recordable", "owns_graph", "dynamic"):
+        return explicit
+    cls_name = type(solver).__name__
+    if cls_name == "SolverMuJoCo":
+        return "owns_graph"
+    if cls_name == "SolverImplicitMPM":
+        return "dynamic"
+    if cls_name in ("SolverElasticOGC", "SolverSemiImplicit", "SolverXPBD", "SolverVBD", "SolverSteel"):
+        return "recordable"
+    return "dynamic"
 
 
 @runtime_checkable
@@ -14,6 +39,7 @@ class CouplingInterfaceV2(Protocol):
 
     name: str
     domain_kind: str  # "rigid" | "mpm" | "elastic"
+    graph_mode: GraphMode  # "recordable" | "owns_graph" | "dynamic"
 
     def enrich_state(self, state: Any) -> None: ...
 
@@ -35,6 +61,7 @@ class MPMDomainAdapter:
     def __init__(self, solver: Any, name: str = "mpm") -> None:
         self.solver = solver
         self.name = name
+        self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
 
     def enrich_state(self, state: Any) -> None:
         if hasattr(self.solver, "enrich_state"):
@@ -115,6 +142,7 @@ class RigidDomainAdapter:
     def __init__(self, solver: Any, name: str = "rigid") -> None:
         self.solver = solver
         self.name = name
+        self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
 
     def enrich_state(self, state: Any) -> None:
         del state
@@ -131,6 +159,7 @@ class ElasticDomainAdapter:
     def __init__(self, solver: Any, name: str = "elastic") -> None:
         self.solver = solver
         self.name = name
+        self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
 
     def enrich_state(self, state: Any) -> None:
         del state

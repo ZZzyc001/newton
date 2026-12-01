@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit tests for M4 Layer 4 Topology- & Physics-Driven Adaptive Runtime & Agent Contract."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import types
+import unittest
+
+import numpy as np
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "_src"
+
+
+def _load_runtime_package():
+    """Load newton._src.runtime cleanly on CPU without triggering warp import."""
+    for pkg_name, path in [
+        ("_rt_root", SRC_ROOT),
+        ("_rt_root.solvers", SRC_ROOT / "solvers"),
+        ("_rt_root.solvers.coupled", SRC_ROOT / "solvers" / "coupled"),
+        ("_rt_root.runtime", SRC_ROOT / "runtime"),
+    ]:
+        if pkg_name not in sys.modules:
+            m = types.ModuleType(pkg_name)
+            m.__path__ = [str(path)]
+            sys.modules[pkg_name] = m
+
+    def _load(full_name: str, file_path: Path):
+        spec = importlib.util.spec_from_file_location(full_name, file_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    _load("_rt_root.solvers.coupled.interface_coupling", SRC_ROOT / "solvers" / "coupled" / "interface_coupling.py")
+    intro = _load("_rt_root.runtime.introspector", SRC_ROOT / "runtime" / "introspector.py")
+    pol = _load("_rt_root.runtime.policy", SRC_ROOT / "runtime" / "policy.py")
+    gov = _load("_rt_root.runtime.governor", SRC_ROOT / "runtime" / "governor.py")
+    diag = _load("_rt_root.runtime.diagnostics", SRC_ROOT / "runtime" / "diagnostics.py")
+    return intro, pol, gov, diag
+
+
+class TestM4AdaptiveRuntime(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.intro, cls.pol, cls.gov, cls.diag = _load_runtime_package()
+
+    def test_slender_rotated_elastic_auto_selects_sri_hex8_and_sa_amg(self):
+        # 10:1 slender beam rotated arbitrarily by 37 deg in 3D (no scene name!)
+        xs = np.linspace(0.0, 1.0, 11)
+        ys = np.linspace(0.0, 0.1, 3)
+        zs = np.linspace(0.0, 0.1, 3)
+        pts = np.array([[x, y, z] for x in xs for y in ys for z in zs], dtype=np.float64)
+        th = np.deg2rad(37.0)
+        R = np.array([[np.cos(th), -np.sin(th), 0.0], [np.sin(th), np.cos(th), 0.0], [0.0, 0.0, 1.0]])
+        desc = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("elastic",),
+            deformable_verts=pts @ R.T,
+            poissons_ratios=[0.30],
+            num_elements=40,
+        )
+        self.assertAlmostEqual(desc.max_aspect_ratio, 10.0, delta=0.2)
+        plan = self.pol.PolicySynthesizer.synthesize(desc, self.pol.UserPreference(priority="high_fidelity"))
+        self.assertEqual(plan.discretization.elastic_element, "sri_hex8")
+        self.assertEqual(plan.preconditioner.elastic_precond, "morton_sa_amg_gpu")
+        self.assertGreater(plan.preconditioner.elastic_sa_omega, 0.5)
+        self.assertEqual(plan.graph_ownership["elastic"], "recordable")
+
+    def test_dense_large_rigid_stack_auto_sizes_buffers_and_selects_edge_colored_gs(self):
+        desc = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("rigid",),
+            body_masses=np.ones(1024, dtype=np.float64),
+            num_worlds=1,
+        )
+        plan = self.pol.PolicySynthesizer.synthesize(desc)
+        self.assertEqual(plan.preconditioner.rigid_pgs_mode, "edge_colored_global_gs")
+        # Must prevent silent contact truncation (76k+ contacts on 1024 cubes -> buffer > 100k!)
+        self.assertGreaterEqual(plan.buffers.rigid_contact_max, 100_000)
+
+    def test_compact_vs_diffuse_coupling_tier_and_subvoxel_seal(self):
+        # Compact high-impedance smooth interface -> Tier C exact local Schur
+        desc_c = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("rigid", "elastic"),
+            body_masses=np.array([0.10]),
+            barrier_stiffness_n_m=50_000.0,
+            support_stiffness_n_m=100.0,
+            interface_dofs=6,
+            has_nonsmooth_contact_or_plasticity=False,
+        )
+        plan_c = self.pol.PolicySynthesizer.synthesize(desc_c)
+        self.assertEqual(plan_c.coupling.tier, "tier_c_local_schur")
+
+        # Diffuse high-impedance non-smooth fluid-cloth + sub-voxel gap -> Tier B + AnalyticSDFSealGPU + 8-Color P2G
+        desc_b = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("mpm", "cloth"),
+            num_particles=200_000,
+            voxel_size_m=0.015,
+            min_gap_m=0.001,
+            fluid_density_kg_m3=1000.0,
+            fluid_volume_m3=0.05,
+            body_masses=np.array([1.0]),
+            interface_dofs=1200,
+            has_nonsmooth_contact_or_plasticity=True,
+        )
+        plan_b = self.pol.PolicySynthesizer.synthesize(desc_b, self.pol.UserPreference(require_determinism=True))
+        self.assertEqual(plan_b.coupling.tier, "tier_b_robin_anderson")
+        self.assertTrue(plan_b.discretization.use_analytic_subvoxel_seal)
+        self.assertEqual(plan_b.discretization.mpm_p2g_mode, "colored_8_block_gather")
+        self.assertEqual(plan_b.preconditioner.mpm_solver, "coarse_voxel_vcycle_pcg")
+
+        # Verify ExecutionPlan JSON serialization round-trip
+        parsed = json.loads(plan_b.to_json())
+        self.assertEqual(parsed["coupling"]["tier"], "tier_b_robin_anderson")
+
+    def test_runtime_governor_hysteresis_and_agent_diagnostics_contract(self):
+        desc = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("rigid", "mpm"),
+            body_masses=np.array([50.0]),
+            fluid_density_kg_m3=1000.0,
+            fluid_volume_m3=0.002,
+            voxel_size_m=0.02,
+            min_gap_m=0.002,
+            num_particles=50_000,
+        )
+        plan = self.pol.PolicySynthesizer.synthesize(desc)
+        self.assertEqual(plan.coupling.tier, "tier_a_explicit_substep")
+
+        gov = self.gov.RuntimeGovernor(plan, conservation_tol=1e-3, hysteresis_steps=3)
+        # Spike hotspot + high buffer occupancy + slow contraction + conservation drift
+        act1 = gov.update(
+            self.gov.RuntimeTelemetrySample(
+                step=1,
+                active_contacts=int(plan.buffers.rigid_contact_max * 0.9),
+                contact_buffer_occupancy=0.90,
+                hotspot_cfl_ratio=0.95,
+                contraction_rate=0.85,
+                interface_momentum_err=0.05,
+            )
+        )
+        self.assertEqual(act1.new_substeps_M, 2)
+        self.assertTrue(act1.refactor_preconditioner)
+        self.assertIsNotNone(act1.resize_contact_buffer_to)
+        self.assertEqual(act1.recommended_coupling_tier, "tier_b_robin_anderson")
+
+        # Hysteresis: 2 quiet steps must NOT halve M yet; 3rd quiet step halves M -> 1
+        for _ in range(2):
+            act_q = gov.update(self.gov.RuntimeTelemetrySample(hotspot_cfl_ratio=0.1))
+            self.assertEqual(act_q.new_substeps_M, 2)
+        act_drop = gov.update(self.gov.RuntimeTelemetrySample(hotspot_cfl_ratio=0.1))
+        self.assertEqual(act_drop.new_substeps_M, 1)
+
+        # Build AgentDiagnosticsContract JSON report
+        report = self.diag.AgentDiagnosticsContract.build_report(
+            desc,
+            plan,
+            timing=self.diag.TimeBreakdownMs(collision_ms=0.8, p2g_transfer_ms=0.3, coarse_solve_ms=1.1, coupling_sync_ms=0.2),
+            governor_signals=gov.signals_log,
+            metrics={"vdb_hit_rate": 0.91},
+        )
+        payload = json.loads(report.to_json())
+        self.assertIn("subvoxel_gap_detected", payload["health_signals"])
+        self.assertIn("contact_buffer_resized", payload["health_signals"])
+        self.assertIn("interface_conservation_drift", payload["health_signals"])
+        self.assertGreaterEqual(len(payload["actionable_knobs"]["recommended_actions"]), 3)
+        self.assertAlmostEqual(payload["time_breakdown_ms"]["total_ms"], 2.4, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

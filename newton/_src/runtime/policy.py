@@ -1,0 +1,267 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stage 2 (Layer 4): Declarative ExecutionPlan compiler (PolicySynthesizer).
+
+Maps ``(SceneDescriptor, UserPreference)`` to an immutable, JSON-serializable
+``ExecutionPlan`` governing discretization, native-hierarchy preconditioners, 3-tier
+coupling protocol, dynamic buffer capacities, and single-owner CUDA Graph execution.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import math
+from typing import Any, Literal
+
+from ..solvers.coupled.interface_coupling import select_coupling_tier
+from .introspector import SceneDescriptor
+
+PriorityMode = Literal["realtime", "balanced", "high_fidelity"]
+
+__all__ = [
+    "PriorityMode",
+    "UserPreference",
+    "DiscretizationPlan",
+    "PreconditionerPlan",
+    "CouplingPlan",
+    "BufferPlan",
+    "ExecutionPlan",
+    "PolicySynthesizer",
+]
+
+
+@dataclass(frozen=True)
+class UserPreference:
+    """High-level semantic intent supplied by a user or upstream AI Agent."""
+
+    priority: PriorityMode = "balanced"
+    require_determinism: bool = False
+    conservation_tol: float = 1.0e-3
+    vram_budget_gb: float | None = None
+
+
+@dataclass(frozen=True)
+class DiscretizationPlan:
+    elastic_element: str  # "sri_hex8" | "p1_tet" | "discrete_shell" | "none"
+    mpm_p2g_mode: str  # "colored_8_block_gather" | "atomic_pic" | "none"
+    use_analytic_subvoxel_seal: bool
+
+
+@dataclass(frozen=True)
+class PreconditionerPlan:
+    mpm_solver: str  # "coarse_voxel_vcycle_pcg" | "colored_gs" | "none"
+    elastic_precond: str  # "morton_sa_amg_gpu" | "mas_rbm_gpu" | "none"
+    elastic_sa_omega: float
+    elastic_max_precond_reuse: int
+    rigid_pgs_mode: str  # "smem_tiled" | "edge_colored_global_gs" | "none"
+    rigid_deterministic_sort: bool
+
+
+@dataclass(frozen=True)
+class CouplingPlan:
+    tier: str  # "none" | "tier_a_explicit_substep" | "tier_b_robin_anderson" | "tier_c_local_schur"
+    initial_substeps_M: int
+    mpm_stride: int
+    extrap_beta: float
+    robin_impedance_gain: float
+    anderson_window: int
+
+
+@dataclass(frozen=True)
+class BufferPlan:
+    rigid_contact_max: int
+    free_body_constraint_max: int
+    lazy_vdb_enabled: bool
+    lazy_vdb_halo: int
+    max_cfl_safe_skip: int
+    allow_dynamic_resize: bool = True
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Immutable, serializable execution plan compiled by PolicySynthesizer."""
+
+    discretization: DiscretizationPlan
+    preconditioner: PreconditionerPlan
+    coupling: CouplingPlan
+    buffers: BufferPlan
+    graph_ownership: dict[str, str]
+    rationale: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+
+class PolicySynthesizer:
+    """Pure-function declarative policy compiler driven solely by dimensionless invariants."""
+
+    @staticmethod
+    def synthesize(desc: SceneDescriptor, pref: UserPreference | None = None) -> ExecutionPlan:
+        p = pref or UserPreference()
+        domains = set(desc.domains_present)
+        rationale: dict[str, str] = {}
+
+        # 1. Discretization selection (eliminate locking & sub-voxel leakage at the source)
+        if "elastic" in domains:
+            if desc.max_aspect_ratio >= 4.0 or desc.max_poissons_ratio >= 0.42:
+                el_elem = "sri_hex8"
+                rationale["discretization.elastic"] = (
+                    f"High aspect ratio ({desc.max_aspect_ratio:.1f}) or near-incompressible "
+                    f"(nu={desc.max_poissons_ratio:.2f}) -> SRI-Hex8 prevents shear/volumetric locking."
+                )
+            else:
+                el_elem = "p1_tet"
+                rationale["discretization.elastic"] = "Well-conditioned bulk geometry -> P1 tetrahedral FEM."
+        elif "cloth" in domains:
+            el_elem = "discrete_shell"
+            rationale["discretization.elastic"] = "Thin surface manifold -> Wardetzky quadratic discrete shell."
+        else:
+            el_elem = "none"
+
+        if "mpm" in domains:
+            if p.require_determinism or desc.num_particles >= 100_000:
+                p2g_mode = "colored_8_block_gather"
+                rationale["discretization.mpm_p2g"] = (
+                    "Determinism requested or N_p >= 100k -> conflict-free 8-color Block-Gather P2G."
+                )
+            else:
+                p2g_mode = "atomic_pic"
+                rationale["discretization.mpm_p2g"] = "Small non-deterministic particle cloud -> standard PIC."
+        else:
+            p2g_mode = "none"
+
+        use_seal = "mpm" in domains and (0.0 < desc.min_clearance_to_voxel_ratio < 0.5)
+        if use_seal:
+            rationale["discretization.subvoxel_seal"] = (
+                f"Sub-voxel clearance ratio ({desc.min_clearance_to_voxel_ratio:.3f} < 0.5) "
+                "-> enable AnalyticSDFSealGPU + conservative impulse harvest."
+            )
+
+        # 2. Native-hierarchy preconditioner selection
+        if "mpm" in domains:
+            mpm_solver = "coarse_voxel_vcycle_pcg" if (desc.num_particles >= 10_000 or p.priority == "high_fidelity") else "colored_gs"
+            rationale["preconditioner.mpm"] = (
+                "Coarse-Voxel 2-Level V-Cycle PCG exploits native 1^3->2^3 voxel hierarchy."
+                if mpm_solver == "coarse_voxel_vcycle_pcg"
+                else "Small grid -> local Colored GS smoother."
+            )
+        else:
+            mpm_solver = "none"
+
+        if "elastic" in domains or "cloth" in domains:
+            use_sa = desc.max_aspect_ratio >= 3.0 or desc.stiffness_contrast >= 10.0 or p.priority == "high_fidelity"
+            el_precond = "morton_sa_amg_gpu" if use_sa else "mas_rbm_gpu"
+            sa_omega = 0.67 if use_sa else 0.0
+            reuse_steps = 4 if p.priority == "realtime" else (2 if p.priority == "balanced" else 0)
+            rationale["preconditioner.elastic"] = (
+                f"PCA isotropic Morton + GPU SA-AMG (omega={sa_omega}) for high aspect/stiffness contrast."
+                if use_sa
+                else "PCA isotropic Morton + GPU 6-DOF RBM MAS preconditioner."
+            )
+        else:
+            el_precond = "none"
+            sa_omega = 0.0
+            reuse_steps = 0
+
+        if "rigid" in domains:
+            if desc.num_dynamic_bodies >= 400:
+                rigid_pgs = "edge_colored_global_gs"
+                rationale["preconditioner.rigid"] = (
+                    f"N_bodies={desc.num_dynamic_bodies} >= 400 exceeds SMEM staging -> "
+                    "Edge-Colored omega=1.0 global parallel GS."
+                )
+            else:
+                rigid_pgs = "smem_tiled"
+                rationale["preconditioner.rigid"] = "Fits in CUDA shared memory -> tiled SMEM Gauss-Seidel."
+            rigid_det = bool(p.require_determinism or desc.num_worlds > 1)
+        else:
+            rigid_pgs = "none"
+            rigid_det = False
+
+        # 3. 3-Tier asynchronous coupling selection
+        if len(domains) > 1:
+            tier, tier_reason = select_coupling_tier(
+                impedance_ratio_Z=desc.impedance_ratio_Z,
+                interface_dofs=desc.interface_dofs,
+                timescale_ratio_T=desc.timescale_ratio_T,
+                is_nonsmooth=desc.has_nonsmooth_contact_or_plasticity,
+            )
+            rationale["coupling.tier"] = tier_reason
+            init_M = int(min(8, max(1, 2 ** round(math.log2(max(1.0, desc.timescale_ratio_T))))))
+            if p.priority == "realtime" and tier != "tier_c_local_schur":
+                mpm_stride = 2 if "mpm" in domains else 1
+            else:
+                mpm_stride = 1
+            extrap_beta = 0.5 if mpm_stride > 1 or init_M > 1 else 0.0
+            robin_gain = 15.0 if tier == "tier_b_robin_anderson" else 0.0
+            anderson_w = 6 if tier == "tier_b_robin_anderson" else 0
+        else:
+            tier = "none"
+            init_M = 1
+            mpm_stride = 1
+            extrap_beta = 0.0
+            robin_gain = 0.0
+            anderson_w = 0
+
+        # 4. Topology-driven dynamic buffer capacities (eliminating silent contact truncation!)
+        contact_max = max(4096, int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24))))
+        fb_max = max(512, min(131072, int(desc.num_dynamic_bodies * max(24, desc.expected_max_contact_degree * 3))))
+        lazy_vdb = "mpm" in domains
+        lazy_halo = 3 if p.priority == "realtime" else 2
+        cfl_skip = 16 if p.priority == "realtime" else (8 if p.priority == "balanced" else 2)
+        rationale["buffers"] = (
+            f"Estimated {desc.estimated_contacts} contacts (d_max~{desc.expected_max_contact_degree}) "
+            f"-> rigid_contact_max={contact_max}, CFL safe-skip={cfl_skip}."
+        )
+
+        # 5. Single-owner CUDA Graph ownership plan
+        graph_own: dict[str, str] = {}
+        if "rigid" in domains:
+            graph_own["rigid"] = "recordable" if rigid_pgs != "none" else "dynamic"
+        if "elastic" in domains or "cloth" in domains:
+            graph_own["elastic"] = "recordable"
+        if "mpm" in domains:
+            graph_own["mpm"] = "dynamic"
+        fast_modes = [v for k, v in graph_own.items() if k != "mpm"]
+        graph_own["coordinator_fast_graph"] = (
+            "enabled" if (fast_modes and all(m == "recordable" for m in fast_modes)) else "delegated_or_eager"
+        )
+
+        return ExecutionPlan(
+            discretization=DiscretizationPlan(
+                elastic_element=el_elem,
+                mpm_p2g_mode=p2g_mode,
+                use_analytic_subvoxel_seal=use_seal,
+            ),
+            preconditioner=PreconditionerPlan(
+                mpm_solver=mpm_solver,
+                elastic_precond=el_precond,
+                elastic_sa_omega=sa_omega,
+                elastic_max_precond_reuse=reuse_steps,
+                rigid_pgs_mode=rigid_pgs,
+                rigid_deterministic_sort=rigid_det,
+            ),
+            coupling=CouplingPlan(
+                tier=tier,
+                initial_substeps_M=init_M,
+                mpm_stride=mpm_stride,
+                extrap_beta=extrap_beta,
+                robin_impedance_gain=robin_gain,
+                anderson_window=anderson_w,
+            ),
+            buffers=BufferPlan(
+                rigid_contact_max=contact_max,
+                free_body_constraint_max=fb_max,
+                lazy_vdb_enabled=lazy_vdb,
+                lazy_vdb_halo=lazy_halo,
+                max_cfl_safe_skip=cfl_skip,
+                allow_dynamic_resize=True,
+            ),
+            graph_ownership=graph_own,
+            rationale=rationale,
+        )

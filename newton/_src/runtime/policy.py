@@ -208,9 +208,10 @@ class PolicySynthesizer:
             robin_gain = 0.0
             anderson_w = 0
 
-        # 4. Topology-driven dynamic buffer capacities (eliminating silent contact truncation!)
+        # 4. Topology-driven dynamic buffer capacities (eliminating silent contact & row truncation!)
         contact_max = max(4096, int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24))))
-        fb_max = max(512, min(131072, int(desc.num_dynamic_bodies * max(24, desc.expected_max_contact_degree * 3))))
+        # Each contact generates 3 constraint rows (1 normal + 2 friction tangents)
+        fb_max = max(512, min(262144, int(3 * contact_max)))
         lazy_vdb = "mpm" in domains
         lazy_halo = 3 if p.priority == "realtime" else 2
         cfl_skip = 16 if p.priority == "realtime" else (8 if p.priority == "balanced" else 2)

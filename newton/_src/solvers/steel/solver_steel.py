@@ -47,10 +47,13 @@ from .contact_torsion import (
     validate_torsion_step,
 )
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
+from .edge_colored_pgs import EdgeColoredParallelPGS
 from .parallel_global_pgs import (
     apply_dv_to_v_scratch_kernel,
     count_mf_body_degree_kernel,
     flush_scratch_to_v_out_kernel,
+    pgs_mf_overflow_contact_pass_kernel,
+    pgs_mf_overflow_friction_pass_kernel,
     pgs_mf_parallel_contact_pass_kernel,
     pgs_mf_parallel_friction_pass_kernel,
     stage_v_out_to_scratch_kernel,
@@ -2030,6 +2033,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
+        use_edge_colored_pgs: bool = True,
+        edge_colored_max_colors: int = 8,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2768,6 +2773,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._contact_warmstart = bool(contact_warmstart)
         self.contact_warmstart_decay = contact_warmstart_decay
         self._enable_restitution = bool(enable_restitution)
+        self._use_edge_colored_pgs = bool(use_edge_colored_pgs)
+        self._edge_colored_max_colors = max(1, int(edge_colored_max_colors))
+        self._edge_colored_pgs: EdgeColoredParallelPGS | None = None
         self.restitution_velocity_threshold = restitution_velocity_threshold
         self.contact_speculative_scale = contact_speculative_scale
         self.contact_gap_gate = contact_gap_gate
@@ -6837,6 +6845,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dtype=int,
                     device=model.device,
                 )
+                if model.device.is_cuda and self._use_edge_colored_pgs and mf_rows > 0:
+                    self._edge_colored_pgs = EdgeColoredParallelPGS(
+                        world_count=self._world_count,
+                        max_mf_rows=mf_rows,
+                        max_bodies=max(1, (self._max_world_dofs + 5) // 6),
+                        max_colors=self._edge_colored_max_colors,
+                        device=model.device,
+                    )
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
@@ -12631,8 +12647,110 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=dev,
         )
+        use_ec = self._use_edge_colored_pgs and self._edge_colored_pgs is not None
+        if use_ec:
+            self._edge_colored_pgs.color_active_contacts(
+                self._mf_contact_rows_end,
+                self._mf_constraint_count,
+                self._mf_row_type,
+                self._mf_dof_a,
+                self._mf_dof_b,
+            )
+
         for it in range(int(iterations)):
             global_iter = int(iteration_offset) + it
+            active_fric = int(global_iter >= int(friction_start_iteration))
+            if use_ec:
+                # 1. Conflict-free omega=1.0 in-place parallel Gauss-Seidel on edge-colored contacts
+                self._edge_colored_pgs.sweep_colored(
+                    mf_contact_rows_end=self._mf_contact_rows_end,
+                    mf_constraint_count=self._mf_constraint_count,
+                    mf_row_type=self._mf_row_type,
+                    mf_row_parent=self._mf_row_parent,
+                    mf_row_mu=self._mf_row_mu,
+                    mf_dof_a=self._mf_dof_a,
+                    mf_dof_b=self._mf_dof_b,
+                    mf_eff_mass_inv=self._mf_eff_mass_inv,
+                    mf_rhs=self._cpu_mf_meta_rhs,
+                    mf_J_a=self._mf_J_a,
+                    mf_J_b=self._mf_J_b,
+                    mf_MiJt_a=self._mf_MiJt_a,
+                    mf_MiJt_b=self._mf_MiJt_b,
+                    mf_row_w=self._mf_row_w,
+                    omega=self._relaxation,
+                    regularize=int(regularize),
+                    active_friction=active_fric,
+                    v_scratch=self._cpu_mf_gs_v,
+                    mf_impulses=self._mf_impulses,
+                )
+                # 2. Degree-damped fallback ONLY for residual uncolored overflow rows (row_color < 0)
+                wp.launch(
+                    pgs_mf_overflow_contact_pass_kernel,
+                    dim=(wc, max_mf),
+                    inputs=[
+                        self._mf_contact_rows_end,
+                        self._mf_constraint_count,
+                        self._mf_row_type,
+                        self._mf_dof_a,
+                        self._mf_dof_b,
+                        self._mf_eff_mass_inv,
+                        self._cpu_mf_meta_rhs,
+                        self._mf_J_a,
+                        self._mf_J_b,
+                        self._mf_MiJt_a,
+                        self._mf_MiJt_b,
+                        self._mf_row_w,
+                        self._mf_body_degree,
+                        self._edge_colored_pgs.row_color,
+                        self._relaxation,
+                        int(regularize),
+                        self._cpu_mf_gs_v,
+                        self._mf_impulses,
+                        self._cpu_mf_gs_dv,
+                    ],
+                    device=dev,
+                )
+                wp.launch(
+                    apply_dv_to_v_scratch_kernel,
+                    dim=(wc, dofs),
+                    inputs=[self._cpu_mf_gs_v, self._cpu_mf_gs_dv],
+                    device=dev,
+                )
+                wp.launch(
+                    pgs_mf_overflow_friction_pass_kernel,
+                    dim=(wc, max_mf),
+                    inputs=[
+                        self._mf_contact_rows_end,
+                        self._mf_constraint_count,
+                        self._mf_row_type,
+                        self._mf_row_parent,
+                        self._mf_row_mu,
+                        self._mf_dof_a,
+                        self._mf_dof_b,
+                        self._mf_eff_mass_inv,
+                        self._cpu_mf_meta_rhs,
+                        self._mf_J_a,
+                        self._mf_J_b,
+                        self._mf_MiJt_a,
+                        self._mf_MiJt_b,
+                        self._mf_body_degree,
+                        self._edge_colored_pgs.row_color,
+                        self._relaxation,
+                        active_fric,
+                        self._cpu_mf_gs_v,
+                        self._mf_impulses,
+                        self._cpu_mf_gs_dv,
+                    ],
+                    device=dev,
+                )
+                wp.launch(
+                    apply_dv_to_v_scratch_kernel,
+                    dim=(wc, dofs),
+                    inputs=[self._cpu_mf_gs_v, self._cpu_mf_gs_dv],
+                    device=dev,
+                )
+                continue
+
             wp.launch(
                 pgs_mf_parallel_contact_pass_kernel,
                 dim=(wc, max_mf),
@@ -12683,7 +12801,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._mf_MiJt_b,
                     self._mf_body_degree,
                     self._relaxation,
-                    int(global_iter >= int(friction_start_iteration)),
+                    active_fric,
                     self._cpu_mf_gs_v,
                     self._mf_impulses,
                     self._cpu_mf_gs_dv,
@@ -12718,7 +12836,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """CPU / global-memory fallback: runs GPU parallel PGS on large free-body CUDA worlds."""
         if (
             self.model.device.is_cuda
-            and self._impulses.shape[1] == 0
+            and self._composite_articulation_count == 0
             and int(row_phase) in (0, 1, 4)
             and self._mf_impulses.shape[1] > 0
         ):

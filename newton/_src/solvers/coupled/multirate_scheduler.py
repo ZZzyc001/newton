@@ -31,6 +31,14 @@ class MultiRateConfig:
     mpm_stride: int = 1
     # Enable pre-captured CUDA Graph replay per sub-cycle factor M for fast domains
     enable_fast_graph: bool = False
+    # Layer 3 coupling tier ("auto" | "tier_a_explicit_substep" | "tier_b_robin_anderson" | "tier_c_local_schur")
+    coupling_tier: str = "auto"
+    # Centered 2nd-order zero-mean wrench extrapolation factor in [0, 1] (0 = zero-order hold)
+    extrap_beta: float = 0.5
+    # Local Robin impedance damping gain [1/s] stabilizing fast sub-steps under added mass (0 = off)
+    robin_impedance_gain: float = 0.0
+    # Matrix-free IQN-ILS Anderson history window for Tier B interface coupling
+    anderson_window: int = 6
     # Optional conservation telemetry
     audit_conservation: bool = False
 
@@ -44,10 +52,12 @@ class CouplingTelemetry:
     rigid_substeps: int = 0
     elastic_substeps: int = 0
     current_M: int = 1
+    active_tier: str = "tier_a_explicit_substep"
     m_history: list[int] = field(default_factory=list)
     hotspot_history: list[float] = field(default_factory=list)
     max_linear_impulse_err: float = 0.0
     max_angular_impulse_err: float = 0.0
+    interface_residual: float = 0.0
     fast_graph_captures: int = 0
     fast_graph_hits: int = 0
 

@@ -81,31 +81,47 @@ class MPMDomainAdapter:
         raw_body_wrench: Any,
     ) -> None:
         import warp as wp
-        from .coupled_n_kernels import harvest_mpm_wrenches_zerocopy_kernel
+        from .coupled_n_kernels import (
+            harvest_mpm_wrenches_zerocopy_kernel,
+            inject_analytic_seal_reaction_kernel,
+        )
 
         raw_body_wrench.zero_()
         if H <= 0.0:
             return
         impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
-        if collider_ids is None or collider_ids.shape[0] == 0:
-            return
-        body_q = state_mpm.body_q if state_mpm.body_q is not None else model.body_q
-        wp.launch(
-            harvest_mpm_wrenches_zerocopy_kernel,
-            dim=collider_ids.shape[0],
-            inputs=[
-                1.0 / float(H),
-                collider_ids,
-                impulses,
-                positions,
-                self.solver.collider_body_index,
-                model.body_com,
-                body_q,
-                model.body_inv_mass,
-                raw_body_wrench,
-            ],
-            device=model.device,
-        )
+        if collider_ids is not None and collider_ids.shape[0] > 0:
+            body_q = state_mpm.body_q if state_mpm.body_q is not None else model.body_q
+            wp.launch(
+                harvest_mpm_wrenches_zerocopy_kernel,
+                dim=collider_ids.shape[0],
+                inputs=[
+                    1.0 / float(H),
+                    collider_ids,
+                    impulses,
+                    positions,
+                    self.solver.collider_body_index,
+                    model.body_com,
+                    body_q,
+                    model.body_inv_mass,
+                    raw_body_wrench,
+                ],
+                device=model.device,
+            )
+        # Fold AnalyticSDFSealGPU piston reaction force into momentum-conserving coupling wrench
+        seal = getattr(self.solver, "_analytic_seal", None)
+        if seal is not None and getattr(seal.config, "piston_body_idx", -1) >= 0:
+            wp.launch(
+                inject_analytic_seal_reaction_kernel,
+                dim=1,
+                inputs=[
+                    int(seal.config.piston_body_idx),
+                    seal.piston_reaction_fz,
+                    model.body_inv_mass,
+                    raw_body_wrench,
+                ],
+                device=model.device,
+            )
 
     @staticmethod
     def copy_skipped_particle_state(model: Any, state_in: Any, state_out: Any) -> None:

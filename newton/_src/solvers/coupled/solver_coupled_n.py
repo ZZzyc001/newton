@@ -78,10 +78,14 @@ class SolverCoupledN:
         if n_bodies > 0:
             self._raw_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._eff_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
+            self._prev_eff_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
+            self._ref_body_qd = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._saved_ext_body_f = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
         else:
             self._raw_body_wrench = None
             self._eff_body_wrench = None
+            self._prev_eff_body_wrench = None
+            self._ref_body_qd = None
             self._saved_ext_body_f = None
 
         self._hotspot_dev = wp.zeros(1, dtype=float, device=self.device)
@@ -126,6 +130,10 @@ class SolverCoupledN:
             self._raw_body_wrench.zero_()
         if self._eff_body_wrench is not None:
             self._eff_body_wrench.zero_()
+        if self._prev_eff_body_wrench is not None:
+            self._prev_eff_body_wrench.zero_()
+        if self._ref_body_qd is not None:
+            self._ref_body_qd.zero_()
         self._hotspot_dev.zero_()
         self.scheduler.reset()
 
@@ -162,6 +170,8 @@ class SolverCoupledN:
 
         if self._raw_body_wrench is None or self._eff_body_wrench is None:
             return
+        if self._prev_eff_body_wrench is not None:
+            wp.copy(self._prev_eff_body_wrench, self._eff_body_wrench)
         wp.launch(
             relax_and_apply_wrench_kernel,
             dim=self._raw_body_wrench.shape[0],
@@ -212,16 +222,26 @@ class SolverCoupledN:
         M: int,
     ) -> None:
         import warp as wp
-        from .coupled_n_kernels import add_coupling_wrench_to_body_f_kernel
+        from .coupled_n_kernels import (
+            add_coupling_wrench_to_body_f_kernel,
+            add_extrapolated_robin_wrench_kernel,
+        )
 
         if not self.fast_domains:
             return
         h = float(H) / float(M)
         n_bodies = int(getattr(self.model, "body_count", 0) or 0)
+        use_extrap_robin = (
+            self._prev_eff_body_wrench is not None
+            and self._ref_body_qd is not None
+            and (self.config.extrap_beta > 0.0 or self.config.robin_impedance_gain > 0.0)
+        )
 
         def _run_fast_body() -> None:
             if self._saved_ext_body_f is not None and state_in.body_f is not None:
                 wp.copy(self._saved_ext_body_f, state_in.body_f)
+            if use_extrap_robin and state_in.body_qd is not None:
+                wp.copy(self._ref_body_qd, state_in.body_qd)
 
             cur_in = state_in
             for sub in range(M):
@@ -230,12 +250,33 @@ class SolverCoupledN:
                 if self._saved_ext_body_f is not None and cur_in.body_f is not None:
                     wp.copy(cur_in.body_f, self._saved_ext_body_f)
                     if self._eff_body_wrench is not None:
-                        wp.launch(
-                            add_coupling_wrench_to_body_f_kernel,
-                            dim=n_bodies,
-                            inputs=[self._eff_body_wrench, self.model.body_inv_mass, cur_in.body_f],
-                            device=self.device,
-                        )
+                        if use_extrap_robin and cur_in.body_qd is not None:
+                            # Centered normalized offset in (-0.5, +0.5): strictly zero-mean over M substeps
+                            tau_c = ((sub + 0.5) / float(M) - 0.5) if M > 1 else 0.0
+                            wp.launch(
+                                add_extrapolated_robin_wrench_kernel,
+                                dim=n_bodies,
+                                inputs=[
+                                    self._eff_body_wrench,
+                                    self._prev_eff_body_wrench,
+                                    float(tau_c),
+                                    float(self.config.extrap_beta),
+                                    float(self.config.robin_impedance_gain),
+                                    cur_in.body_qd,
+                                    self._ref_body_qd,
+                                    self.model.body_mass,
+                                    self.model.body_inv_mass,
+                                    cur_in.body_f,
+                                ],
+                                device=self.device,
+                            )
+                        else:
+                            wp.launch(
+                                add_coupling_wrench_to_body_f_kernel,
+                                dim=n_bodies,
+                                inputs=[self._eff_body_wrench, self.model.body_inv_mass, cur_in.body_f],
+                                device=self.device,
+                            )
 
                 step_contacts = contacts
                 if self.rigid_collision_pipeline is not None and self._sub_contacts is not None:

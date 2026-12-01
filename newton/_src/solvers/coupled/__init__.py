@@ -9,10 +9,20 @@
 from .domain_adapters import (
     CouplingInterfaceV2,
     ElasticDomainAdapter,
+    GraphMode,
     MPMDomainAdapter,
     RigidDomainAdapter,
+    infer_solver_graph_mode,
 )
 from .interface import CouplingInterface
+from .interface_coupling import (
+    CompactLocalSchurSolver,
+    ConservativeImpulseWindow,
+    CouplingTier,
+    InterfaceAndersonAccelerator,
+    InterfaceExchangeSummary,
+    select_coupling_tier,
+)
 from .model_view import ModelView
 from .multirate_scheduler import (
     CouplingTelemetry,
@@ -26,10 +36,16 @@ from .solver_coupled_n import SolverCoupledN
 from .solver_coupled_proxy import SolverCoupledProxy
 
 __all__ = [
+    "CompactLocalSchurSolver",
+    "ConservativeImpulseWindow",
     "CouplingInterface",
     "CouplingInterfaceV2",
     "CouplingTelemetry",
+    "CouplingTier",
     "ElasticDomainAdapter",
+    "GraphMode",
+    "InterfaceAndersonAccelerator",
+    "InterfaceExchangeSummary",
     "MPMDomainAdapter",
     "ModelView",
     "MultiRateConfig",
@@ -39,5 +55,7 @@ __all__ = [
     "SolverCoupledADMM",
     "SolverCoupledN",
     "SolverCoupledProxy",
+    "infer_solver_graph_mode",
+    "select_coupling_tier",
     "update_multirate_factor",
 ]

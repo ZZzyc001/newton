@@ -134,3 +134,48 @@ def copy_particle_kinematics_kernel(
     p = wp.tid()
     dst_q[p] = src_q[p]
     dst_qd[p] = src_qd[p]
+
+
+@wp.kernel
+def inject_analytic_seal_reaction_kernel(
+    piston_body_idx: int,
+    seal_reaction_fz: wp.array[float],
+    body_inv_mass: wp.array[float],
+    out_raw_wrench: wp.array[wp.spatial_vector],
+):
+    """Fold AnalyticSDFSealGPU piston reaction force into raw body wrench (exact Newton 3rd law)."""
+    tid = wp.tid()
+    if tid != 0 or piston_body_idx < 0 or piston_body_idx >= body_inv_mass.shape[0]:
+        return
+    if body_inv_mass[piston_body_idx] <= 0.0:
+        return
+    fz = seal_reaction_fz[0]
+    if wp.isfinite(fz) and fz != 0.0:
+        wp.atomic_add(out_raw_wrench, piston_body_idx, wp.spatial_vector(0.0, 0.0, fz, 0.0, 0.0, 0.0))
+
+
+@wp.kernel
+def add_extrapolated_robin_wrench_kernel(
+    curr_wrench: wp.array[wp.spatial_vector],
+    prev_wrench: wp.array[wp.spatial_vector],
+    tau_center: float,
+    extrap_beta: float,
+    robin_gain: float,
+    body_qd: wp.array[wp.spatial_vector],
+    ref_body_qd: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_inv_mass: wp.array[float],
+    body_f: wp.array[wp.spatial_vector],
+):
+    """Fused 2nd-order zero-mean wrench predictor + local Robin impedance stabilization."""
+    b = wp.tid()
+    if body_inv_mass[b] <= 0.0:
+        return
+    wc = curr_wrench[b]
+    wp_prev = prev_wrench[b]
+    w_pred = wc + (tau_center * extrap_beta) * (wc - wp_prev)
+    if robin_gain > 0.0:
+        dv = wp.spatial_top(body_qd[b]) - wp.spatial_top(ref_body_qd[b])
+        f_robin = -(robin_gain * body_mass[b]) * dv
+        w_pred = w_pred + wp.spatial_vector(f_robin, wp.vec3(0.0))
+    body_f[b] = body_f[b] + w_pred

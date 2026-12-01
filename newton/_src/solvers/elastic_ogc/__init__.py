@@ -4,6 +4,7 @@
 """Matrix-Free Implicit Elastic & Cloth Solver with Stiff-GIPC MAS Preconditioner & OGC."""
 
 from .coarse_space_gpu import GPUCoarseSpace, build_rbm_basis_cpu
+from .geometric_morton import build_geometric_morton_hierarchy_cpu, morton3d_codes_cpu
 from .hex8_sri import (
     build_hex_box_cpu,
     edges_from_hexes,

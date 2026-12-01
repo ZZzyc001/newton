@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from .coarse_space_gpu import GPUCoarseSpace, build_rbm_basis_cpu
+from .geometric_morton import build_geometric_morton_hierarchy_cpu
 from .hex8_sri import (
     build_hex_box_cpu,
     edges_from_hexes,
@@ -45,7 +46,10 @@ class ElasticOGCConfig:
     max_mas_levels: int = 6
     mas_reg_eps: float = 1.0e-7
     use_rbm_coarse: bool = True  # 6-DOF Rigid-Body-Mode coarse correction (100% GPU-resident)
+    use_morton_clustering: bool = True  # PCA + 3D Morton geometric clustering (replaces unweighted BFS)
     sa_amg_omega: float = 0.0  # > 0 enables 1-step Smoothed Aggregation prolongator P_SA = (I - w D^-1 A) P
+    lazy_precond_rho_threshold: float = 0.65  # Reuse Cholesky factors when PCG contraction rate < threshold
+    max_precond_reuse: int = 0  # Max consecutive Newton iters reusing MAS/coarse factors (0 = always refactor)
     use_cuda_graph: bool = False  # Capture fixed-iteration PCG loop into a CUDA Graph (zero host syncs)
     quasi_static: bool = False
     ogc: OGCContactConfig | None = None
@@ -696,13 +700,24 @@ class SolverElasticOGC:
         self.mass_wp = wp.array(mass_np, dtype=float, device=device)
 
         edges_cat = np.concatenate(all_edges, axis=0) if all_edges else np.zeros((0, 2), dtype=np.int32)
-        levels_cpu = build_mas_hierarchy_cpu(
-            self.num_verts,
-            edges_cat,
-            max_cluster_size=self.config.max_cluster_size,
-            max_levels=self.config.max_mas_levels,
-        )
+        if self.config.use_morton_clustering:
+            levels_cpu = build_geometric_morton_hierarchy_cpu(
+                v0,
+                max_cluster_size=self.config.max_cluster_size,
+                max_levels=self.config.max_mas_levels,
+            )
+        else:
+            levels_cpu = build_mas_hierarchy_cpu(
+                self.num_verts,
+                edges_cat,
+                max_cluster_size=self.config.max_cluster_size,
+                max_levels=self.config.max_mas_levels,
+            )
         self.mas = MASPreconditionerGPU(levels_cpu, device=device)
+        self._precond_ready: bool = False
+        self._precond_reuse_count: int = 0
+        self._last_pcg_contraction: float = 1.0
+        self._precond_reuses_total: int = 0
 
         # Persistent solver workspaces (allocated ONCE)
         self.x_wp = wp.array(v0, dtype=wp.vec3, device=device)
@@ -742,12 +757,13 @@ class SolverElasticOGC:
     def enrich_state(self, state: Any) -> None:
         del state
 
-    def _assemble_grad_and_mas(self, inv_h2: float) -> None:
+    def _assemble_grad_and_mas(self, inv_h2: float, *, refactor_precond: bool = True) -> None:
         import warp as wp
 
         self._grad.zero_()
         self._nodal_diag.zero_()
-        self.mas.zero_blocks()
+        if refactor_precond:
+            self.mas.zero_blocks()
 
         if self.num_tets > 0:
             wp.launch(
@@ -756,25 +772,26 @@ class SolverElasticOGC:
                 inputs=[self.x_wp, self.tets_wp, self.Dm_inv_wp, self.rest_vol_wp, self.mu, self.lam, self._grad],
                 device=self.device,
             )
-            for lv in range(self.mas.num_levels):
-                wp.launch(
-                    self.ek["tet_mas"],
-                    dim=self.num_tets,
-                    inputs=[
-                        self.x_wp,
-                        self.tets_wp,
-                        self.Dm_inv_wp,
-                        self.rest_vol_wp,
-                        self.pinned_wp,
-                        self.mu,
-                        self.lam,
-                        self.mas.fine_to_cluster_wp[lv],
-                        self.mas.fine_to_slot_wp[lv],
-                        self.mas.block_dims[lv],
-                        self.mas.blocks_wp[lv],
-                    ],
-                    device=self.device,
-                )
+            if refactor_precond:
+                for lv in range(self.mas.num_levels):
+                    wp.launch(
+                        self.ek["tet_mas"],
+                        dim=self.num_tets,
+                        inputs=[
+                            self.x_wp,
+                            self.tets_wp,
+                            self.Dm_inv_wp,
+                            self.rest_vol_wp,
+                            self.pinned_wp,
+                            self.mu,
+                            self.lam,
+                            self.mas.fine_to_cluster_wp[lv],
+                            self.mas.fine_to_slot_wp[lv],
+                            self.mas.block_dims[lv],
+                            self.mas.blocks_wp[lv],
+                        ],
+                        device=self.device,
+                    )
 
         if self.num_hexes > 0:
             wp.launch(
@@ -787,21 +804,22 @@ class SolverElasticOGC:
                 ],
                 device=self.device,
             )
-            for lv in range(self.mas.num_levels):
-                wp.launch(
-                    self.hk["mas"],
-                    dim=(self.num_hexes, 8, 8),
-                    inputs=[
-                        self.hexes_wp,
-                        self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
-                        self.pinned_wp, self.mu, self.lam,
-                        self.mas.fine_to_cluster_wp[lv],
-                        self.mas.fine_to_slot_wp[lv],
-                        self.mas.block_dims[lv],
-                        self.mas.blocks_wp[lv],
-                    ],
-                    device=self.device,
-                )
+            if refactor_precond:
+                for lv in range(self.mas.num_levels):
+                    wp.launch(
+                        self.hk["mas"],
+                        dim=(self.num_hexes, 8, 8),
+                        inputs=[
+                            self.hexes_wp,
+                            self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
+                            self.pinned_wp, self.mu, self.lam,
+                            self.mas.fine_to_cluster_wp[lv],
+                            self.mas.fine_to_slot_wp[lv],
+                            self.mas.block_dims[lv],
+                            self.mas.blocks_wp[lv],
+                        ],
+                        device=self.device,
+                    )
 
         if self.num_edges > 0:
             wp.launch(
@@ -810,23 +828,24 @@ class SolverElasticOGC:
                 inputs=[self.x_wp, self.edges_wp, self.edge_rest_wp, self.k_stretch, self._grad],
                 device=self.device,
             )
-            for lv in range(self.mas.num_levels):
-                wp.launch(
-                    self.ek["stretch_mas"],
-                    dim=self.num_edges,
-                    inputs=[
-                        self.x_wp,
-                        self.edges_wp,
-                        self.edge_rest_wp,
-                        self.pinned_wp,
-                        self.k_stretch,
-                        self.mas.fine_to_cluster_wp[lv],
-                        self.mas.fine_to_slot_wp[lv],
-                        self.mas.block_dims[lv],
-                        self.mas.blocks_wp[lv],
-                    ],
-                    device=self.device,
-                )
+            if refactor_precond:
+                for lv in range(self.mas.num_levels):
+                    wp.launch(
+                        self.ek["stretch_mas"],
+                        dim=self.num_edges,
+                        inputs=[
+                            self.x_wp,
+                            self.edges_wp,
+                            self.edge_rest_wp,
+                            self.pinned_wp,
+                            self.k_stretch,
+                            self.mas.fine_to_cluster_wp[lv],
+                            self.mas.fine_to_slot_wp[lv],
+                            self.mas.block_dims[lv],
+                            self.mas.blocks_wp[lv],
+                        ],
+                        device=self.device,
+                    )
 
         if self.num_hinges > 0:
             wp.launch(
@@ -835,22 +854,23 @@ class SolverElasticOGC:
                 inputs=[self.x_wp, self.hinges_wp, self.hinge_w_wp, self.k_bend, self._grad],
                 device=self.device,
             )
-            for lv in range(self.mas.num_levels):
-                wp.launch(
-                    self.ek["bend_mas"],
-                    dim=self.num_hinges,
-                    inputs=[
-                        self.hinges_wp,
-                        self.hinge_w_wp,
-                        self.pinned_wp,
-                        self.k_bend,
-                        self.mas.fine_to_cluster_wp[lv],
-                        self.mas.fine_to_slot_wp[lv],
-                        self.mas.block_dims[lv],
-                        self.mas.blocks_wp[lv],
-                    ],
-                    device=self.device,
-                )
+            if refactor_precond:
+                for lv in range(self.mas.num_levels):
+                    wp.launch(
+                        self.ek["bend_mas"],
+                        dim=self.num_hinges,
+                        inputs=[
+                            self.hinges_wp,
+                            self.hinge_w_wp,
+                            self.pinned_wp,
+                            self.k_bend,
+                            self.mas.fine_to_cluster_wp[lv],
+                            self.mas.fine_to_slot_wp[lv],
+                            self.mas.block_dims[lv],
+                            self.mas.blocks_wp[lv],
+                        ],
+                        device=self.device,
+                    )
 
         wp.launch(
             self.ok["add_inertia_ogc"],
@@ -874,18 +894,26 @@ class SolverElasticOGC:
             ],
             device=self.device,
         )
-        self.mas.add_nodal_diagonals_and_factorize(
-            self.pinned_wp, self._nodal_diag, reg_eps=self.config.mas_reg_eps
-        )
-        # Assemble & Cholesky-factorize 6-DOF RBM / SA-AMG coarse Galerkin matrix 100% on GPU
-        if self._coarse_gpu is not None:
-            self._coarse_gpu.assemble_and_factorize(
-                self._matvec,
-                inv_h2,
-                smooth_omega=float(self.config.sa_amg_omega),
-                nodal_diag=self._nodal_diag,
-                pinned=self.pinned_wp,
+        if refactor_precond:
+            self.mas.add_nodal_diagonals_and_factorize(
+                self.pinned_wp, self._nodal_diag, reg_eps=self.config.mas_reg_eps
             )
+            # Assemble & Cholesky-factorize 6-DOF RBM / SA-AMG coarse Galerkin matrix 100% on GPU
+            if self._coarse_gpu is not None:
+                self._coarse_gpu.assemble_and_factorize(
+                    self._matvec,
+                    inv_h2,
+                    smooth_omega=float(self.config.sa_amg_omega),
+                    nodal_diag=self._nodal_diag,
+                    pinned=self.pinned_wp,
+                )
+            self._precond_ready = True
+            self._precond_reuse_count = 0
+        else:
+            self._precond_reuse_count += 1
+            self._precond_reuses_total += 1
+            if self._coarse_gpu is not None:
+                self._coarse_gpu.reuses += 1
 
     def _apply_precond(self, r_wp: Any, z_wp: Any) -> None:
         self.mas.apply(self.pinned_wp, r_wp, z_wp)
@@ -1019,7 +1047,13 @@ class SolverElasticOGC:
         use_graph = self.config.use_cuda_graph and wp.get_device(self.device).is_cuda
 
         for _nit in range(self.config.newton_iters):
-            self._assemble_grad_and_mas(inv_h2)
+            can_reuse = (
+                self._precond_ready
+                and self.config.max_precond_reuse > 0
+                and self._precond_reuse_count < self.config.max_precond_reuse
+                and self._last_pcg_contraction <= self.config.lazy_precond_rho_threshold
+            )
+            self._assemble_grad_and_mas(inv_h2, refactor_precond=not can_reuse)
             if use_graph:
                 total_pcg_iters += self._solve_pcg_gpu_graph(inv_h2)
                 wp.launch(
@@ -1047,7 +1081,9 @@ class SolverElasticOGC:
                 break
 
             tol_sq = (self.config.pcg_rel_tol ** 2) * max(1.0e-12, rz0)
+            kit_done = 0
             for _kit in range(self.config.pcg_iters):
+                kit_done += 1
                 total_pcg_iters += 1
                 self._matvec(self._p, self._Ap, inv_h2)
                 pAp = self._dot(self._p, self._Ap)
@@ -1059,10 +1095,13 @@ class SolverElasticOGC:
                 self._apply_precond(self._r, self._z)
                 rz_new = self._dot(self._r, self._z)
                 if rz_new <= tol_sq:
+                    rz_old = rz_new
                     break
                 beta = rz_new / rz_old
                 wp.launch(self.ek["pcg_p"], dim=self.num_verts, inputs=[self._p, self._z, beta], device=self.device)
                 rz_old = rz_new
+            if kit_done > 0 and rz0 > 1.0e-24:
+                self._last_pcg_contraction = float((max(rz_old, 1.0e-30) / rz0) ** (0.5 / kit_done))
 
             wp.launch(
                 self.ok["clamped_update"],

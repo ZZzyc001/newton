@@ -51,6 +51,7 @@ from .edge_colored_pgs import EdgeColoredParallelPGS
 from .parallel_global_pgs import (
     apply_dv_to_v_scratch_kernel,
     count_mf_body_degree_kernel,
+    count_mf_overflow_body_degree_kernel,
     flush_scratch_to_v_out_kernel,
     pgs_mf_overflow_contact_pass_kernel,
     pgs_mf_overflow_friction_pass_kernel,
@@ -2034,7 +2035,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         use_edge_colored_pgs: bool = True,
-        edge_colored_max_colors: int = 8,
+        edge_colored_max_colors: int = 16,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -12655,6 +12656,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_row_type,
                 self._mf_dof_a,
                 self._mf_dof_b,
+            )
+            # Recompute body degree strictly over residual uncolored overflow rows (row_color < 0)
+            # so the overflow Jacobi pass is not over-damped by already-colored conflict-free rows.
+            self._mf_body_degree.zero_()
+            wp.launch(
+                count_mf_overflow_body_degree_kernel,
+                dim=(wc, max_mf),
+                inputs=[
+                    self._mf_contact_rows_end,
+                    self._mf_constraint_count,
+                    self._mf_row_type,
+                    self._mf_dof_a,
+                    self._mf_dof_b,
+                    self._edge_colored_pgs.row_color,
+                    self._mf_body_degree,
+                ],
+                device=dev,
             )
 
         for it in range(int(iterations)):

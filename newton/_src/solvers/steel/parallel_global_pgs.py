@@ -75,6 +75,31 @@ def count_mf_body_degree_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def count_mf_overflow_body_degree_kernel(
+    mf_contact_rows_end: wp.array[int],
+    mf_constraint_count: wp.array[int],
+    mf_row_type: wp.array2d[int],
+    mf_dof_a: wp.array2d[int],
+    mf_dof_b: wp.array2d[int],
+    row_color: wp.array2d[int],
+    body_degree: wp.array2d[int],
+):
+    """Count ONLY uncolored overflow contacts (``row_color < 0``) per body for tight Jacobi damping."""
+    world, cur = wp.tid()
+    m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
+    if cur >= m_end or row_color[world, cur] >= 0:
+        return
+    if mf_row_type[world, cur] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    da = mf_dof_a[world, cur]
+    db = mf_dof_b[world, cur]
+    if da >= 0:
+        wp.atomic_add(body_degree, world, da // 6, 1)
+    if db >= 0:
+        wp.atomic_add(body_degree, world, db // 6, 1)
+
+
+@wp.kernel(enable_backward=False)
 def pgs_mf_parallel_contact_pass_kernel(
     mf_contact_rows_end: wp.array[int],
     mf_constraint_count: wp.array[int],

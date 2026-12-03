@@ -1,25 +1,41 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for Wave 2 Newton Next features (CPU-safe, no GPU required)."""
+"""Unit tests for Wave 2 Newton Next features (CPU-safe, no GPU or warp required)."""
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+import sys
 import unittest
 
 import numpy as np
 
-from newton._src.solvers.coupled.multirate_scheduler import (
-    CouplingTelemetry,
-    MultiRateConfig,
-    MultiRateScheduler,
-)
-from newton._src.solvers.elastic_ogc.hex8_sri import (
-    build_hex_box_cpu,
-    edges_from_hexes,
-    precompute_hex8_sri_shape_grads_cpu,
-)
-from newton._src.solvers.implicit_mpm.analytic_sdf_seal import AnalyticVesselSealConfig
+SOLVERS_ROOT = Path(__file__).resolve().parents[1] / "_src" / "solvers"
+
+
+def _load_module(name: str, rel_path: str):
+    path = SOLVERS_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_mr_mod = _load_module("_w2_multirate_scheduler", "coupled/multirate_scheduler.py")
+_hex_mod = _load_module("_w2_hex8_sri", "elastic_ogc/hex8_sri.py")
+_seal_mod = _load_module("_w2_analytic_sdf_seal", "implicit_mpm/analytic_sdf_seal.py")
+
+CouplingTelemetry = _mr_mod.CouplingTelemetry
+MultiRateConfig = _mr_mod.MultiRateConfig
+MultiRateScheduler = _mr_mod.MultiRateScheduler
+build_hex_box_cpu = _hex_mod.build_hex_box_cpu
+edges_from_hexes = _hex_mod.edges_from_hexes
+precompute_hex8_sri_shape_grads_cpu = _hex_mod.precompute_hex8_sri_shape_grads_cpu
+AnalyticVesselSealConfig = _seal_mod.AnalyticVesselSealConfig
 
 
 class TestWave2Features(unittest.TestCase):

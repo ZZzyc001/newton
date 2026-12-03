@@ -23,6 +23,7 @@ from .governor import (
 from .introspector import (
     SceneDescriptor,
     SceneIntrospector,
+    estimate_packing_fraction,
     estimate_pca_aspect_ratio,
 )
 from .policy import (
@@ -53,5 +54,6 @@ __all__ = [
     "SceneIntrospector",
     "TimeBreakdownMs",
     "UserPreference",
+    "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
 ]

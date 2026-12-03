@@ -124,6 +124,7 @@ _SUBMODULES = frozenset(
         "geometry",
         "ik",
         "math",
+        "runtime",
         "selection",
         "sensors",
         "solvers",
@@ -134,7 +135,21 @@ _SUBMODULES = frozenset(
 )
 
 if _typing.TYPE_CHECKING:
-    from . import actuators, config, controllers, geometry, ik, math, selection, sensors, solvers, usd, utils, viewer
+    from . import (
+        actuators,
+        config,
+        controllers,
+        geometry,
+        ik,
+        math,
+        runtime,
+        selection,
+        sensors,
+        solvers,
+        usd,
+        utils,
+        viewer,
+    )
 else:
 
     def __getattr__(name: str):
@@ -154,6 +169,7 @@ __all__ += [
     "geometry",
     "ik",
     "math",
+    "runtime",
     "selection",
     "sensors",
     "solvers",

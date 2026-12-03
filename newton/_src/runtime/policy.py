@@ -170,11 +170,19 @@ class PolicySynthesizer:
 
         if "rigid" in domains:
             if desc.num_dynamic_bodies >= 400:
-                rigid_pgs = "edge_colored_global_gs"
-                rationale["preconditioner.rigid"] = (
-                    f"N_bodies={desc.num_dynamic_bodies} >= 400 exceeds SMEM staging -> "
-                    "Edge-Colored omega=1.0 global parallel GS."
-                )
+                if desc.expected_max_contact_degree <= 2:
+                    rigid_pgs = "parallel_global_jacobi"
+                    rationale["preconditioner.rigid"] = (
+                        f"N_bodies={desc.num_dynamic_bodies} >= 400 with sparse contact degree "
+                        f"(d_max={desc.expected_max_contact_degree} <= 2, pf={desc.packing_fraction:.4f}) -> "
+                        "low-launch global parallel Jacobi PGS (zero coloring overhead)."
+                    )
+                else:
+                    rigid_pgs = "edge_colored_global_gs"
+                    rationale["preconditioner.rigid"] = (
+                        f"N_bodies={desc.num_dynamic_bodies} >= 400 exceeds SMEM staging -> "
+                        "Edge-Colored omega=1.0 global parallel GS."
+                    )
             else:
                 rigid_pgs = "smem_tiled"
                 rationale["preconditioner.rigid"] = "Fits in CUDA shared memory -> tiled SMEM Gauss-Seidel."
@@ -209,9 +217,25 @@ class PolicySynthesizer:
             anderson_w = 0
 
         # 4. Topology-driven dynamic buffer capacities (eliminating silent contact & row truncation!)
-        contact_max = max(4096, int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24))))
-        # Each contact generates 3 constraint rows (1 normal + 2 friction tangents)
-        fb_max = max(512, min(262144, int(3 * contact_max)))
+        if desc.expected_max_contact_degree <= 2:
+            contact_max = max(
+                256,
+                int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 2 * desc.num_worlds))),
+            )
+        elif desc.contact_gap_m <= 0.005:
+            # Tight physical detection gap (<= 5 mm): keep small worlds in SMEM while avoiding N>=1024 peak overflow
+            contact_max = max(
+                256,
+                int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24 * desc.num_worlds))),
+            )
+        else:
+            contact_max = max(
+                4096,
+                int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24 * desc.num_worlds))),
+            )
+        # Each contact generates 3 constraint rows (1 normal + 2 friction tangents) per world
+        per_world_contacts = max(64, int(math.ceil(contact_max / max(1, desc.num_worlds))))
+        fb_max = max(256, min(786432, int(3 * per_world_contacts)))
         lazy_vdb = "mpm" in domains
         lazy_halo = 3 if p.priority == "realtime" else 2
         cfl_skip = 16 if p.priority == "realtime" else (8 if p.priority == "balanced" else 2)

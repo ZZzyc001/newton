@@ -82,6 +82,28 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         self.assertEqual(plan.preconditioner.rigid_pgs_mode, "edge_colored_global_gs")
         # Must prevent silent contact truncation (76k+ contacts on 1024 cubes -> buffer > 100k!)
         self.assertGreaterEqual(plan.buffers.rigid_contact_max, 100_000)
+        self.assertGreaterEqual(plan.buffers.free_body_constraint_max, 3 * plan.buffers.rigid_contact_max)
+
+    def test_sparse_zero_g_ballistic_cloud_uses_low_launch_jacobi_and_compact_buffers(self):
+        # 5000 well-separated boxes on a 0.40 m pitch lattice in 0g (pf ~ 0.001)
+        xs = np.linspace(0.0, 6.4, 17)
+        ys = np.linspace(0.0, 6.4, 17)
+        zs = np.linspace(0.0, 6.8, 18)
+        pts = np.array([[x, y, z] for x in xs for y in ys for z in zs], dtype=np.float64)[:5000]
+        exts = np.full((5000, 3), 0.04, dtype=np.float64)
+        desc = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("rigid",),
+            body_masses=np.full(5000, 0.05, dtype=np.float64),
+            body_positions=pts,
+            body_extents=exts,
+            gravity_mag=0.0,
+            has_static_enclosure=False,
+            num_worlds=1,
+        )
+        self.assertLess(desc.packing_fraction, 0.02)
+        plan = self.pol.PolicySynthesizer.synthesize(desc)
+        self.assertEqual(plan.preconditioner.rigid_pgs_mode, "parallel_global_jacobi")
+        self.assertLess(plan.buffers.rigid_contact_max, 30_000)
 
     def test_compact_vs_diffuse_coupling_tier_and_subvoxel_seal(self):
         # Compact high-impedance smooth interface -> Tier C exact local Schur

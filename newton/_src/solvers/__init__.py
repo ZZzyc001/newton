@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import mujoco, style3d
+    from .coupled import SolverCoupledN
+    from .elastic_ogc import SolverElasticOGC
     from .featherstone import SolverFeatherstone
     from .implicit_mpm import SolverImplicitMPM
     from .kamino import SolverKamino
@@ -19,6 +21,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SolverBase",
+    "SolverCoupledN",
+    "SolverElasticOGC",
     "SolverFeatherstone",
     "SolverImplicitMPM",
     "SolverKamino",
@@ -38,6 +42,8 @@ __all__ = [
 # not pay the import cost of every solver backend.
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "SolverBase": (".solver", "SolverBase"),
+    "SolverCoupledN": (".coupled", "SolverCoupledN"),
+    "SolverElasticOGC": (".elastic_ogc", "SolverElasticOGC"),
     "SolverFeatherstone": (".featherstone", "SolverFeatherstone"),
     "SolverImplicitMPM": (".implicit_mpm", "SolverImplicitMPM"),
     "SolverKamino": (".kamino", "SolverKamino"),

@@ -18,8 +18,31 @@ import numpy as np
 __all__ = [
     "SceneDescriptor",
     "SceneIntrospector",
+    "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
 ]
+
+
+def estimate_packing_fraction(body_positions: np.ndarray, body_extents: np.ndarray) -> float:
+    """Compute rotation- and name-agnostic solid volume fraction of dynamic bodies.
+
+    Distinguishes dense 3D piles (``pf >= 0.05``) from sparse ballistic clouds
+    (``pf < 0.02``) purely from body positions and characteristic extents.
+    """
+    pos = np.asarray(body_positions, dtype=np.float64)
+    ext = np.asarray(body_extents, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[0] < 2 or pos.shape[1] != 3:
+        return 0.25
+    if ext.ndim == 1:
+        ext = np.repeat(ext[:, None], 3, axis=1)
+    if ext.shape != pos.shape:
+        return 0.25
+    ext_pos = np.maximum(ext, 1.0e-4)
+    vol_solid = float(np.sum(np.prod(ext_pos, axis=1)))
+    med_ext = np.median(ext_pos, axis=0)
+    span = np.maximum(pos.max(axis=0) - pos.min(axis=0) + med_ext, med_ext)
+    vol_bbox = float(np.prod(span))
+    return float(np.clip(vol_solid / max(vol_bbox, 1.0e-12), 0.0, 1.0))
 
 
 def estimate_pca_aspect_ratio(points: np.ndarray) -> tuple[float, float]:
@@ -69,6 +92,9 @@ class SceneDescriptor:
     interface_dofs: int = 0
     expected_max_contact_degree: int = 4
     estimated_contacts: int = 0
+    packing_fraction: float = 0.25
+    gravity_mag: float = 9.81
+    contact_gap_m: float = 0.1
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -87,6 +113,12 @@ class SceneIntrospector:
         youngs_moduli: list[float] | None = None,
         poissons_ratios: list[float] | None = None,
         body_masses: np.ndarray | None = None,
+        body_positions: np.ndarray | None = None,
+        body_extents: np.ndarray | None = None,
+        packing_fraction: float | None = None,
+        gravity_mag: float = 9.81,
+        has_static_enclosure: bool = False,
+        contact_gap_m: float | None = None,
         fluid_density_kg_m3: float = 0.0,
         fluid_volume_m3: float = 0.0,
         voxel_size_m: float = 0.0,
@@ -129,6 +161,18 @@ class SceneIntrospector:
         dyn_masses = masses[masses > 0.0]
         n_dyn = int(len(dyn_masses))
 
+        # Geometric packing fraction (defaults to conservative 0.25 when positions unavailable)
+        if packing_fraction is not None:
+            pf = float(np.clip(packing_fraction, 0.0, 1.0))
+        elif body_positions is not None and body_extents is not None and len(body_positions) >= 2:
+            pf = estimate_packing_fraction(body_positions, body_extents)
+        else:
+            pf = 0.25
+        g_mag = max(0.0, float(gravity_mag))
+        is_sparse_ballistic = pf < 0.02 and g_mag < 0.1 and not bool(has_static_enclosure)
+        gap_eff = 0.1 if contact_gap_m is None else max(0.0, float(contact_gap_m))
+        tight_contact_gap = contact_gap_m is not None and gap_eff <= 0.005
+
         # Dimensionless impedance ratio Z = Z_slow / Z_fast
         Z_ratio = 0.0
         if barrier_stiffness_n_m > 0.0 and support_stiffness_n_m > 0.0:
@@ -144,17 +188,30 @@ class SceneIntrospector:
         else:
             T_ratio = 1.0
 
-        # Topology-based contact & interface DOF estimates
+        # Topology-based contact & interface DOF estimates (strictly per-world n_dyn * num_worlds)
         if expected_max_contact_degree is None:
-            # Dense 3D packing grows toward ~16–24 contacts per body; sparse small scenes <= 8
-            est_deg = 24 if n_dyn >= 256 else (12 if n_dyn >= 32 else 6)
+            if is_sparse_ballistic:
+                est_deg = 2
+            elif tight_contact_gap:
+                # Touching-neighbor regime (gap <= 5 mm): max ~16 manifold contacts/body in 3D piles
+                est_deg = 16 if n_dyn >= 32 else 8
+            else:
+                # Default wide speculative gap (~0.1 m) produces dense multi-layer neighbor cliques
+                est_deg = 24 if n_dyn >= 256 else (12 if n_dyn >= 32 else 6)
         else:
             est_deg = max(1, int(expected_max_contact_degree))
 
-        est_contacts = max(0, int(round(0.5 * n_dyn * est_deg * max(1, int(num_worlds)))))
-        # In 3D box piles, each contacting face yields up to 4 manifold points
-        if n_dyn >= 128:
-            est_contacts = max(est_contacts, n_dyn * 75 * max(1, int(num_worlds)))
+        nw = max(1, int(num_worlds))
+        est_contacts = max(0, int(round(0.5 * n_dyn * est_deg * nw)))
+        if not is_sparse_ballistic:
+            if tight_contact_gap:
+                # Touching 3D boxes: ~24 manifold contacts/body peak during dense pile settling
+                est_contacts = max(est_contacts, n_dyn * 24 * nw)
+            else:
+                if n_dyn >= 128:
+                    est_contacts = max(est_contacts, n_dyn * 80 * nw)
+                elif n_dyn >= 32:
+                    est_contacts = max(est_contacts, n_dyn * 32 * nw)
 
         n_iface = int(interface_dofs) if interface_dofs is not None else (n_dyn * 6 if len(domains_present) > 1 else 0)
 
@@ -168,7 +225,7 @@ class SceneIntrospector:
             impedance_ratio_Z=round(Z_ratio, 4),
             timescale_ratio_T=round(T_ratio, 4),
             has_nonsmooth_contact_or_plasticity=bool(has_nonsmooth_contact_or_plasticity),
-            num_worlds=max(1, int(num_worlds)),
+            num_worlds=nw,
             num_dynamic_bodies=n_dyn,
             num_articulations=max(0, int(num_articulations)),
             max_joint_tree_depth=max(0, int(max_joint_tree_depth)),
@@ -177,6 +234,9 @@ class SceneIntrospector:
             interface_dofs=max(0, n_iface),
             expected_max_contact_degree=est_deg,
             estimated_contacts=est_contacts,
+            packing_fraction=round(pf, 6),
+            gravity_mag=round(g_mag, 4),
+            contact_gap_m=round(gap_eff, 6),
         )
 
     @classmethod

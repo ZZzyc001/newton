@@ -149,6 +149,59 @@ class TestM3AsyncCoupling(unittest.TestCase):
         self.assertGreaterEqual(v_new, 0.0)
         self.assertLess(v_new, 0.01)
 
+    def test_high_added_mass_ratio_tier_b_iqn_ils_stability(self):
+        """High added-mass ratio (m_f / m_p = 8.8) routes to Tier B and converges via IQN-ILS."""
+        ic = _load_mod("interface_coupling", "coupled/interface_coupling.py")
+        tier, reason = ic.select_coupling_tier(
+            impedance_ratio_Z=8.8, interface_dofs=6, timescale_ratio_T=1.0, is_nonsmooth=True
+        )
+        self.assertEqual(tier, "tier_b_robin_anderson")
+        self.assertIn("8.8", reason)
+
+        # Partitioned added-mass fixed point G(F) = F_eq - Z * (F - F_eq) with Z = 8.8 (Picard at omega=0.5 diverges!)
+        Z = 8.8
+        f_eq = np.array([0.0, 0.0, -34.5, 0.0, 0.0, 0.0])
+        acc = ic.InterfaceAndersonAccelerator(window=6, omega0=0.5, ridge=1e-6)
+        x = np.zeros(6)
+        for _ in range(12):
+            g = f_eq - Z * (x - f_eq)
+            x = acc.step(x, g)
+        self.assertLess(float(np.linalg.norm(x - f_eq)), 1e-6)
+
+        # Verify monotone-cone safeguarded IQN-ILS directly from SolverCoupledN
+        # (both converges on Z=8.8 oscillation AND never flips force sign on transient ramp!)
+        import types
+
+        for pkg, path in [
+            ("_m3_coupled", SOLVERS_ROOT / "coupled"),
+        ]:
+            if pkg not in sys.modules:
+                m_pkg = types.ModuleType(pkg)
+                m_pkg.__path__ = [str(path)]
+                sys.modules[pkg] = m_pkg
+        _load_mod("_m3_coupled.domain_adapters", "coupled/domain_adapters.py")
+        _load_mod("_m3_coupled.interface_coupling", "coupled/interface_coupling.py")
+        _load_mod("_m3_coupled.multirate_scheduler", "coupled/multirate_scheduler.py")
+        scn = _load_mod("_m3_coupled.solver_coupled_n", "coupled/solver_coupled_n.py")
+
+        # 1) High added-mass Z=8.8 convergence
+        acc2 = ic.InterfaceAndersonAccelerator(window=6, omega0=0.5, ridge=1e-6)
+        x2 = np.zeros(6)
+        for _ in range(10):
+            g2 = f_eq - Z * (x2 - f_eq)
+            x2 = scn.SolverCoupledN.safeguarded_iqn_update(acc2, x2, g2, omega0=0.5)
+        self.assertLess(float(np.linalg.norm(x2 - f_eq)), 1e-6)
+
+        # 2) Transient positive ramp (e.g. body entering water / step push force) must NEVER reverse sign!
+        acc3 = ic.InterfaceAndersonAccelerator(window=6, omega0=0.5, ridge=1e-6)
+        x3 = np.zeros(6)
+        for g_val in (2.0, 3.5, 5.5, 8.0, 11.5):
+            g3 = np.array([0.0, 0.0, g_val, 0.0, 0.0, 0.0])
+            x_new = scn.SolverCoupledN.safeguarded_iqn_update(acc3, x3, g3, omega0=0.5)
+            self.assertGreater(float(x_new[2]), float(x3[2]))
+            self.assertLessEqual(float(x_new[2]), g_val + 1e-12)
+            x3 = x_new
+
 
 if __name__ == "__main__":
     unittest.main()

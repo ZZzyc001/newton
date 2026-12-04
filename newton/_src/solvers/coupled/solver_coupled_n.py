@@ -7,11 +7,18 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+
 from .domain_adapters import (
     CouplingInterfaceV2,
     ElasticDomainAdapter,
     MPMDomainAdapter,
     RigidDomainAdapter,
+)
+from .interface_coupling import (
+    ConservativeImpulseWindow,
+    InterfaceAndersonAccelerator,
+    select_coupling_tier,
 )
 from .multirate_scheduler import (
     CouplingTelemetry,
@@ -36,7 +43,30 @@ class SolverCoupledN:
     Accepts either explicit ``slow_domains`` / ``fast_domains`` implementing
     :class:`CouplingInterfaceV2`, or convenience ``mpm_solver`` / ``rigid_solver`` /
     ``elastic_solver`` keyword arguments.
+
+    Integrates Layer 3 dimensionless 3-tier coupling:
+      - ``select_coupling_tier`` routing from ``(Z, n_gamma, T, is_nonsmooth)``
+      - Tier B local Robin impedance stabilization + matrix-free IQN-ILS Anderson
+        acceleration (``InterfaceAndersonAccelerator``) for high added-mass ratios
+      - Centered 2nd-order zero-mean impulse extrapolation and conservation auditing
     """
+
+    @staticmethod
+    def resolve_coupling_tier(
+        config: MultiRateConfig,
+        n_dyn_bodies: int = 0,
+    ) -> tuple[str, str]:
+        """Resolve active Layer 3 coupling tier purely from config invariants (CPU-safe)."""
+        req = str(getattr(config, "coupling_tier", "auto") or "auto").strip().lower()
+        if req != "auto":
+            return req, "explicit config override"
+        n_gamma = int(config.interface_dofs) if int(config.interface_dofs) > 0 else max(0, int(n_dyn_bodies) * 6)
+        return select_coupling_tier(
+            impedance_ratio_Z=float(config.impedance_ratio_Z),
+            interface_dofs=n_gamma,
+            timescale_ratio_T=float(config.timescale_ratio_T),
+            is_nonsmooth=bool(config.is_nonsmooth),
+        )
 
     def __init__(
         self,
@@ -75,18 +105,69 @@ class SolverCoupledN:
 
         # Persistent device buffers (allocated ONCE — zero per-step allocation)
         n_bodies = int(getattr(model, "body_count", 0) or 0)
+        self._dyn_body_indices = np.zeros(0, dtype=np.int64)
+        self._dyn_body_masses = np.zeros(0, dtype=np.float64)
         if n_bodies > 0:
             self._raw_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._eff_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._prev_eff_body_wrench = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._ref_body_qd = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
             self._saved_ext_body_f = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device)
+            inv_m_wp = getattr(model, "body_inv_mass", None)
+            m_wp = getattr(model, "body_mass", None)
+            if inv_m_wp is not None and hasattr(inv_m_wp, "numpy"):
+                inv_m_np = np.asarray(inv_m_wp.numpy(), dtype=np.float64)
+                dyn_idx = np.nonzero(inv_m_np > 0.0)[0].astype(np.int64)
+                self._dyn_body_indices = dyn_idx
+                if m_wp is not None and hasattr(m_wp, "numpy"):
+                    self._dyn_body_masses = np.asarray(m_wp.numpy(), dtype=np.float64)[dyn_idx]
+                else:
+                    self._dyn_body_masses = 1.0 / np.maximum(inv_m_np[dyn_idx], 1.0e-12)
         else:
             self._raw_body_wrench = None
             self._eff_body_wrench = None
             self._prev_eff_body_wrench = None
             self._ref_body_qd = None
             self._saved_ext_body_f = None
+
+        # Layer 3 dimensionless coupling tier selection (select_coupling_tier)
+        self.active_tier, self.tier_reason = self.resolve_coupling_tier(
+            self.config, n_dyn_bodies=int(len(self._dyn_body_indices))
+        )
+        self.telemetry.active_tier = self.active_tier
+        self.telemetry.tier_reason = self.tier_reason
+
+        # Tier B Robin impedance gain (respect explicit config; activate safe default on Tier B)
+        if float(self.config.robin_impedance_gain) > 0.0:
+            self._base_robin_gain = float(self.config.robin_impedance_gain)
+        elif self.active_tier == "tier_b_robin_anderson":
+            self._base_robin_gain = 15.0
+        else:
+            self._base_robin_gain = 0.0
+
+        # Tier B matrix-free IQN-ILS Anderson accelerator on compact rigid interface DOFs
+        n_gamma = int(len(self._dyn_body_indices)) * 6
+        if (
+            self.active_tier == "tier_b_robin_anderson"
+            and int(self.config.anderson_window) > 0
+            and 0 < n_gamma <= 256
+        ):
+            self._anderson: InterfaceAndersonAccelerator | None = InterfaceAndersonAccelerator(
+                window=int(self.config.anderson_window),
+                omega0=float(self.config.added_mass_omega),
+                ridge=float(self.config.anderson_ridge),
+            )
+        else:
+            self._anderson = None
+
+        # Optional momentum-conservation auditor
+        if bool(self.config.audit_conservation) and n_gamma > 0:
+            self._impulse_window: ConservativeImpulseWindow | None = ConservativeImpulseWindow(
+                n_dofs=n_gamma,
+                extrap_beta=float(self.config.extrap_beta),
+            )
+        else:
+            self._impulse_window = None
 
         self._hotspot_dev = wp.zeros(1, dtype=float, device=self.device)
         self._hotspot_host = wp.zeros(1, dtype=float, device="cpu", pinned=self.device.is_cuda)
@@ -135,6 +216,10 @@ class SolverCoupledN:
         if self._ref_body_qd is not None:
             self._ref_body_qd.zero_()
         self._hotspot_dev.zero_()
+        if self._anderson is not None:
+            self._anderson.reset()
+        if self._impulse_window is not None:
+            self._impulse_window.reset()
         self.scheduler.reset()
 
     def _rewind_bodies(self, state_in: Any, scale_dt: float) -> bool:
@@ -164,7 +249,58 @@ class SolverCoupledN:
         )
         return True
 
-    def _relax_wrenches(self) -> None:
+    @staticmethod
+    def safeguarded_iqn_update(
+        anderson: InterfaceAndersonAccelerator,
+        x_k: np.ndarray,
+        g_k: np.ndarray,
+        omega0: float,
+        *,
+        min_omega: float = 0.05,
+    ) -> np.ndarray:
+        """Apply IQN-ILS inside the monotone dissipative relaxation cone between ``x_k`` and ``g_k``.
+
+        For passive added-mass FSI operators, the true residual Jacobian ``-(I + A)`` is
+        negative definite so valid secant updates lie along ``r_k = g_k - x_k`` with effective
+        damping in ``[min_omega, 1.0]``. During transient impact or step-force ramps where
+        ``g(t)`` grows across time steps, a raw cross-step secant can have positive slope and
+        reverse the force sign; detecting non-monotone secants resets stale history and falls
+        back cleanly to the monotone Picard step ``x_k + omega0 * r_k``.
+        """
+        x = np.asarray(x_k, dtype=np.float64).ravel()
+        g = np.asarray(g_k, dtype=np.float64).ravel()
+        r = g - x
+        x_picard = x + float(omega0) * r
+        x_iqn = np.asarray(anderson.step(x, g), dtype=np.float64).ravel()
+
+        if not np.all(np.isfinite(x_iqn)):
+            anderson.reset()
+            return x_picard
+
+        dx = x_iqn - x
+        r_sq = float(np.dot(r, r))
+        if r_sq <= 1.0e-24:
+            return x_picard
+
+        # Global dissipative alignment check: dx . r > 0 and ||dx|| <= ||r||
+        proj = float(np.dot(dx, r))
+        dx_sq = float(np.dot(dx, dx))
+        if proj <= 0.0 or dx_sq > 1.0001 * r_sq:
+            anderson.reset()
+            return x_picard
+
+        # Componentwise monotone-cone clamping: each DOF stays strictly between x_k and g_k
+        # (prevents any single force/torque channel from flipping sign under cross-step transients)
+        lo = np.minimum(x, g)
+        hi = np.maximum(x, g)
+        # Ensure at least min_omega progress along r so IQN-ILS never stalls at dx=0
+        x_min_step = x + float(min_omega) * r
+        lo_eff = np.minimum(x_min_step, g)
+        hi_eff = np.maximum(x_min_step, g)
+        x_safe = np.clip(x_iqn, lo_eff, hi_eff)
+        return np.clip(x_safe, lo, hi)
+
+    def _relax_wrenches(self, H_slow: float = 0.0) -> None:
         import warp as wp
         from .coupled_n_kernels import relax_and_apply_wrench_kernel
 
@@ -172,6 +308,60 @@ class SolverCoupledN:
             return
         if self._prev_eff_body_wrench is not None:
             wp.copy(self._prev_eff_body_wrench, self._eff_body_wrench)
+
+        # Tier B matrix-free IQN-ILS Anderson acceleration with monotone dissipative cone guard
+        if (
+            self._anderson is not None
+            and len(self._dyn_body_indices) > 0
+            and not self.device.is_capturing
+        ):
+            raw_np = self._raw_body_wrench.numpy()
+            eff_np = self._eff_body_wrench.numpy().copy()
+            idx = self._dyn_body_indices
+            x_k = eff_np[idx].astype(np.float64).ravel()
+            g_k = raw_np[idx].astype(np.float64).ravel()
+
+            if not np.all(np.isfinite(g_k)):
+                g_k = np.nan_to_num(g_k, nan=0.0, posinf=0.0, neginf=0.0)
+
+            omega0 = float(self.config.added_mass_omega)
+            x_next = self.safeguarded_iqn_update(self._anderson, x_k, g_k, omega0)
+            self.telemetry.interface_residual = float(self._anderson.last_residual_norm)
+            self.telemetry.anderson_updates += 1
+
+            w_new = x_next.reshape(len(idx), 6)
+            max_acc = float(self.config.max_coupling_accel)
+            if max_acc > 0.0:
+                for k in range(len(idx)):
+                    fn = float(np.linalg.norm(w_new[k, 0:3]))
+                    fmax = max_acc * float(self._dyn_body_masses[k])
+                    if fn > fmax and fn > 1.0e-12:
+                        w_new[k] *= fmax / fn
+
+            eff_np.fill(0.0)
+            eff_np[idx] = w_new.astype(eff_np.dtype, copy=False)
+            self._eff_body_wrench.assign(eff_np)
+
+            if self._impulse_window is not None and H_slow > 0.0:
+                # Audit impulse consistency between raw slow-domain wrench and applied effective wrench
+                j_eff = (w_new * float(H_slow)).ravel()
+                j_slow_lin = (raw_np[idx, 0:3].astype(np.float64) * float(H_slow)).ravel()
+                j_eff_lin = (w_new[:, 0:3] * float(H_slow)).ravel()
+                denom_lin = max(float(np.linalg.norm(j_slow_lin)), float(np.linalg.norm(j_eff_lin)), 1.0e-12)
+                self.telemetry.max_linear_impulse_err = max(
+                    self.telemetry.max_linear_impulse_err,
+                    float(np.linalg.norm(j_slow_lin - j_eff_lin)) / denom_lin,
+                )
+                j_slow_ang = (raw_np[idx, 3:6].astype(np.float64) * float(H_slow)).ravel()
+                j_eff_ang = (w_new[:, 3:6] * float(H_slow)).ravel()
+                denom_ang = max(float(np.linalg.norm(j_slow_ang)), float(np.linalg.norm(j_eff_ang)), 1.0e-12)
+                self.telemetry.max_angular_impulse_err = max(
+                    self.telemetry.max_angular_impulse_err,
+                    float(np.linalg.norm(j_slow_ang - j_eff_ang)) / denom_ang,
+                )
+                del j_eff
+            return
+
         wp.launch(
             relax_and_apply_wrench_kernel,
             dim=self._raw_body_wrench.shape[0],
@@ -194,21 +384,41 @@ class SolverCoupledN:
         contacts: Any,
         dt: float,
     ) -> None:
+        import warp as wp
+
         if not self.slow_domains:
             return
         run_now, stride = self.scheduler.should_run_slow_domain()
         if run_now:
             H_slow = float(dt) * float(stride)
+            # Snapshot true (un-rewound) body_qd so analytic sub-voxel seals never see rewound v_free
+            if self._ref_body_qd is not None and state_in.body_qd is not None:
+                wp.copy(self._ref_body_qd, state_in.body_qd)
             rewound = self._rewind_bodies(state_in, -H_slow)
-            for dom in self.slow_domains:
-                dom.step_domain(state_in, state_out, control, contacts, H_slow)
-                if dom.domain_kind == "mpm":
-                    self.telemetry.mpm_steps += 1
-                    if self._raw_body_wrench is not None:
-                        dom.harvest_wrenches(self.model, state_out, H_slow, self._raw_body_wrench)
-            if rewound:
-                self._rewind_bodies(state_in, H_slow)
-            self._relax_wrenches()
+            bound_seals: list[Any] = []
+            try:
+                for dom in self.slow_domains:
+                    seal = getattr(getattr(dom, "solver", None), "_analytic_seal", None)
+                    if seal is not None and self._ref_body_qd is not None and hasattr(seal, "body_qd_override"):
+                        seal.body_qd_override = self._ref_body_qd
+                        bound_seals.append(seal)
+                    dom.step_domain(state_in, state_out, control, contacts, H_slow)
+                    if dom.domain_kind == "mpm":
+                        self.telemetry.mpm_steps += 1
+                        if self._raw_body_wrench is not None:
+                            dom.harvest_wrenches(
+                                self.model,
+                                state_out,
+                                H_slow,
+                                self._raw_body_wrench,
+                                body_q_override=state_in.body_q,
+                            )
+            finally:
+                for seal in bound_seals:
+                    seal.body_qd_override = None
+                if rewound:
+                    self._rewind_bodies(state_in, H_slow)
+            self._relax_wrenches(H_slow=H_slow)
         else:
             MPMDomainAdapter.copy_skipped_particle_state(self.model, state_in, state_out)
 
@@ -231,10 +441,16 @@ class SolverCoupledN:
             return
         h = float(H) / float(M)
         n_bodies = int(getattr(self.model, "body_count", 0) or 0)
+        # Bound explicit Robin impedance gain so h * gain <= 0.5 (unconditionally stable)
+        eff_robin_gain = (
+            min(self._base_robin_gain, 0.5 / max(h, 1.0e-6))
+            if self._base_robin_gain > 0.0
+            else 0.0
+        )
         use_extrap_robin = (
             self._prev_eff_body_wrench is not None
             and self._ref_body_qd is not None
-            and (self.config.extrap_beta > 0.0 or self.config.robin_impedance_gain > 0.0)
+            and (self.config.extrap_beta > 0.0 or eff_robin_gain > 0.0)
         )
 
         def _run_fast_body() -> None:
@@ -261,7 +477,7 @@ class SolverCoupledN:
                                     self._prev_eff_body_wrench,
                                     float(tau_c),
                                     float(self.config.extrap_beta),
-                                    float(self.config.robin_impedance_gain),
+                                    float(eff_robin_gain),
                                     cur_in.body_qd,
                                     self._ref_body_qd,
                                     self.model.body_mass,

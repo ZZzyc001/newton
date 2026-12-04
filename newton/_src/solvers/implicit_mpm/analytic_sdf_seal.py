@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Analytic thin-wall vessel and moving-piston SDF particle seal for SolverImplicitMPM.
+"""Analytic thin-wall vessel and bidirectional moving-piston SDF particle seal for SolverImplicitMPM.
 
 Eliminates sub-voxel fluid leakage through sub-millimeter piston-to-wall clearances
-(e.g., 1 mm gaps when MPM voxel_size >= 10 mm in M4-04) via a zero-sync GPU particle
-projection kernel applied immediately after particle advection.
+(e.g., 1 mm gaps when MPM voxel_size >= 10 mm) via a zero-sync GPU particle projection
+kernel applied immediately after particle advection, with exact Newton's 3rd-law
+reaction impulse accounting for both top-pushing and bottom-supporting pistons.
 """
 
 from __future__ import annotations
@@ -18,12 +19,26 @@ import numpy as np
 __all__ = [
     "AnalyticVesselSealConfig",
     "AnalyticSDFSealGPU",
+    "piston_side_to_mode",
+    "project_particles_analytic_seal_cpu",
 ]
+
+
+def piston_side_to_mode(piston_side: str) -> int:
+    """Convert semantic piston side to integer kernel mode (+1 top, -1 bottom, 0 both)."""
+    s = str(piston_side).strip().lower()
+    if s == "top":
+        return 1
+    if s == "bottom":
+        return -1
+    if s == "both":
+        return 0
+    raise ValueError(f"Unsupported piston_side={piston_side!r}; expected 'top', 'bottom', or 'both'.")
 
 
 @dataclass
 class AnalyticVesselSealConfig:
-    """Geometry for an analytic thin-wall vessel + optional central baffle + moving piston cap."""
+    """Geometry for an analytic thin-wall vessel + optional central baffle + bidirectional moving piston."""
 
     # Outer containment box inner bounds [m]
     box_min: tuple[float, float, float] = (-1.0e6, -1.0e6, 0.0)
@@ -31,12 +46,171 @@ class AnalyticVesselSealConfig:
     # Optional interior solid baffle box (disabled if max <= min on any axis)
     baffle_min: tuple[float, float, float] = (0.0, 0.0, 0.0)
     baffle_max: tuple[float, float, float] = (-1.0, -1.0, -1.0)
-    # Optional moving piston cap attached to a rigid body (disabled if piston_body_idx < 0)
+    # Optional moving piston seal attached to a rigid body (disabled if piston_body_idx < 0)
     piston_body_idx: int = -1
     piston_xy_min: tuple[float, float] = (-1.0e6, -1.0e6)
     piston_xy_max: tuple[float, float] = (1.0e6, 1.0e6)
     piston_local_z_bottom: float = 0.0
+    piston_local_z_top: float = 0.0
+    # Piston orientation relative to sealed fluid column:
+    #   "top"    (+1): piston above fluid (keeps fluid <= z_piston + local_z_bottom - margin; Fz >= 0)
+    #   "bottom" (-1): piston below fluid (keeps fluid >= z_piston + local_z_top + margin; Fz <= 0)
+    #   "both"   ( 0): seals both top and bottom faces of a submerged/internal piston slab
+    piston_side: str = "top"
+    # Outer vessel floor / ceiling sealing flags (disable seal_bottom for open-bottom shafts)
+    seal_bottom: bool = True
+    seal_top: bool = False
+    piston_reaction_enabled: bool = True
     margin: float = 0.001
+
+
+def project_particles_analytic_seal_cpu(
+    particle_q: np.ndarray,
+    particle_qd: np.ndarray,
+    particle_mass: np.ndarray,
+    body_q_xyz: np.ndarray | None,
+    body_qd_xyz: np.ndarray | None,
+    config: AnalyticVesselSealConfig,
+    dt: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Pure-NumPy CPU reference implementation matching ``project_particles_analytic_seal_kernel``.
+
+    Returns ``(new_q, new_qd, piston_reaction_fz)``.
+    """
+    q = np.asarray(particle_q, dtype=np.float64).copy()
+    v = np.asarray(particle_qd, dtype=np.float64).copy()
+    m = np.asarray(particle_mass, dtype=np.float64)
+    n = q.shape[0]
+    dt_f = max(float(dt), 1.0e-8)
+    inv_dt = 1.0 / dt_f
+    margin = float(config.margin)
+    side_mode = piston_side_to_mode(config.piston_side)
+
+    x_lo = float(config.box_min[0]) + margin
+    x_hi = float(config.box_max[0]) - margin
+    y_lo = float(config.box_min[1]) + margin
+    y_hi = float(config.box_max[1]) - margin
+    z_lo = float(config.box_min[2]) + margin
+    z_hi = float(config.box_max[2]) - margin
+
+    has_baffle = (
+        config.baffle_max[0] > config.baffle_min[0]
+        and config.baffle_max[1] > config.baffle_min[1]
+        and config.baffle_max[2] > config.baffle_min[2]
+    )
+    bx0, by0, bz0 = (
+        float(config.baffle_min[0]) - margin,
+        float(config.baffle_min[1]) - margin,
+        float(config.baffle_min[2]) - margin,
+    )
+    bx1, by1, bz1 = (
+        float(config.baffle_max[0]) + margin,
+        float(config.baffle_max[1]) + margin,
+        float(config.baffle_max[2]) + margin,
+    )
+
+    reaction_fz = 0.0
+    pidx = int(config.piston_body_idx)
+    if pidx >= 0 and body_q_xyz is not None and body_qd_xyz is not None:
+        v_piston_z = float(body_qd_xyz[pidx, 2])
+        z_piston_end = float(body_q_xyz[pidx, 2]) + v_piston_z * dt_f
+    else:
+        v_piston_z = 0.0
+        z_piston_end = 0.0
+
+    for i in range(n):
+        px, py, pz = float(q[i, 0]), float(q[i, 1]), float(q[i, 2])
+        vx, vy, vz = float(v[i, 0]), float(v[i, 1]), float(v[i, 2])
+
+        if px < x_lo:
+            px = x_lo
+            if vx < 0.0:
+                vx = 0.0
+        elif px > x_hi:
+            px = x_hi
+            if vx > 0.0:
+                vx = 0.0
+
+        if py < y_lo:
+            py = y_lo
+            if vy < 0.0:
+                vy = 0.0
+        elif py > y_hi:
+            py = y_hi
+            if vy > 0.0:
+                vy = 0.0
+
+        if config.seal_bottom and pz < z_lo:
+            pz = z_lo
+            if vz < 0.0:
+                vz = 0.0
+        if config.seal_top and pz > z_hi:
+            pz = z_hi
+            if vz > 0.0:
+                vz = 0.0
+
+        if has_baffle and bx0 < px < bx1 and by0 < py < by1 and bz0 < pz < bz1:
+            dx0 = px - bx0
+            dx1 = bx1 - px
+            dz0 = pz - bz0
+            if dz0 <= dx0 and dz0 <= dx1:
+                pz = bz0
+                if vz > 0.0:
+                    vz = 0.0
+            elif dx0 <= dx1:
+                px = bx0
+                if vx > 0.0:
+                    vx = 0.0
+            else:
+                px = bx1
+                if vx < 0.0:
+                    vx = 0.0
+
+        if pidx >= 0 and body_q_xyz is not None and body_qd_xyz is not None:
+            if (
+                config.piston_xy_min[0] <= px <= config.piston_xy_max[0]
+                and config.piston_xy_min[1] <= py <= config.piston_xy_max[1]
+            ):
+                z_cap = z_piston_end + float(config.piston_local_z_bottom) - margin
+                if config.seal_bottom and z_cap < z_lo:
+                    z_cap = z_lo
+                z_floor = z_piston_end + float(config.piston_local_z_top) + margin
+                vz_old = vz
+                hit = False
+                if side_mode == 1:
+                    if pz > z_cap:
+                        pz = z_cap
+                        if vz > v_piston_z:
+                            vz = v_piston_z
+                        hit = True
+                elif side_mode == -1:
+                    if pz < z_floor:
+                        pz = z_floor
+                        if vz < v_piston_z:
+                            vz = v_piston_z
+                        hit = True
+                else:
+                    if z_cap < pz < z_floor:
+                        z_mid = z_piston_end + 0.5 * (
+                            float(config.piston_local_z_bottom) + float(config.piston_local_z_top)
+                        )
+                        if pz <= z_mid:
+                            pz = z_cap
+                            if vz > v_piston_z:
+                                vz = v_piston_z
+                        else:
+                            pz = z_floor
+                            if vz < v_piston_z:
+                                vz = v_piston_z
+                        hit = True
+                if hit and m[i] > 0.0:
+                    # Exact Newton 3rd law: F_piston = -d(m_i * vz)/dt = m_i * (vz_old - vz_new) / dt
+                    reaction_fz += float(m[i]) * (vz_old - vz) * inv_dt
+
+        q[i, 0], q[i, 1], q[i, 2] = px, py, pz
+        v[i, 0], v[i, 1], v[i, 2] = vx, vy, vz
+
+    return q, v, reaction_fz
 
 
 _SEAL_KERNEL = None
@@ -57,15 +231,20 @@ def _get_seal_kernel():
         body_qd: wp.array[wp.spatial_vector],
         box_min: wp.vec3,
         box_max: wp.vec3,
+        seal_bottom: int,
+        seal_top: int,
         baffle_min: wp.vec3,
         baffle_max: wp.vec3,
         piston_body_idx: int,
+        piston_side_mode: int,
         piston_x_min: float,
         piston_x_max: float,
         piston_y_min: float,
         piston_y_max: float,
         piston_local_z_bottom: float,
+        piston_local_z_top: float,
         margin: float,
+        dt: float,
         inv_dt: float,
         piston_reaction_fz: wp.array[float],
     ):
@@ -106,16 +285,16 @@ def _get_seal_kernel():
             if vy > 0.0:
                 vy = 0.0
 
-        if pz < z_lo:
+        if seal_bottom != 0 and pz < z_lo:
             pz = z_lo
             if vz < 0.0:
                 vz = 0.0
-        elif pz > z_hi:
+        if seal_top != 0 and pz > z_hi:
             pz = z_hi
             if vz > 0.0:
                 vz = 0.0
 
-        # 2. Optional central baffle (push out along minimum penetration axis)
+        # 2. Optional interior baffle (push out along minimum penetration axis)
         if baffle_max[0] > baffle_min[0] and baffle_max[1] > baffle_min[1] and baffle_max[2] > baffle_min[2]:
             bx0 = baffle_min[0] - margin
             bx1 = baffle_max[0] + margin
@@ -140,21 +319,49 @@ def _get_seal_kernel():
                     if vx < 0.0:
                         vx = 0.0
 
-        # 3. Optional moving piston cap (seals 1 mm side gap without leaking particles above piston)
+        # 3. Optional moving piston seal (top-pushing, bottom-supporting, or bidirectional)
         if piston_body_idx >= 0:
             if px >= piston_x_min and px <= piston_x_max and py >= piston_y_min and py <= piston_y_max:
                 tf = body_q[piston_body_idx]
                 qd_b = body_qd[piston_body_idx]
-                z_cap = wp.transform_get_translation(tf)[2] + piston_local_z_bottom - margin
                 v_piston_z = qd_b[2]
-                if pz > z_cap:
-                    vz_old = vz
-                    pz = z_cap
-                    if vz > v_piston_z:
-                        vz = v_piston_z
-                    # Momentum-conserving upward reaction force on the piston
+                z_piston_end = wp.transform_get_translation(tf)[2] + v_piston_z * dt
+                z_cap = z_piston_end + piston_local_z_bottom - margin
+                if seal_bottom != 0 and z_cap < z_lo:
+                    z_cap = z_lo
+                z_floor = z_piston_end + piston_local_z_top + margin
+
+                vz_old = vz
+                hit = int(0)
+                if piston_side_mode == 1:
+                    if pz > z_cap:
+                        pz = z_cap
+                        if vz > v_piston_z:
+                            vz = v_piston_z
+                        hit = 1
+                elif piston_side_mode == -1:
+                    if pz < z_floor:
+                        pz = z_floor
+                        if vz < v_piston_z:
+                            vz = v_piston_z
+                        hit = 1
+                else:
+                    if pz > z_cap and pz < z_floor:
+                        z_mid = z_piston_end + 0.5 * (piston_local_z_bottom + piston_local_z_top)
+                        if pz <= z_mid:
+                            pz = z_cap
+                            if vz > v_piston_z:
+                                vz = v_piston_z
+                        else:
+                            pz = z_floor
+                            if vz < v_piston_z:
+                                vz = v_piston_z
+                        hit = 1
+
+                if hit != 0:
                     m_i = particle_mass[i]
                     if m_i > 0.0:
+                        # Exact Newton 3rd law: top-cap yields Fz >= 0; bottom-support yields Fz <= 0
                         wp.atomic_add(piston_reaction_fz, 0, m_i * (vz_old - vz) * inv_dt)
 
         particle_q[i] = wp.vec3(px, py, pz)
@@ -165,7 +372,7 @@ def _get_seal_kernel():
 
 
 class AnalyticSDFSealGPU:
-    """Zero-sync GPU analytic vessel + moving-piston seal attached to SolverImplicitMPM."""
+    """Zero-sync GPU analytic vessel + bidirectional moving-piston seal attached to SolverImplicitMPM."""
 
     def __init__(self, config: AnalyticVesselSealConfig, device: Any = None) -> None:
         import warp as wp
@@ -174,6 +381,8 @@ class AnalyticSDFSealGPU:
         self.device = device
         self.kernel = _get_seal_kernel()
         self.piston_reaction_fz = wp.zeros(1, dtype=float, device=device)
+        # Optional zero-copy override for un-rewound body_qd supplied by SolverCoupledN
+        self.body_qd_override: Any | None = None
 
     def project(self, state_in: Any, state_out: Any, model: Any, dt: float) -> None:
         import warp as wp
@@ -185,9 +394,23 @@ class AnalyticSDFSealGPU:
             return
         cfg = self.config
         self.piston_reaction_fz.zero_()
-        body_q = state_in.body_q if state_in.body_q is not None else wp.zeros(1, dtype=wp.transform, device=self.device)
-        body_qd = state_in.body_qd if state_in.body_qd is not None else wp.zeros(1, dtype=wp.spatial_vector, device=self.device)
-        pmass = model.particle_mass if getattr(model, "particle_mass", None) is not None else wp.ones(n, dtype=float, device=self.device)
+        body_q = (
+            state_in.body_q
+            if state_in.body_q is not None
+            else wp.zeros(1, dtype=wp.transform, device=self.device)
+        )
+        src_qd = self.body_qd_override if self.body_qd_override is not None else state_in.body_qd
+        body_qd = (
+            src_qd
+            if src_qd is not None
+            else wp.zeros(1, dtype=wp.spatial_vector, device=self.device)
+        )
+        pmass = (
+            model.particle_mass
+            if getattr(model, "particle_mass", None) is not None
+            else wp.ones(n, dtype=float, device=self.device)
+        )
+        dt_f = max(float(dt), 1.0e-8)
         wp.launch(
             self.kernel,
             dim=n,
@@ -199,16 +422,21 @@ class AnalyticSDFSealGPU:
                 body_qd,
                 wp.vec3(*cfg.box_min),
                 wp.vec3(*cfg.box_max),
+                1 if cfg.seal_bottom else 0,
+                1 if cfg.seal_top else 0,
                 wp.vec3(*cfg.baffle_min),
                 wp.vec3(*cfg.baffle_max),
                 int(cfg.piston_body_idx),
+                piston_side_to_mode(cfg.piston_side),
                 float(cfg.piston_xy_min[0]),
                 float(cfg.piston_xy_max[0]),
                 float(cfg.piston_xy_min[1]),
                 float(cfg.piston_xy_max[1]),
                 float(cfg.piston_local_z_bottom),
+                float(cfg.piston_local_z_top),
                 float(cfg.margin),
-                1.0 / max(float(dt), 1.0e-8),
+                dt_f,
+                1.0 / dt_f,
                 self.piston_reaction_fz,
             ],
             device=self.device,

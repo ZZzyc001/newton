@@ -36,6 +36,7 @@ build_hex_box_cpu = _hex_mod.build_hex_box_cpu
 edges_from_hexes = _hex_mod.edges_from_hexes
 precompute_hex8_sri_shape_grads_cpu = _hex_mod.precompute_hex8_sri_shape_grads_cpu
 AnalyticVesselSealConfig = _seal_mod.AnalyticVesselSealConfig
+project_particles_analytic_seal_cpu = _seal_mod.project_particles_analytic_seal_cpu
 
 
 class TestWave2Features(unittest.TestCase):
@@ -49,11 +50,89 @@ class TestWave2Features(unittest.TestCase):
             piston_xy_min=(-0.21, -0.10),
             piston_xy_max=(-0.01, 0.10),
             piston_local_z_bottom=-0.01,
+            piston_local_z_top=0.01,
+            piston_side="top",
             margin=0.001,
         )
         self.assertEqual(cfg.piston_body_idx, 0)
         self.assertAlmostEqual(cfg.margin, 0.001)
         self.assertLess(cfg.box_min[0], cfg.box_max[0])
+
+    def test_bidirectional_piston_seal_momentum_conservation(self):
+        dt = 0.004
+        # Case 1: Top-pushing piston (fluid below piston, upward reaction Fz > 0)
+        cfg_top = AnalyticVesselSealConfig(
+            box_min=(-0.158, -0.07, 0.0),
+            box_max=(0.158, 0.07, 0.34),
+            piston_body_idx=0,
+            piston_xy_min=(-0.158, -0.07),
+            piston_xy_max=(-0.018, 0.07),
+            piston_local_z_bottom=-0.022,
+            piston_local_z_top=0.022,
+            piston_side="top",
+            seal_bottom=True,
+            margin=0.001,
+        )
+        bq = np.array([[ -0.088, 0.0, 0.17 ]])
+        bqd = np.array([[ 0.0, 0.0, -0.05 ]])
+        pq = np.array([[-0.08, 0.0, 0.155], [0.08, 0.0, 0.16]])  # left leaks above cap, right is free
+        pqd = np.array([[0.0, 0.0, 0.20], [0.0, 0.0, 0.10]])
+        pm = np.array([0.05, 0.05])
+        q_out, v_out, fz_top = project_particles_analytic_seal_cpu(pq, pqd, pm, bq, bqd, cfg_top, dt)
+        z_cap_exp = 0.17 + (-0.05) * dt - 0.022 - 0.001
+        self.assertAlmostEqual(float(q_out[0, 2]), z_cap_exp, places=7)
+        self.assertAlmostEqual(float(v_out[0, 2]), -0.05, places=7)
+        self.assertAlmostEqual(float(q_out[1, 2]), 0.16, places=7)  # right chamber untouched
+        self.assertGreater(fz_top, 0.0)
+        # Exact Newton 3rd law: delta_p_fluid + fz * dt == 0
+        dp_fluid = float(np.sum(pm * (v_out[:, 2] - pqd[:, 2])))
+        self.assertAlmostEqual(dp_fluid + fz_top * dt, 0.0, places=12)
+
+        # Case 2: Bottom-supporting piston in open-bottom shaft (fluid above piston, downward reaction Fz < 0)
+        cfg_bot = AnalyticVesselSealConfig(
+            box_min=(-0.08, -0.08, 0.02),
+            box_max=(0.08, 0.08, 0.38),
+            piston_body_idx=0,
+            piston_xy_min=(-0.08, -0.08),
+            piston_xy_max=(0.08, 0.08),
+            piston_local_z_bottom=-0.022,
+            piston_local_z_top=0.022,
+            piston_side="bottom",
+            seal_bottom=False,
+            margin=0.001,
+        )
+        bq2 = np.array([[0.0, 0.0, 0.12]])
+        bqd2 = np.array([[0.0, 0.0, 0.0]])
+        pq2 = np.array([[0.0, 0.0, 0.135], [0.0795, 0.0, 0.140]])  # both below z_floor=0.143
+        pqd2 = np.array([[0.0, 0.0, -0.04], [0.0, 0.0, -0.06]])
+        pm2 = np.array([0.10, 0.10])
+        q2_out, v2_out, fz_bot = project_particles_analytic_seal_cpu(pq2, pqd2, pm2, bq2, bqd2, cfg_bot, dt)
+        z_floor_exp = 0.12 + 0.022 + 0.001
+        self.assertAlmostEqual(float(q2_out[0, 2]), z_floor_exp, places=7)
+        self.assertAlmostEqual(float(q2_out[1, 2]), z_floor_exp, places=7)
+        self.assertAlmostEqual(float(v2_out[0, 2]), 0.0, places=7)
+        self.assertLess(fz_bot, 0.0)
+        dp_fluid2 = float(np.sum(pm2 * (v2_out[:, 2] - pqd2[:, 2])))
+        self.assertAlmostEqual(dp_fluid2 + fz_bot * dt, 0.0, places=12)
+
+        # Case 3: Both sides sealed simultaneously
+        cfg_both = AnalyticVesselSealConfig(
+            box_min=(-0.10, -0.10, 0.0),
+            box_max=(0.10, 0.10, 0.40),
+            piston_body_idx=0,
+            piston_xy_min=(-0.10, -0.10),
+            piston_xy_max=(0.10, 0.10),
+            piston_local_z_bottom=-0.02,
+            piston_local_z_top=0.02,
+            piston_side="both",
+            margin=0.001,
+        )
+        pq3 = np.array([[0.0, 0.0, 0.11], [0.0, 0.0, 0.13]])  # 0.11 <= mid(0.12) -> cap; 0.13 > mid -> floor
+        pqd3 = np.array([[0.0, 0.0, 0.10], [0.0, 0.0, -0.10]])
+        q3_out, v3_out, fz_both = project_particles_analytic_seal_cpu(pq3, pqd3, pm2, bq2, bqd2, cfg_both, dt)
+        self.assertAlmostEqual(float(q3_out[0, 2]), 0.12 - 0.02 - 0.001, places=7)
+        self.assertAlmostEqual(float(q3_out[1, 2]), 0.12 + 0.02 + 0.001, places=7)
+        self.assertAlmostEqual(fz_both, 0.0, places=10)  # symmetric opposing impulses cancel exactly
 
     def test_multirate_config_graph_pool_telemetry(self):
         cfg = MultiRateConfig(initial_substeps=2, min_substeps=1, max_substeps=4, enable_fast_graph=True)

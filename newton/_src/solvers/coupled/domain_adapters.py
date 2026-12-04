@@ -79,6 +79,8 @@ class MPMDomainAdapter:
         state_mpm: Any,
         H: float,
         raw_body_wrench: Any,
+        *,
+        body_q_override: Any | None = None,
     ) -> None:
         import warp as wp
         from .coupled_n_kernels import (
@@ -91,7 +93,11 @@ class MPMDomainAdapter:
             return
         impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
         if collider_ids is not None and collider_ids.shape[0] > 0:
-            body_q = state_mpm.body_q if state_mpm.body_q is not None else model.body_q
+            body_q = (
+                body_q_override
+                if body_q_override is not None
+                else (state_mpm.body_q if state_mpm.body_q is not None else model.body_q)
+            )
             wp.launch(
                 harvest_mpm_wrenches_zerocopy_kernel,
                 dim=collider_ids.shape[0],
@@ -108,9 +114,13 @@ class MPMDomainAdapter:
                 ],
                 device=model.device,
             )
-        # Fold AnalyticSDFSealGPU piston reaction force into momentum-conserving coupling wrench
+        # Fold AnalyticSDFSealGPU residual reaction force into momentum-conserving coupling wrench
         seal = getattr(self.solver, "_analytic_seal", None)
-        if seal is not None and getattr(seal.config, "piston_body_idx", -1) >= 0:
+        if (
+            seal is not None
+            and getattr(seal.config, "piston_body_idx", -1) >= 0
+            and bool(getattr(seal.config, "piston_reaction_enabled", True))
+        ):
             wp.launch(
                 inject_analytic_seal_reaction_kernel,
                 dim=1,

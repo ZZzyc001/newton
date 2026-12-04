@@ -469,6 +469,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_rest_shape_contact_exclusion_radius: float = 0.0,
         particle_external_vertex_contact_filtering_map: dict | None = None,
         particle_external_edge_contact_filtering_map: dict | None = None,
+        tri_constitutive_model: str = "neo_hookean",
         # Rigid body - constraint formulation and stabilization
         rigid_compliant_alm: bool = _DEPRECATED_RIGID_COMPLIANT_ALM_UNSET,
         rigid_avbd_alpha: float | None = None,  # Shared alpha override; None uses zero
@@ -1018,6 +1019,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         # Common parameters
         self.iterations = iterations
+        if tri_constitutive_model not in ("neo_hookean", "stvk"):
+            raise ValueError(
+                f"tri_constitutive_model must be 'neo_hookean' or 'stvk', got {tri_constitutive_model!r}."
+            )
+        self.tri_constitutive_model = tri_constitutive_model
         self.friction_epsilon = friction_epsilon
         self.soft_contact_damping_bidirectional = bool(soft_contact_damping_bidirectional)
         self.rigid_contact_damping_bidirectional = bool(rigid_contact_damping_bidirectional)
@@ -1213,7 +1219,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             include_triangles = not _is_tet_only_elasticity_model(model)
             two_particles_per_warp = not include_tets
             self._tiled_elasticity_kernel = make_solve_elasticity_tile(
-                include_triangles, include_tets, two_particles_per_warp
+                include_triangles,
+                include_tets,
+                two_particles_per_warp,
+                use_svk_membrane=(self.tri_constitutive_model == "stvk"),
             )
             self._set_module_options({"fast_math": enable_fast_math}, module=self._tiled_elasticity_kernel.module)
             self._tiled_elasticity_particles_per_block = 2 if two_particles_per_warp else 1

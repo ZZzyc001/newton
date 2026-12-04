@@ -514,6 +514,143 @@ def evaluate_neo_hookean_membrane_force_hessian(
 
 
 @wp.func
+def _evaluate_svk_membrane_from_vertices(
+    v0: int,
+    v1: int,
+    v2: int,
+    v_order: int,
+    pos: wp.array[wp.vec3],
+    pos_anchor: wp.array[wp.vec3],
+    tri_pose: wp.mat22,
+    area: float,
+    mu: float,
+    lmbd: float,
+    damping: float,
+    dt: float,
+):
+    """Plane-stress St. Venant-Kirchhoff (Green-Lagrange) membrane with exact SPD-projected 3x3 Hessian.
+
+    Shares identical small-strain Lamé parameters (mu = tri_ke, lmbd = tri_ka) with Stable Neo-Hookean
+    while preserving physical cubic tensile stiffening of woven cloth membranes at finite stretch.
+    """
+    x0 = pos[v0]
+    x01 = pos[v1] - x0
+    x02 = pos[v2] - x0
+
+    DmInv00 = tri_pose[0, 0]
+    DmInv01 = tri_pose[0, 1]
+    DmInv10 = tri_pose[1, 0]
+    DmInv11 = tri_pose[1, 1]
+
+    f0 = x01 * DmInv00 + x02 * DmInv10
+    f1 = x01 * DmInv01 + x02 * DmInv11
+
+    # Green-Lagrange strain E = 0.5 * (F^T F - I)
+    E00 = 0.5 * (wp.dot(f0, f0) - 1.0)
+    E11 = 0.5 * (wp.dot(f1, f1) - 1.0)
+    E01 = 0.5 * wp.dot(f0, f1)
+    trE = E00 + E11
+
+    # Second Piola-Kirchhoff stress S = 2*mu*E + lmbd*tr(E)*I
+    S00 = 2.0 * mu * E00 + lmbd * trE
+    S11 = 2.0 * mu * E11 + lmbd * trE
+    S01 = 2.0 * mu * E01
+
+    P_col0 = S00 * f0 + S01 * f1
+    P_col1 = S01 * f0 + S11 * f1
+
+    mask0 = float(v_order == 0)
+    mask1 = float(v_order == 1)
+    mask2 = float(v_order == 2)
+
+    df0_dx = DmInv00 * (mask1 - mask0) + DmInv10 * (mask2 - mask0)
+    df1_dx = DmInv01 * (mask1 - mask0) + DmInv11 * (mask2 - mask0)
+
+    force = -(P_col0 * df0_dx + P_col1 * df1_dx)
+
+    # Exact material Hessian (analytically SPD sum of outer products) + SPD-clamped geometric Hessian
+    d0 = df0_dx * f0
+    d1 = df1_dx * f1
+    ds = df0_dx * f1 + df1_dx * f0
+    d01 = d0 + d1
+    g_geom = wp.max(0.0, df0_dx * df0_dx * S00 + 2.0 * df0_dx * df1_dx * S01 + df1_dx * df1_dx * S11)
+
+    I33 = wp.identity(n=3, dtype=float)
+    hessian = (
+        (2.0 * mu) * (wp.outer(d0, d0) + wp.outer(d1, d1))
+        + lmbd * wp.outer(d01, d01)
+        + mu * wp.outer(ds, ds)
+        + g_geom * I33
+    )
+
+    # Objective damping based on the metric C = F^T F (identical to Neo-Hookean path)
+    if damping > 0.0:
+        inv_dt = 1.0 / dt
+
+        f0_dot_f0 = wp.dot(f0, f0)
+        f1_dot_f1 = wp.dot(f1, f1)
+        f0_dot_f1 = wp.dot(f0, f1)
+
+        x0_prev = pos_anchor[v0]
+        x01_prev = pos_anchor[v1] - x0_prev
+        x02_prev = pos_anchor[v2] - x0_prev
+
+        f0_prev = x01_prev * DmInv00 + x02_prev * DmInv10
+        f1_prev = x01_prev * DmInv01 + x02_prev * DmInv11
+
+        c00_rate = (f0_dot_f0 - wp.dot(f0_prev, f0_prev)) * inv_dt
+        c01_rate = (f0_dot_f1 - wp.dot(f0_prev, f1_prev)) * inv_dt
+        c11_rate = (f1_dot_f1 - wp.dot(f1_prev, f1_prev)) * inv_dt
+
+        dc00_dx = 2.0 * df0_dx * f0
+        dc01_dx = df0_dx * f1 + df1_dx * f0
+        dc11_dx = 2.0 * df1_dx * f1
+
+        f_damp = c00_rate * dc00_dx + 2.0 * c01_rate * dc01_dx + c11_rate * dc11_dx
+        force += -damping * f_damp
+
+        hessian += (
+            damping
+            * inv_dt
+            * (wp.outer(dc00_dx, dc00_dx) + 2.0 * wp.outer(dc01_dx, dc01_dx) + wp.outer(dc11_dx, dc11_dx))
+        )
+
+    force *= area
+    hessian *= area
+    return force, hessian
+
+
+@wp.func
+def evaluate_svk_membrane_force_hessian(
+    face: int,
+    v_order: int,
+    pos: wp.array[wp.vec3],
+    pos_anchor: wp.array[wp.vec3],
+    tri_indices: wp.array2d[wp.int32],
+    tri_pose: wp.mat22,
+    area: float,
+    mu: float,
+    lmbd: float,
+    damping: float,
+    dt: float,
+):
+    return _evaluate_svk_membrane_from_vertices(
+        tri_indices[face, 0],
+        tri_indices[face, 1],
+        tri_indices[face, 2],
+        v_order,
+        pos,
+        pos_anchor,
+        tri_pose,
+        area,
+        mu,
+        lmbd,
+        damping,
+        dt,
+    )
+
+
+@wp.func
 def compute_normalized_vector_derivative(
     unnormalized_vec_length: float, normalized_vec: wp.vec3, unnormalized_vec_derivative: wp.mat33
 ) -> wp.mat33:
@@ -2335,7 +2472,12 @@ def scatter_particle_body_contact_force_and_hessian(
 
 
 @functools.cache
-def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_particles_per_warp: bool):
+def make_solve_elasticity_tile(
+    include_triangles: bool,
+    include_tets: bool,
+    two_particles_per_warp: bool,
+    use_svk_membrane: bool = False,
+):
     """Build the tiled per-particle elasticity kernel, specialized at code generation.
 
     One kernel source serves every tiled variant: ``include_triangles`` / ``include_tets``
@@ -2466,9 +2608,14 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                 pose = tri_poses[face]
                 area = tri_areas[face]
                 if face_offset < face_end and particle_is_dynamic and (mu > 0.0 or lmbd > 0.0):
-                    f, h = _evaluate_membrane_from_vertices(
-                        v0, v1, v2, order, pos, pos_prev, pose, area, mu, lmbd, damping, dt
-                    )
+                    if wp.static(use_svk_membrane):
+                        f, h = _evaluate_svk_membrane_from_vertices(
+                            v0, v1, v2, order, pos, pos_prev, pose, area, mu, lmbd, damping, dt
+                        )
+                    else:
+                        f, h = _evaluate_membrane_from_vertices(
+                            v0, v1, v2, order, pos, pos_prev, pose, area, mu, lmbd, damping, dt
+                        )
 
             if particle_is_dynamic:
                 face_offset += 2 * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
@@ -2478,19 +2625,34 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                     mu = tri_materials[face, 0]
                     lmbd = tri_materials[face, 1]
                     if mu > 0.0 or lmbd > 0.0:
-                        face_force, face_stiffness = evaluate_neo_hookean_membrane_force_hessian(
-                            face,
-                            order,
-                            pos,
-                            pos_prev,
-                            tri_indices,
-                            tri_poses[face],
-                            tri_areas[face],
-                            mu,
-                            lmbd,
-                            tri_materials[face, 2],
-                            dt,
-                        )
+                        if wp.static(use_svk_membrane):
+                            face_force, face_stiffness = evaluate_svk_membrane_force_hessian(
+                                face,
+                                order,
+                                pos,
+                                pos_prev,
+                                tri_indices,
+                                tri_poses[face],
+                                tri_areas[face],
+                                mu,
+                                lmbd,
+                                tri_materials[face, 2],
+                                dt,
+                            )
+                        else:
+                            face_force, face_stiffness = evaluate_neo_hookean_membrane_force_hessian(
+                                face,
+                                order,
+                                pos,
+                                pos_prev,
+                                tri_indices,
+                                tri_poses[face],
+                                tri_areas[face],
+                                mu,
+                                lmbd,
+                                tri_materials[face, 2],
+                                dt,
+                            )
                         f += face_force
                         h += face_stiffness
                     face_offset += 2 * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
@@ -2547,19 +2709,34 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
                         # fmt: on
 
                         if tri_materials[tri_index, 0] > 0.0 or tri_materials[tri_index, 1] > 0.0:
-                            f_tri, h_tri = evaluate_neo_hookean_membrane_force_hessian(
-                                tri_index,
-                                vertex_order,
-                                pos,
-                                pos_prev,
-                                tri_indices,
-                                tri_poses[tri_index],
-                                tri_areas[tri_index],
-                                tri_materials[tri_index, 0],
-                                tri_materials[tri_index, 1],
-                                tri_materials[tri_index, 2],
-                                dt,
-                            )
+                            if wp.static(use_svk_membrane):
+                                f_tri, h_tri = evaluate_svk_membrane_force_hessian(
+                                    tri_index,
+                                    vertex_order,
+                                    pos,
+                                    pos_prev,
+                                    tri_indices,
+                                    tri_poses[tri_index],
+                                    tri_areas[tri_index],
+                                    tri_materials[tri_index, 0],
+                                    tri_materials[tri_index, 1],
+                                    tri_materials[tri_index, 2],
+                                    dt,
+                                )
+                            else:
+                                f_tri, h_tri = evaluate_neo_hookean_membrane_force_hessian(
+                                    tri_index,
+                                    vertex_order,
+                                    pos,
+                                    pos_prev,
+                                    tri_indices,
+                                    tri_poses[tri_index],
+                                    tri_areas[tri_index],
+                                    tri_materials[tri_index, 0],
+                                    tri_materials[tri_index, 1],
+                                    tri_materials[tri_index, 2],
+                                    dt,
+                                )
 
                             f += f_tri
                             h += h_tri

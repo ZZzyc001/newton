@@ -137,6 +137,132 @@ def copy_particle_kinematics_kernel(
 
 
 @wp.kernel
+def copy_particle_slice_kinematics_kernel(
+    start_idx: int,
+    src_q: wp.array[wp.vec3],
+    src_qd: wp.array[wp.vec3],
+    dst_q: wp.array[wp.vec3],
+    dst_qd: wp.array[wp.vec3],
+):
+    """Copy a contiguous particle slice [start_idx, start_idx + dim) without touching other domains."""
+    p = start_idx + wp.tid()
+    dst_q[p] = src_q[p]
+    dst_qd[p] = src_qd[p]
+
+
+@wp.kernel(enable_backward=False)
+def harvest_mpm_deformable_forces_zerocopy_kernel(
+    inv_H: float,
+    collider_ids: wp.array[int],
+    impulses: wp.array[wp.vec3],
+    positions: wp.array[wp.vec3],
+    collider_mesh: wp.array[wp.uint64],
+    collider_particle_offsets: wp.array[int],
+    collider_particle_ids: wp.array[int],
+    collider_max_thickness: wp.array[float],
+    query_max_dist: float,
+    particle_inv_mass: wp.array[float],
+    out_raw_particle_f: wp.array[wp.vec3],
+):
+    """Zero-copy barycentric MPM deformable-collider impulse harvest into cloth/elastic nodal forces."""
+    i = wp.tid()
+    cid = collider_ids[i]
+    if cid < 0 or cid + 1 >= collider_particle_offsets.shape[0]:
+        return
+    vertex_offset = collider_particle_offsets[cid]
+    vertex_end = collider_particle_offsets[cid + 1]
+    if vertex_end <= vertex_offset:
+        return
+    imp = impulses[i]
+    if not wp.isfinite(imp[0]) or not wp.isfinite(imp[1]) or not wp.isfinite(imp[2]):
+        return
+
+    mesh = collider_mesh[cid]
+    max_dist = query_max_dist + collider_max_thickness[cid]
+    query = wp.mesh_query_point_no_sign(mesh, positions[i], max_dist)
+    if not query.result:
+        return
+
+    indices = wp.mesh_get(mesh).indices
+    tri = query.face
+    local_i = indices[3 * tri + 0]
+    local_j = indices[3 * tri + 1]
+    local_k = indices[3 * tri + 2]
+
+    dst_i = collider_particle_ids[vertex_offset + local_i]
+    dst_j = collider_particle_ids[vertex_offset + local_j]
+    dst_k = collider_particle_ids[vertex_offset + local_k]
+
+    force = imp * inv_H
+    w_i = query.u
+    w_j = query.v
+    w_k = 1.0 - w_i - w_j
+    n_out = out_raw_particle_f.shape[0]
+
+    if dst_i >= 0 and dst_i < n_out and particle_inv_mass[dst_i] > 0.0 and w_i > 0.0:
+        wp.atomic_add(out_raw_particle_f, dst_i, w_i * force)
+    if dst_j >= 0 and dst_j < n_out and particle_inv_mass[dst_j] > 0.0 and w_j > 0.0:
+        wp.atomic_add(out_raw_particle_f, dst_j, w_j * force)
+    if dst_k >= 0 and dst_k < n_out and particle_inv_mass[dst_k] > 0.0 and w_k > 0.0:
+        wp.atomic_add(out_raw_particle_f, dst_k, w_k * force)
+
+
+@wp.kernel
+def relax_and_apply_particle_force_kernel(
+    omega: float,
+    max_accel: float,
+    particle_mass: wp.array[float],
+    particle_inv_mass: wp.array[float],
+    raw_particle_f: wp.array[wp.vec3],
+    eff_particle_f: wp.array[wp.vec3],
+):
+    """Under-relax MPM-to-deformable nodal coupling forces on device (zero host sync)."""
+    p = wp.tid()
+    if particle_inv_mass[p] <= 0.0:
+        eff_particle_f[p] = wp.vec3(0.0)
+        return
+    raw = raw_particle_f[p]
+    if not wp.isfinite(raw[0]) or not wp.isfinite(raw[1]) or not wp.isfinite(raw[2]):
+        raw = wp.vec3(0.0)
+    prev = eff_particle_f[p]
+    blended = prev * (1.0 - omega) + raw * omega
+    if max_accel > 0.0:
+        fn = wp.length(blended)
+        fmax = max_accel * particle_mass[p]
+        if fn > fmax and fn > 1.0e-12:
+            blended = blended * (fmax / fn)
+    eff_particle_f[p] = blended
+
+
+@wp.kernel
+def add_coupling_force_to_particle_f_kernel(
+    eff_particle_f: wp.array[wp.vec3],
+    particle_inv_mass: wp.array[float],
+    particle_f: wp.array[wp.vec3],
+):
+    """Inject relaxed deformable coupling forces into particle_f[:n_cloth]."""
+    p = wp.tid()
+    if particle_inv_mass[p] <= 0.0:
+        return
+    particle_f[p] = particle_f[p] + eff_particle_f[p]
+
+
+@wp.kernel
+def rewind_restore_particle_qd_kernel(
+    scale_dt: float,
+    eff_particle_f: wp.array[wp.vec3],
+    particle_inv_mass: wp.array[float],
+    particle_qd: wp.array[wp.vec3],
+):
+    """Zero-copy lagged-velocity rewind (-H) / restore (+H) on deformable mesh vertices."""
+    p = wp.tid()
+    im = particle_inv_mass[p]
+    if im <= 0.0:
+        return
+    particle_qd[p] = particle_qd[p] + (scale_dt * im) * eff_particle_f[p]
+
+
+@wp.kernel
 def inject_analytic_seal_reaction_kernel(
     piston_body_idx: int,
     seal_reaction_fz: wp.array[float],

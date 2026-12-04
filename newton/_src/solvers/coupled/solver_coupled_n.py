@@ -14,6 +14,7 @@ from .domain_adapters import (
     ElasticDomainAdapter,
     MPMDomainAdapter,
     RigidDomainAdapter,
+    _ParticleSliceStateView,
 )
 from .interface_coupling import (
     ConservativeImpulseWindow,
@@ -95,13 +96,53 @@ class SolverCoupledN:
         # Build modular domain lists (supports arbitrary N domains)
         self.slow_domains: list[Any] = list(slow_domains or [])
         if mpm_solver is not None:
-            self.slow_domains.append(MPMDomainAdapter(mpm_solver))
+            self.slow_domains.append(
+                MPMDomainAdapter(
+                    mpm_solver,
+                    fluid_particle_start=int(self.config.fluid_particle_start),
+                )
+            )
 
         self.fast_domains: list[Any] = list(fast_domains or [])
         if rigid_solver is not None:
             self.fast_domains.append(RigidDomainAdapter(rigid_solver))
         if elastic_solver is not None:
-            self.fast_domains.append(ElasticDomainAdapter(elastic_solver))
+            self.fast_domains.append(
+                ElasticDomainAdapter(
+                    elastic_solver,
+                    particle_count_limit=(
+                        int(self.config.cloth_particle_count)
+                        if int(self.config.cloth_particle_count) > 0
+                        else None
+                    ),
+                )
+            )
+
+        # Deformable/cloth particle coupling buffers (zero per-step allocation)
+        n_total_p = int(getattr(model, "particle_count", 0) or 0)
+        cfg_cloth = max(0, int(self.config.cloth_particle_count))
+        self._n_cloth = min(cfg_cloth, n_total_p) if cfg_cloth > 0 else 0
+        self._fluid_particle_start = (
+            max(0, int(self.config.fluid_particle_start))
+            if int(self.config.fluid_particle_start) > 0
+            else self._n_cloth
+        )
+        self._collide_particle_limit: int | None = (
+            self._n_cloth
+            if (
+                self._n_cloth > 0
+                and any(getattr(d, "particle_count_limit", None) is not None for d in self.fast_domains)
+            )
+            else None
+        )
+        if self._n_cloth > 0:
+            self._raw_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
+            self._eff_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
+            self._saved_ext_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
+        else:
+            self._raw_particle_f = None
+            self._eff_particle_f = None
+            self._saved_ext_particle_f = None
 
         # Persistent device buffers (allocated ONCE — zero per-step allocation)
         n_bodies = int(getattr(model, "body_count", 0) or 0)
@@ -215,12 +256,60 @@ class SolverCoupledN:
             self._prev_eff_body_wrench.zero_()
         if self._ref_body_qd is not None:
             self._ref_body_qd.zero_()
+        if self._raw_particle_f is not None:
+            self._raw_particle_f.zero_()
+        if self._eff_particle_f is not None:
+            self._eff_particle_f.zero_()
         self._hotspot_dev.zero_()
         if self._anderson is not None:
             self._anderson.reset()
         if self._impulse_window is not None:
             self._impulse_window.reset()
         self.scheduler.reset()
+
+    def _rewind_particles(self, state_in: Any, scale_dt: float) -> bool:
+        import warp as wp
+        from .coupled_n_kernels import rewind_restore_particle_qd_kernel
+
+        if (
+            self._n_cloth <= 0
+            or self._eff_particle_f is None
+            or state_in.particle_qd is None
+            or getattr(self.model, "particle_inv_mass", None) is None
+        ):
+            return False
+        wp.launch(
+            rewind_restore_particle_qd_kernel,
+            dim=self._n_cloth,
+            inputs=[
+                float(scale_dt),
+                self._eff_particle_f,
+                self.model.particle_inv_mass,
+                state_in.particle_qd,
+            ],
+            device=self.device,
+        )
+        return True
+
+    def _relax_particle_forces(self) -> None:
+        import warp as wp
+        from .coupled_n_kernels import relax_and_apply_particle_force_kernel
+
+        if self._n_cloth <= 0 or self._raw_particle_f is None or self._eff_particle_f is None:
+            return
+        wp.launch(
+            relax_and_apply_particle_force_kernel,
+            dim=self._n_cloth,
+            inputs=[
+                float(self.config.particle_coupling_omega),
+                float(self.config.max_particle_coupling_accel),
+                self.model.particle_mass,
+                self.model.particle_inv_mass,
+                self._raw_particle_f,
+                self._eff_particle_f,
+            ],
+            device=self.device,
+        )
 
     def _rewind_bodies(self, state_in: Any, scale_dt: float) -> bool:
         import warp as wp
@@ -383,18 +472,19 @@ class SolverCoupledN:
         control: Any,
         contacts: Any,
         dt: float,
-    ) -> None:
+    ) -> bool:
         import warp as wp
 
         if not self.slow_domains:
-            return
+            return False
         run_now, stride = self.scheduler.should_run_slow_domain()
         if run_now:
             H_slow = float(dt) * float(stride)
             # Snapshot true (un-rewound) body_qd so analytic sub-voxel seals never see rewound v_free
             if self._ref_body_qd is not None and state_in.body_qd is not None:
                 wp.copy(self._ref_body_qd, state_in.body_qd)
-            rewound = self._rewind_bodies(state_in, -H_slow)
+            rewound_b = self._rewind_bodies(state_in, -H_slow) if bool(self.config.rewind_bodies) else False
+            rewound_p = self._rewind_particles(state_in, -H_slow) if bool(self.config.rewind_particles) else False
             bound_seals: list[Any] = []
             try:
                 for dom in self.slow_domains:
@@ -402,6 +492,8 @@ class SolverCoupledN:
                     if seal is not None and self._ref_body_qd is not None and hasattr(seal, "body_qd_override"):
                         seal.body_qd_override = self._ref_body_qd
                         bound_seals.append(seal)
+                    if dom.domain_kind == "mpm" and self._n_cloth > 0 and hasattr(dom, "sync_deformable_colliders"):
+                        dom.sync_deformable_colliders(state_in)
                     dom.step_domain(state_in, state_out, control, contacts, H_slow)
                     if dom.domain_kind == "mpm":
                         self.telemetry.mpm_steps += 1
@@ -413,14 +505,30 @@ class SolverCoupledN:
                                 self._raw_body_wrench,
                                 body_q_override=state_in.body_q,
                             )
+                        if self._raw_particle_f is not None and hasattr(dom, "harvest_particle_forces"):
+                            dom.harvest_particle_forces(
+                                self.model,
+                                state_out,
+                                H_slow,
+                                self._raw_particle_f,
+                            )
             finally:
                 for seal in bound_seals:
                     seal.body_qd_override = None
-                if rewound:
+                if rewound_b:
                     self._rewind_bodies(state_in, H_slow)
+                if rewound_p:
+                    self._rewind_particles(state_in, H_slow)
             self._relax_wrenches(H_slow=H_slow)
+            self._relax_particle_forces()
         else:
-            MPMDomainAdapter.copy_skipped_particle_state(self.model, state_in, state_out)
+            MPMDomainAdapter.copy_skipped_particle_state(
+                self.model,
+                state_in,
+                state_out,
+                particle_start=self._fluid_particle_start,
+            )
+        return bool(run_now)
 
     def _step_fast_domains(
         self,
@@ -433,6 +541,7 @@ class SolverCoupledN:
     ) -> None:
         import warp as wp
         from .coupled_n_kernels import (
+            add_coupling_force_to_particle_f_kernel,
             add_coupling_wrench_to_body_f_kernel,
             add_extrapolated_robin_wrench_kernel,
         )
@@ -452,10 +561,18 @@ class SolverCoupledN:
             and self._ref_body_qd is not None
             and (self.config.extrap_beta > 0.0 or eff_robin_gain > 0.0)
         )
+        use_cloth_f = (
+            self._n_cloth > 0
+            and self._saved_ext_particle_f is not None
+            and self._eff_particle_f is not None
+            and getattr(state_in, "particle_f", None) is not None
+        )
 
         def _run_fast_body() -> None:
             if self._saved_ext_body_f is not None and state_in.body_f is not None:
                 wp.copy(self._saved_ext_body_f, state_in.body_f)
+            if use_cloth_f:
+                wp.copy(self._saved_ext_particle_f, state_in.particle_f, dest_offset=0, src_offset=0, count=self._n_cloth)
             if use_extrap_robin and state_in.body_qd is not None:
                 wp.copy(self._ref_body_qd, state_in.body_qd)
 
@@ -494,9 +611,29 @@ class SolverCoupledN:
                                 device=self.device,
                             )
 
+                if use_cloth_f and cur_in.particle_f is not None:
+                    wp.copy(
+                        cur_in.particle_f,
+                        self._saved_ext_particle_f,
+                        dest_offset=0,
+                        src_offset=0,
+                        count=self._n_cloth,
+                    )
+                    wp.launch(
+                        add_coupling_force_to_particle_f_kernel,
+                        dim=self._n_cloth,
+                        inputs=[self._eff_particle_f, self.model.particle_inv_mass, cur_in.particle_f],
+                        device=self.device,
+                    )
+
                 step_contacts = contacts
                 if self.rigid_collision_pipeline is not None and self._sub_contacts is not None:
-                    self.rigid_collision_pipeline.collide(cur_in, self._sub_contacts)
+                    c_state = (
+                        _ParticleSliceStateView(cur_in, self._collide_particle_limit)
+                        if self._collide_particle_limit is not None
+                        else cur_in
+                    )
+                    self.rigid_collision_pipeline.collide(c_state, self._sub_contacts)
                     step_contacts = self._sub_contacts
 
                 for idx, dom in enumerate(self.fast_domains):
@@ -507,6 +644,8 @@ class SolverCoupledN:
 
             if self._saved_ext_body_f is not None and state_in.body_f is not None:
                 wp.copy(state_in.body_f, self._saved_ext_body_f)
+            if use_cloth_f:
+                wp.copy(state_in.particle_f, self._saved_ext_particle_f, dest_offset=0, src_offset=0, count=self._n_cloth)
 
         # Account telemetry for M fast substeps
         for dom in self.fast_domains:
@@ -514,6 +653,8 @@ class SolverCoupledN:
                 self.telemetry.rigid_substeps += M
             elif dom.domain_kind == "elastic":
                 self.telemetry.elastic_substeps += M
+                if getattr(dom, "handles_rigid_bodies", False):
+                    self.telemetry.rigid_substeps += M
 
         # Explicit single-owner CUDA Graph contract: outer capture only wraps "recordable" domains
         fast_all_recordable = all(
@@ -542,6 +683,20 @@ class SolverCoupledN:
             return
 
         _run_fast_body()
+
+    def _post_step_project_mpm(self, state_out: Any) -> None:
+        """Project active MPM fluid particles outside updated t+dt rigid and cloth surfaces."""
+        if not bool(self.config.project_mpm_outside):
+            return
+        for dom in self.slow_domains:
+            if dom.domain_kind != "mpm":
+                continue
+            proj = getattr(dom.solver, "project_outside", None)
+            if not callable(proj):
+                continue
+            if self._n_cloth > 0 and hasattr(dom, "sync_deformable_colliders"):
+                dom.sync_deformable_colliders(state_out)
+            proj(state_out, state_out, 0.0)
 
     def _update_hotspot_and_M(self, state_out: Any, H: float) -> None:
         import warp as wp
@@ -580,7 +735,9 @@ class SolverCoupledN:
         """Advance all coupled domains by one step ``dt``."""
         H = float(dt)
         M = self.scheduler.current_M
-        self._step_slow_domains(state_in, state_out, control, contacts, H)
+        slow_ran = self._step_slow_domains(state_in, state_out, control, contacts, H)
         self._step_fast_domains(state_in, state_out, control, contacts, H, M)
+        if slow_ran:
+            self._post_step_project_mpm(state_out)
         self.telemetry.macro_steps += 1
         self._update_hotspot_and_M(state_out, H)

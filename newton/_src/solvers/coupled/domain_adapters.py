@@ -53,19 +53,72 @@ class CouplingInterfaceV2(Protocol):
     ) -> None: ...
 
 
+class _ParticleSliceStateView:
+    """Zero-copy prefix-sliced State view isolating deformable particles [:n_particles] from MPM fluid."""
+
+    __slots__ = ("_base", "_n", "_particle_q", "_particle_qd", "_particle_f")
+
+    def __init__(self, base: Any, n_particles: int) -> None:
+        self._base = base
+        self._n = max(0, int(n_particles))
+        pq = getattr(base, "particle_q", None)
+        pqd = getattr(base, "particle_qd", None)
+        pf = getattr(base, "particle_f", None)
+        self._particle_q = pq[: self._n] if (pq is not None and len(pq) >= self._n) else pq
+        self._particle_qd = pqd[: self._n] if (pqd is not None and len(pqd) >= self._n) else pqd
+        self._particle_f = pf[: self._n] if (pf is not None and len(pf) >= self._n) else pf
+
+    @property
+    def particle_q(self) -> Any:
+        return self._particle_q
+
+    @property
+    def particle_qd(self) -> Any:
+        return self._particle_qd
+
+    @property
+    def particle_f(self) -> Any:
+        return self._particle_f
+
+    @property
+    def particle_count(self) -> int:
+        return int(len(self._particle_q)) if self._particle_q is not None else 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 class MPMDomainAdapter:
     """Zero-copy adapter wrapping ``SolverImplicitMPM`` for slow-domain macro stepping."""
 
     domain_kind = "mpm"
 
-    def __init__(self, solver: Any, name: str = "mpm") -> None:
+    def __init__(
+        self,
+        solver: Any,
+        name: str = "mpm",
+        *,
+        fluid_particle_start: int = 0,
+        fluid_particle_end: int | None = None,
+    ) -> None:
         self.solver = solver
         self.name = name
         self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
+        self.fluid_particle_start = max(0, int(fluid_particle_start))
+        self.fluid_particle_end = None if fluid_particle_end is None else int(fluid_particle_end)
 
     def enrich_state(self, state: Any) -> None:
         if hasattr(self.solver, "enrich_state"):
             self.solver.enrich_state(state)
+
+    def sync_deformable_colliders(self, state: Any) -> None:
+        """Synchronize deformable cloth/elastic collider meshes (points, velocities, BVH refit) on GPU."""
+        notify = getattr(self.solver, "coupling_notify_input_state_update", None)
+        if not callable(notify):
+            return
+        from ...sim import StateFlags
+
+        notify(state, StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD)
 
     def step_domain(self, state_in: Any, state_out: Any, control: Any, contacts: Any, dt: float) -> None:
         del contacts
@@ -133,19 +186,80 @@ class MPMDomainAdapter:
                 device=model.device,
             )
 
-    @staticmethod
-    def copy_skipped_particle_state(model: Any, state_in: Any, state_out: Any) -> None:
+    def harvest_particle_forces(
+        self,
+        model: Any,
+        state_mpm: Any,
+        H: float,
+        raw_particle_f: Any,
+    ) -> None:
+        """Harvest MPM deformable-mesh collider impulses into cloth/elastic nodal forces via barycentric scatter."""
         import warp as wp
-        from .coupled_n_kernels import copy_particle_kinematics_kernel
+        from .coupled_n_kernels import harvest_mpm_deformable_forces_zerocopy_kernel
+
+        raw_particle_f.zero_()
+        if H <= 0.0 or raw_particle_f.shape[0] <= 0:
+            return
+        mpm_model = getattr(self.solver, "_mpm_model", None)
+        collider = getattr(mpm_model, "collider", None) if mpm_model is not None else None
+        if collider is None or not getattr(mpm_model, "deformable_collider_vertex_ranges", None):
+            return
+        impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
+        if collider_ids is None or collider_ids.shape[0] <= 0:
+            return
+        wp.launch(
+            harvest_mpm_deformable_forces_zerocopy_kernel,
+            dim=collider_ids.shape[0],
+            inputs=[
+                1.0 / float(H),
+                collider_ids,
+                impulses,
+                positions,
+                collider.collider_mesh,
+                collider.collider_particle_offsets,
+                collider.collider_particle_ids,
+                collider.collider_max_thickness,
+                float(collider.query_max_dist),
+                model.particle_inv_mass,
+                raw_particle_f,
+            ],
+            device=model.device,
+        )
+
+    @staticmethod
+    def copy_skipped_particle_state(
+        model: Any,
+        state_in: Any,
+        state_out: Any,
+        *,
+        particle_start: int = 0,
+        particle_end: int | None = None,
+    ) -> None:
+        import warp as wp
+        from .coupled_n_kernels import (
+            copy_particle_kinematics_kernel,
+            copy_particle_slice_kinematics_kernel,
+        )
 
         n_p = int(getattr(model, "particle_count", 0) or 0)
-        if n_p > 0 and state_in.particle_q is not None and state_out.particle_q is not None:
-            wp.launch(
-                copy_particle_kinematics_kernel,
-                dim=n_p,
-                inputs=[state_in.particle_q, state_in.particle_qd, state_out.particle_q, state_out.particle_qd],
-                device=model.device,
-            )
+        p_lo = max(0, int(particle_start))
+        p_hi = n_p if particle_end is None else min(n_p, int(particle_end))
+        count = max(0, p_hi - p_lo)
+        if count > 0 and state_in.particle_q is not None and state_out.particle_q is not None:
+            if p_lo == 0 and count == n_p:
+                wp.launch(
+                    copy_particle_kinematics_kernel,
+                    dim=n_p,
+                    inputs=[state_in.particle_q, state_in.particle_qd, state_out.particle_q, state_out.particle_qd],
+                    device=model.device,
+                )
+            else:
+                wp.launch(
+                    copy_particle_slice_kinematics_kernel,
+                    dim=count,
+                    inputs=[p_lo, state_in.particle_q, state_in.particle_qd, state_out.particle_q, state_out.particle_qd],
+                    device=model.device,
+                )
         if hasattr(state_in, "mpm") and hasattr(state_out, "mpm"):
             for attr in (
                 "particle_elastic_strain",
@@ -182,13 +296,27 @@ class ElasticDomainAdapter:
 
     domain_kind = "elastic"
 
-    def __init__(self, solver: Any, name: str = "elastic") -> None:
+    def __init__(
+        self,
+        solver: Any,
+        name: str = "elastic",
+        *,
+        particle_count_limit: int | None = None,
+        handles_rigid_bodies: bool = False,
+    ) -> None:
         self.solver = solver
         self.name = name
         self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
+        self.particle_count_limit = None if particle_count_limit is None else max(0, int(particle_count_limit))
+        self.handles_rigid_bodies = bool(handles_rigid_bodies)
 
     def enrich_state(self, state: Any) -> None:
         del state
 
     def step_domain(self, state_in: Any, state_out: Any, control: Any, contacts: Any, dt: float) -> None:
-        self.solver.step(state_in, state_out, control, contacts, dt)
+        if self.particle_count_limit is not None:
+            s_in = _ParticleSliceStateView(state_in, self.particle_count_limit)
+            s_out = _ParticleSliceStateView(state_out, self.particle_count_limit)
+            self.solver.step(s_in, s_out, control, contacts, dt)
+        else:
+            self.solver.step(state_in, state_out, control, contacts, dt)

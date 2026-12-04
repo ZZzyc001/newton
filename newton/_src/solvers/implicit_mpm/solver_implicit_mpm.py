@@ -1053,6 +1053,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Weight of the exact-Galerkin coarse-voxel hydrostatic correction in the 2-level SPD preconditioner."""
         coarse_voxel_iters: int = 1
         """Polynomial level (Chebyshev degree ``2 + 2 * coarse_voxel_iters``) for the coarse NanoVDB voxel smoother."""
+        rigidify_deformable_colliders: bool = False
+        """Treat deformable mesh colliders as kinematic boundaries in the MPM velocity solve.
+
+        When enabled, deformable collider vertices are excluded from MPM's internal
+        per-vertex inverse-mass compliance operator while keeping mesh synchronization
+        and barycentric impulse harvesting intact. This avoids severe under-estimation
+        of fluid-to-membrane reaction forces when individual membrane vertices are far
+        lighter than the fluid and are externally coupled via a separate elastic solver.
+        """
         max_active_cell_count: int = -1
         """Maximum number of active grid cells across all worlds.
 
@@ -1875,6 +1884,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.use_coarse_voxel_precond = bool(config.use_coarse_voxel_precond)
         self.coarse_voxel_weight = float(config.coarse_voxel_weight)
         self.coarse_voxel_iters = max(1, int(config.coarse_voxel_iters))
+        self.rigidify_deformable_colliders = bool(config.rigidify_deformable_colliders)
+        self._zero_particle_mass: wp.array | None = None
         self.grid_type = config.grid_type
         self.max_active_cell_count = config.max_active_cell_count
         self.max_leaf_node_count = _validate_sparse_grid_node_capacity(
@@ -4111,6 +4122,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             if body_q is None:
                 body_q = wp.empty(0, dtype=wp.transform, device=self.model.device)
 
+            pmass = self._mpm_model.model.particle_mass
+            if self.rigidify_deformable_colliders and pmass is not None:
+                if self._zero_particle_mass is None or self._zero_particle_mass.shape != pmass.shape:
+                    self._zero_particle_mass = wp.zeros_like(pmass)
+                pmass = self._zero_particle_mass
+
             rigidity_operator = build_rigidity_operator(
                 cell_volume=cell_volume,
                 node_volumes=scratch.collider_node_volume,
@@ -4119,7 +4136,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 body_q=body_q,
                 body_mass=self._mpm_model.collider_body_mass,
                 body_inv_inertia=self._mpm_model.collider_body_inv_inertia,
-                particle_mass=self._mpm_model.model.particle_mass,
+                particle_mass=pmass,
                 collider_ids=scratch.collider_ids,
             )
 

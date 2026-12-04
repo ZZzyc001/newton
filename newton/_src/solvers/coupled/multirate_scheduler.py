@@ -48,6 +48,16 @@ class MultiRateConfig:
     anderson_max_step_ratio: float = 2.0
     # Optional conservation telemetry
     audit_conservation: bool = False
+    # Tri-media particle slice isolation & deformable-MPM coupling parameters
+    cloth_particle_count: int = 0
+    fluid_particle_start: int = 0
+    particle_coupling_omega: float = 0.50
+    max_particle_coupling_accel: float = 0.0
+    project_mpm_outside: bool = False
+    # Lagged-velocity rewind flags (disable on constrained/cloth-supported interfaces to avoid
+    # phantom velocity amplification when m_fluid >> m_cloth or elastic/contact forces cancel F_eff)
+    rewind_bodies: bool = True
+    rewind_particles: bool = False
 
 
 @dataclass

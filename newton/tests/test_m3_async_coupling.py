@@ -202,6 +202,57 @@ class TestM3AsyncCoupling(unittest.TestCase):
             self.assertLessEqual(float(x_new[2]), g_val + 1e-12)
             x3 = x_new
 
+    def test_trimedia_particle_slice_state_view_and_adapter(self):
+        """Zero-copy _ParticleSliceStateView isolates cloth vertices from fluid particles."""
+        import types
+
+        da = _load_mod("domain_adapters_t3", "coupled/domain_adapters.py")
+        ms = _load_mod("multirate_scheduler_t3", "coupled/multirate_scheduler.py")
+
+        n_cloth = 25
+        n_fluid = 60
+        pq = np.arange((n_cloth + n_fluid) * 3, dtype=np.float32).reshape(-1, 3)
+        pqd = np.ones((n_cloth + n_fluid, 3), dtype=np.float32)
+        pf = np.zeros((n_cloth + n_fluid, 3), dtype=np.float32)
+        bq = np.array([[0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
+        base_state = types.SimpleNamespace(
+            particle_q=pq, particle_qd=pqd, particle_f=pf, body_q=bq, body_qd=np.zeros((1, 6), dtype=np.float32)
+        )
+        sliced = da._ParticleSliceStateView(base_state, n_cloth)
+        self.assertEqual(sliced.particle_count, n_cloth)
+        self.assertEqual(sliced.particle_q.shape, (n_cloth, 3))
+        self.assertEqual(sliced.particle_qd.shape, (n_cloth, 3))
+        self.assertEqual(sliced.particle_f.shape, (n_cloth, 3))
+        self.assertIs(sliced.body_q, bq)
+
+        # Mutating through slice updates cloth prefix in-place and leaves fluid suffix untouched
+        fluid_orig = pq[n_cloth:].copy()
+        sliced.particle_q[0] = np.array([9.0, 8.0, 7.0], dtype=np.float32)
+        np.testing.assert_allclose(pq[0], [9.0, 8.0, 7.0])
+        np.testing.assert_array_equal(pq[n_cloth:], fluid_orig)
+
+        # ElasticDomainAdapter delegates sliced views to the wrapped solver
+        seen: list[tuple[int, int]] = []
+
+        class _DummyVBD:
+            def step(self, s_in, s_out, control, contacts, dt):
+                seen.append((s_in.particle_count, s_out.particle_count))
+
+        dom = da.ElasticDomainAdapter(_DummyVBD(), name="vbd_rc", particle_count_limit=n_cloth, handles_rigid_bodies=True)
+        dom.step_domain(base_state, base_state, None, None, 0.004)
+        self.assertEqual(seen, [(n_cloth, n_cloth)])
+        self.assertTrue(dom.handles_rigid_bodies)
+
+        cfg = ms.MultiRateConfig(
+            cloth_particle_count=n_cloth,
+            fluid_particle_start=n_cloth,
+            particle_coupling_omega=0.5,
+            project_mpm_outside=True,
+        )
+        self.assertEqual(cfg.cloth_particle_count, n_cloth)
+        self.assertEqual(cfg.fluid_particle_start, n_cloth)
+        self.assertTrue(cfg.project_mpm_outside)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -298,6 +298,15 @@ class TestWave2Features(unittest.TestCase):
         self.assertLessEqual(float(q_new_u[1, 0]), -0.005 - 0.001 + 1e-9)
         self.assertLessEqual(float(v_new_u[1, 0]), 0.0)
 
+    def test_batched_elastic_domain_adapter_contract(self) -> None:
+        import inspect
+
+        mod = _load_module("_w2_domain_adapters", "coupled/domain_adapters.py")
+        self.assertTrue(hasattr(mod, "BatchedElasticDomainAdapter"))
+        self.assertEqual(mod.BatchedElasticDomainAdapter.domain_kind, "elastic")
+        sig = inspect.signature(mod.MPMDomainAdapter.sync_deformable_colliders)
+        self.assertIn("sync_velocities", sig.parameters)
+
 
 if __name__ == "__main__":
     unittest.main()

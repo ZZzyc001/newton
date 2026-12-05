@@ -695,7 +695,7 @@ class SolverCoupledN:
             if not callable(proj):
                 continue
             if self._n_cloth > 0 and hasattr(dom, "sync_deformable_colliders"):
-                dom.sync_deformable_colliders(state_out)
+                dom.sync_deformable_colliders(state_out, sync_velocities=False)
             proj(state_out, state_out, 0.0)
 
     def _update_hotspot_and_M(self, state_out: Any, H: float) -> None:

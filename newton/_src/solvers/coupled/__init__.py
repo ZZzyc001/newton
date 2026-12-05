@@ -7,6 +7,7 @@
 """
 
 from .domain_adapters import (
+    BatchedElasticDomainAdapter,
     CouplingInterfaceV2,
     ElasticDomainAdapter,
     GraphMode,
@@ -36,6 +37,7 @@ from .solver_coupled_n import SolverCoupledN
 from .solver_coupled_proxy import SolverCoupledProxy
 
 __all__ = [
+    "BatchedElasticDomainAdapter",
     "CompactLocalSchurSolver",
     "ConservativeImpulseWindow",
     "CouplingInterface",

@@ -111,14 +111,15 @@ class MPMDomainAdapter:
         if hasattr(self.solver, "enrich_state"):
             self.solver.enrich_state(state)
 
-    def sync_deformable_colliders(self, state: Any) -> None:
-        """Synchronize deformable cloth/elastic collider meshes (points, velocities, BVH refit) on GPU."""
+    def sync_deformable_colliders(self, state: Any, *, sync_velocities: bool = True) -> None:
+        """Synchronize deformable cloth/elastic collider meshes (points, optional velocities, BVH refit) on GPU."""
         notify = getattr(self.solver, "coupling_notify_input_state_update", None)
         if not callable(notify):
             return
         from ...sim import StateFlags
 
-        notify(state, StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD)
+        flags = StateFlags.PARTICLE_Q | (StateFlags.PARTICLE_QD if sync_velocities else 0)
+        notify(state, flags)
 
     def step_domain(self, state_in: Any, state_out: Any, control: Any, contacts: Any, dt: float) -> None:
         del contacts
@@ -320,3 +321,100 @@ class ElasticDomainAdapter:
             self.solver.step(s_in, s_out, control, contacts, dt)
         else:
             self.solver.step(state_in, state_out, control, contacts, dt)
+
+
+class BatchedElasticDomainAdapter:
+    """Graph-capturable multi-world VBD rigid+cloth adapter bridged to an interleaved tri-media Model.
+
+    Keeps ``SolverVBD`` and its ``CollisionPipeline`` on a compact cloth-only batched ``Model``
+    (zero fluid particles in VBD contact buffers or velocity finalize) while gathering/scattering
+    cloth vertices ``[w * particles_per_world + lc] <-> [w * n_cloth_per_world + lc]`` on GPU.
+    """
+
+    domain_kind = "elastic"
+
+    def __init__(
+        self,
+        solver: Any,
+        vbd_model: Any,
+        vbd_pipeline: Any,
+        *,
+        n_worlds: int,
+        n_cloth_per_world: int,
+        particles_per_world: int,
+        name: str = "batched_vbd_rigid_cloth",
+        handles_rigid_bodies: bool = True,
+    ) -> None:
+        self.solver = solver
+        self.vbd_model = vbd_model
+        self.vbd_pipeline = vbd_pipeline
+        self.name = name
+        self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
+        self.particle_count_limit: int | None = None
+        self.handles_rigid_bodies = bool(handles_rigid_bodies)
+        self._n_worlds = max(1, int(n_worlds))
+        self._n_cloth_per_world = max(0, int(n_cloth_per_world))
+        self._particles_per_world = max(1, int(particles_per_world))
+        self._total_cloth = self._n_worlds * self._n_cloth_per_world
+        self._device = vbd_model.device
+        self._vs_in = vbd_model.state()
+        self._vs_out = vbd_model.state()
+        self._vbd_ctrl = vbd_model.control()
+        self._vbd_contacts = vbd_pipeline.contacts() if vbd_pipeline is not None else None
+
+    def enrich_state(self, state: Any) -> None:
+        del state
+
+    def step_domain(self, state_in: Any, state_out: Any, control: Any, contacts: Any, dt: float) -> None:
+        import warp as wp
+        from .coupled_n_kernels import (
+            gather_world_cloth_particles_kernel,
+            scatter_world_cloth_particles_kernel,
+        )
+
+        del control, contacts
+        if state_in.body_q is not None and self._vs_in.body_q is not None:
+            wp.copy(self._vs_in.body_q, state_in.body_q)
+        if state_in.body_qd is not None and self._vs_in.body_qd is not None:
+            wp.copy(self._vs_in.body_qd, state_in.body_qd)
+        if state_in.body_f is not None and self._vs_in.body_f is not None:
+            wp.copy(self._vs_in.body_f, state_in.body_f)
+        if self._total_cloth > 0 and state_in.particle_q is not None and self._vs_in.particle_q is not None:
+            wp.launch(
+                gather_world_cloth_particles_kernel,
+                dim=self._total_cloth,
+                inputs=[
+                    self._n_cloth_per_world,
+                    self._particles_per_world,
+                    state_in.particle_q,
+                    state_in.particle_qd,
+                    state_in.particle_f,
+                    self._vs_in.particle_q,
+                    self._vs_in.particle_qd,
+                    self._vs_in.particle_f,
+                ],
+                device=self._device,
+            )
+
+        if self.vbd_pipeline is not None and self._vbd_contacts is not None:
+            self.vbd_pipeline.collide(self._vs_in, self._vbd_contacts)
+        self.solver.step(self._vs_in, self._vs_out, self._vbd_ctrl, self._vbd_contacts, dt)
+
+        if state_out.body_q is not None and self._vs_out.body_q is not None:
+            wp.copy(state_out.body_q, self._vs_out.body_q)
+        if state_out.body_qd is not None and self._vs_out.body_qd is not None:
+            wp.copy(state_out.body_qd, self._vs_out.body_qd)
+        if self._total_cloth > 0 and state_out.particle_q is not None and self._vs_out.particle_q is not None:
+            wp.launch(
+                scatter_world_cloth_particles_kernel,
+                dim=self._total_cloth,
+                inputs=[
+                    self._n_cloth_per_world,
+                    self._particles_per_world,
+                    self._vs_out.particle_q,
+                    self._vs_out.particle_qd,
+                    state_out.particle_q,
+                    state_out.particle_qd,
+                ],
+                device=self._device,
+            )

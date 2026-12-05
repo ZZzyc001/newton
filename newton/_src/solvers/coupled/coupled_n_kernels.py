@@ -305,3 +305,42 @@ def add_extrapolated_robin_wrench_kernel(
         f_robin = -(robin_gain * body_mass[b]) * dv
         w_pred = w_pred + wp.spatial_vector(f_robin, wp.vec3(0.0))
     body_f[b] = body_f[b] + w_pred
+
+
+@wp.kernel
+def gather_world_cloth_particles_kernel(
+    n_cloth_per_world: int,
+    particles_per_world: int,
+    src_q: wp.array[wp.vec3],
+    src_qd: wp.array[wp.vec3],
+    src_f: wp.array[wp.vec3],
+    dst_q: wp.array[wp.vec3],
+    dst_qd: wp.array[wp.vec3],
+    dst_f: wp.array[wp.vec3],
+):
+    """Gather interleaved multi-world cloth particles [w*ppw + lc] -> packed [w*nc + lc]."""
+    tid = wp.tid()
+    w = tid // n_cloth_per_world
+    lc = tid - w * n_cloth_per_world
+    gi = w * particles_per_world + lc
+    dst_q[tid] = src_q[gi]
+    dst_qd[tid] = src_qd[gi]
+    dst_f[tid] = src_f[gi]
+
+
+@wp.kernel
+def scatter_world_cloth_particles_kernel(
+    n_cloth_per_world: int,
+    particles_per_world: int,
+    src_q: wp.array[wp.vec3],
+    src_qd: wp.array[wp.vec3],
+    dst_q: wp.array[wp.vec3],
+    dst_qd: wp.array[wp.vec3],
+):
+    """Scatter packed VBD cloth particles [w*nc + lc] -> interleaved [w*ppw + lc] without touching fluid."""
+    tid = wp.tid()
+    w = tid // n_cloth_per_world
+    lc = tid - w * n_cloth_per_world
+    gi = w * particles_per_world + lc
+    dst_q[gi] = src_q[tid]
+    dst_qd[gi] = src_qd[tid]

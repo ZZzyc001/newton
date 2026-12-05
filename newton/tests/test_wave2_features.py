@@ -28,6 +28,26 @@ def _load_module(name: str, rel_path: str):
 _mr_mod = _load_module("_w2_multirate_scheduler", "coupled/multirate_scheduler.py")
 _hex_mod = _load_module("_w2_hex8_sri", "elastic_ogc/hex8_sri.py")
 _seal_mod = _load_module("_w2_analytic_sdf_seal", "implicit_mpm/analytic_sdf_seal.py")
+_ogc_mod = _load_module("_w2_ogc_contact", "elastic_ogc/ogc_contact.py")
+
+# Load solver_elastic_ogc pure-CPU helpers via temporary package stubs (no warp needed on CPU)
+import types as _types
+for _pkg_name, _path in [
+    ("_w2_eo_root", SOLVERS_ROOT / "elastic_ogc"),
+]:
+    if _pkg_name not in sys.modules:
+        _m = _types.ModuleType(_pkg_name)
+        _m.__path__ = [str(_path)]
+        sys.modules[_pkg_name] = _m
+for _sub, _rel in [
+    ("_w2_eo_root.coarse_space_gpu", "elastic_ogc/coarse_space_gpu.py"),
+    ("_w2_eo_root.geometric_morton", "elastic_ogc/geometric_morton.py"),
+    ("_w2_eo_root.hex8_sri", "elastic_ogc/hex8_sri.py"),
+    ("_w2_eo_root.mas_preconditioner", "elastic_ogc/mas_preconditioner.py"),
+    ("_w2_eo_root.ogc_contact", "elastic_ogc/ogc_contact.py"),
+]:
+    _load_module(_sub, _rel)
+_eo_mod = _load_module("_w2_eo_root.solver_elastic_ogc", "elastic_ogc/solver_elastic_ogc.py")
 
 CouplingTelemetry = _mr_mod.CouplingTelemetry
 MultiRateConfig = _mr_mod.MultiRateConfig
@@ -37,6 +57,10 @@ edges_from_hexes = _hex_mod.edges_from_hexes
 precompute_hex8_sri_shape_grads_cpu = _hex_mod.precompute_hex8_sri_shape_grads_cpu
 AnalyticVesselSealConfig = _seal_mod.AnalyticVesselSealConfig
 project_particles_analytic_seal_cpu = _seal_mod.project_particles_analytic_seal_cpu
+eval_ogc_cubic_barrier_cpu = _ogc_mod.eval_ogc_cubic_barrier_cpu
+eval_ogc_point_tri_bary_cpu = _ogc_mod.eval_ogc_point_tri_bary_cpu
+eval_ogc_seg_seg_params_cpu = _ogc_mod.eval_ogc_seg_seg_params_cpu
+eval_tri_svk_plane_stress_cpu = _eo_mod.eval_tri_svk_plane_stress_cpu
 
 
 class TestWave2Features(unittest.TestCase):
@@ -154,6 +178,76 @@ class TestWave2Features(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(B_g.sum(axis=2)))), 1e-5)
         edges = edges_from_hexes(hexes)
         self.assertGreater(len(edges), 100)
+
+    def test_2d_svk_plane_stress_grad_and_spd_hessian(self):
+        # Right triangle in XY plane; test both tension (exact tangent) and compression (SPD projected)
+        X0 = np.array([0.0, 0.0, 0.0])
+        X1 = np.array([0.1, 0.0, 0.0])
+        X2 = np.array([0.0, 0.1, 0.0])
+        E, nu, t = 1.0e5, 0.30, 0.002
+
+        # Small uniaxial stretch eps_x = 0.02 with free transverse Poisson contraction -nu * eps_x
+        eps_x = 0.02
+        eps_y = -nu * eps_x
+        x0 = X0.copy()
+        x1 = np.array([0.1 * (1.0 + eps_x), 0.0, 0.003])
+        x2 = np.array([0.0, 0.1 * (1.0 + eps_y), -0.002])
+
+        en, grad, H = eval_tri_svk_plane_stress_cpu(x0, x1, x2, X0, X1, X2, E, nu, t)
+        self.assertGreater(en, 0.0)
+        # Newton's 3rd law: sum of nodal gradients == 0
+        self.assertLess(float(np.linalg.norm(grad.sum(axis=0))), 1e-12)
+        # Finite-difference check on gradient
+        fd_eps = 1e-6
+        xs = [x0, x1, x2]
+        for k in range(3):
+            for c in range(3):
+                xp = [v.copy() for v in xs]
+                xm = [v.copy() for v in xs]
+                xp[k][c] += fd_eps
+                xm[k][c] -= fd_eps
+                ep, _, _ = eval_tri_svk_plane_stress_cpu(xp[0], xp[1], xp[2], X0, X1, X2, E, nu, t)
+                em, _, _ = eval_tri_svk_plane_stress_cpu(xm[0], xm[1], xm[2], X0, X1, X2, E, nu, t)
+                self.assertAlmostEqual(float(grad[k, c]), (ep - em) / (2.0 * fd_eps), delta=1e-4)
+        # Hessian must be symmetric and PSD (even under compression/buckling!)
+        self.assertLess(float(np.max(np.abs(H - H.T))), 1e-10)
+        evals = np.linalg.eigvalsh(H)
+        self.assertGreaterEqual(float(evals.min()), -1e-9)
+
+        # Pure compression check: SPD projection keeps all eigenvalues >= 0
+        _, _, H_comp = eval_tri_svk_plane_stress_cpu(
+            X0, np.array([0.08, 0.0, 0.0]), np.array([0.0, 0.08, 0.0]), X0, X1, X2, E, nu, t
+        )
+        self.assertGreaterEqual(float(np.linalg.eigvalsh(H_comp).min()), -1e-9)
+
+    def test_ogc_vf_and_ee_closest_point_primitives(self):
+        a = np.array([0.0, 0.0, 0.0])
+        b = np.array([1.0, 0.0, 0.0])
+        c = np.array([0.0, 1.0, 0.0])
+        # Interior point directly above triangle
+        d, (w0, w1, w2) = eval_ogc_point_tri_bary_cpu(np.array([0.25, 0.25, 0.002]), a, b, c)
+        self.assertAlmostEqual(d, 0.002, places=9)
+        self.assertAlmostEqual(w0 + w1 + w2, 1.0, places=9)
+        self.assertAlmostEqual(w1, 0.25, places=9)
+        self.assertAlmostEqual(w2, 0.25, places=9)
+
+        # Skew crossing segments separated by dz = 0.003 at midpoints
+        d_ee, s, t = eval_ogc_seg_seg_params_cpu(
+            np.array([-1.0, 0.0, 0.0]),
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, -1.0, 0.003]),
+            np.array([0.0, 1.0, 0.003]),
+        )
+        self.assertAlmostEqual(d_ee, 0.003, places=9)
+        self.assertAlmostEqual(s, 0.5, places=9)
+        self.assertAlmostEqual(t, 0.5, places=9)
+
+        # Cubic OGC barrier C^2 continuity
+        e0, g0, h0 = eval_ogc_cubic_barrier_cpu(0.001, 0.002, 100.0)
+        self.assertGreater(e0, 0.0)
+        self.assertLess(g0, 0.0)
+        self.assertGreater(h0, 0.0)
+        self.assertEqual(eval_ogc_cubic_barrier_cpu(0.002, 0.002, 100.0), (0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":

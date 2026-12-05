@@ -72,6 +72,21 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         self.assertGreaterEqual(plan.preconditioner.elastic_sa_omega, 0.45)
         self.assertEqual(plan.graph_ownership["elastic"], "recordable")
 
+        # Moderate Timoshenko slender beam (aspect = 3.5 >= 3.0) must also auto-select sri_hex8
+        xs2 = np.linspace(0.0, 0.28, 9)
+        ys2 = np.linspace(0.0, 0.08, 3)
+        zs2 = np.linspace(0.0, 0.08, 3)
+        pts2 = np.array([[x, y, z] for x in xs2 for y in ys2 for z in zs2], dtype=np.float64)
+        desc2 = self.intro.SceneIntrospector.inspect_arrays(
+            domains_present=("elastic",),
+            deformable_verts=pts2,
+            poissons_ratios=[0.20],
+            num_elements=32,
+        )
+        self.assertAlmostEqual(desc2.max_aspect_ratio, 3.5, delta=0.1)
+        plan2 = self.pol.PolicySynthesizer.synthesize(desc2)
+        self.assertEqual(plan2.discretization.elastic_element, "sri_hex8")
+
     def test_dense_large_rigid_stack_auto_sizes_buffers_and_selects_edge_colored_gs(self):
         desc = self.intro.SceneIntrospector.inspect_arrays(
             domains_present=("rigid",),

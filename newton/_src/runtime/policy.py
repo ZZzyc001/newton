@@ -108,7 +108,7 @@ class PolicySynthesizer:
 
         # 1. Discretization selection (eliminate locking & sub-voxel leakage at the source)
         if "elastic" in domains:
-            if desc.max_aspect_ratio >= 4.0 or desc.max_poissons_ratio >= 0.42:
+            if desc.max_aspect_ratio >= 3.0 or desc.max_poissons_ratio >= 0.42:
                 el_elem = "sri_hex8"
                 rationale["discretization.elastic"] = (
                     f"High aspect ratio ({desc.max_aspect_ratio:.1f}) or near-incompressible "

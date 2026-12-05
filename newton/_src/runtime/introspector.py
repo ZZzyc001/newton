@@ -48,8 +48,10 @@ def estimate_packing_fraction(body_positions: np.ndarray, body_extents: np.ndarr
 def estimate_pca_aspect_ratio(points: np.ndarray) -> tuple[float, float]:
     """Compute rotation-invariant geometric aspect ratio ``L / H`` and characteristic length.
 
-    Uses principal-axis bounding extents of the 3D point cloud so slender beams, thin plates,
-    and arbitrary oblique orientations are classified identically.
+    Uses principal-axis bounding extents of the 3D point cloud, with a 2D minimum-width
+    sweep in the minor cross-section plane whenever the two smaller eigenvalues are nearly
+    degenerate (e.g., square-section beams), so arbitrary rotations and repeated eigenvalues
+    never artificially inflate ``H`` by ``sqrt(2)``.
     """
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[0] < 4 or pts.shape[1] != 3:
@@ -58,7 +60,30 @@ def estimate_pca_aspect_ratio(points: np.ndarray) -> tuple[float, float]:
     cov = centered.T @ centered
     eigvals, eigvecs = np.linalg.eigh(cov)
     proj = centered @ eigvecs
-    extents = np.sort(proj.max(axis=0) - proj.min(axis=0))  # ascending: [h_min, w_mid, L_max]
+    ext0 = float(proj[:, 0].max() - proj[:, 0].min())
+    ext1 = float(proj[:, 1].max() - proj[:, 1].min())
+    ext2 = float(proj[:, 2].max() - proj[:, 2].min())
+
+    # If the two minor axes are nearly degenerate, sweep the cross-section plane to find true min width
+    if eigvals[1] > 1.0e-12 and (eigvals[1] - eigvals[0]) <= 0.15 * eigvals[1]:
+        u = proj[:, 0]
+        v = proj[:, 1]
+        best_min = min(ext0, ext1)
+        for k in range(1, 18):
+            th = (0.5 * np.pi) * (k / 18.0)
+            c_th = float(np.cos(th))
+            s_th = float(np.sin(th))
+            p0 = c_th * u + s_th * v
+            p1 = -s_th * u + c_th * v
+            w0 = float(p0.max() - p0.min())
+            w1 = float(p1.max() - p1.min())
+            if w0 < best_min:
+                best_min = w0
+            if w1 < best_min:
+                best_min = w1
+        ext0 = best_min
+
+    extents = np.sort(np.array([ext0, ext1, ext2], dtype=np.float64))
     L_max = max(float(extents[2]), 1.0e-9)
     # Use smallest non-degenerate thickness (2D shell has extents[0] == 0 -> use extents[1])
     h_ref = float(extents[0]) if extents[0] > 1.0e-7 * L_max else max(float(extents[1]), 1.0e-9)

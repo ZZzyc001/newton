@@ -72,12 +72,19 @@ def project_particles_analytic_seal_cpu(
     body_qd_xyz: np.ndarray | None,
     config: AnalyticVesselSealConfig,
     dt: float,
+    prev_particle_q: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Pure-NumPy CPU reference implementation matching ``project_particles_analytic_seal_kernel``.
+
+    When ``prev_particle_q`` is supplied, thin interior baffles are enforced with swept-plane
+    anti-tunneling so fast particles (``|v| * dt > baffle_thickness``) cannot jump across
+    a sub-voxel baffle in a single step while still permitting flow under elevated U-tube
+    dividers (``baffle_min[2] > box_min[2] + 1e-3``).
 
     Returns ``(new_q, new_qd, piston_reaction_fz)``.
     """
     q = np.asarray(particle_q, dtype=np.float64).copy()
+    q_prev = np.asarray(prev_particle_q, dtype=np.float64) if prev_particle_q is not None else q.copy()
     v = np.asarray(particle_qd, dtype=np.float64).copy()
     m = np.asarray(particle_mass, dtype=np.float64)
     n = q.shape[0]
@@ -108,6 +115,12 @@ def project_particles_analytic_seal_cpu(
         float(config.baffle_max[1]) + margin,
         float(config.baffle_max[2]) + margin,
     )
+    bx_mid = 0.5 * (float(config.baffle_min[0]) + float(config.baffle_max[0]))
+    by_mid = 0.5 * (float(config.baffle_min[1]) + float(config.baffle_max[1]))
+    baffle_thin_x = (float(config.baffle_max[0]) - float(config.baffle_min[0])) <= (
+        float(config.baffle_max[1]) - float(config.baffle_min[1])
+    )
+    baffle_reaches_floor = float(config.baffle_min[2]) <= float(config.box_min[2]) + 1.0e-3
 
     reaction_fz = 0.0
     pidx = int(config.piston_body_idx)
@@ -120,6 +133,7 @@ def project_particles_analytic_seal_cpu(
 
     for i in range(n):
         px, py, pz = float(q[i, 0]), float(q[i, 1]), float(q[i, 2])
+        qx0, qy0, qz0 = float(q_prev[i, 0]), float(q_prev[i, 1]), float(q_prev[i, 2])
         vx, vy, vz = float(v[i, 0]), float(v[i, 1]), float(v[i, 2])
 
         if px < x_lo:
@@ -149,22 +163,72 @@ def project_particles_analytic_seal_cpu(
             if vz > 0.0:
                 vz = 0.0
 
-        if has_baffle and bx0 < px < bx1 and by0 < py < by1 and bz0 < pz < bz1:
-            dx0 = px - bx0
-            dx1 = bx1 - px
-            dz0 = pz - bz0
-            if dz0 <= dx0 and dz0 <= dx1:
-                pz = bz0
-                if vz > 0.0:
-                    vz = 0.0
-            elif dx0 <= dx1:
-                px = bx0
-                if vx > 0.0:
-                    vx = 0.0
-            else:
-                px = bx1
-                if vx < 0.0:
-                    vx = 0.0
+        if has_baffle:
+            z_hits = (pz > bz0 or qz0 > bz0) and min(pz, qz0) < bz1
+            under_pass = (not baffle_reaches_floor) and (qz0 <= bz0) and (pz <= bz0)
+            if z_hits and (not under_pass):
+                if baffle_thin_x:
+                    y_hits = (py > by0 and py < by1) or (qy0 > by0 and qy0 < by1)
+                    if y_hits:
+                        if qx0 <= bx_mid and px > bx0:
+                            if (
+                                (not baffle_reaches_floor)
+                                and (px < bx1)
+                                and (pz - bz0) <= (px - bx0)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                px = bx0
+                                if vx > 0.0:
+                                    vx = 0.0
+                        elif qx0 > bx_mid and px < bx1:
+                            if (
+                                (not baffle_reaches_floor)
+                                and (px > bx0)
+                                and (pz - bz0) <= (bx1 - px)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                px = bx1
+                                if vx < 0.0:
+                                    vx = 0.0
+                else:
+                    x_hits = (px > bx0 and px < bx1) or (qx0 > bx0 and qx0 < bx1)
+                    if x_hits:
+                        if qy0 <= by_mid and py > by0:
+                            if (
+                                (not baffle_reaches_floor)
+                                and (py < by1)
+                                and (pz - bz0) <= (py - by0)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                py = by0
+                                if vy > 0.0:
+                                    vy = 0.0
+                        elif qy0 > by_mid and py < by1:
+                            if (
+                                (not baffle_reaches_floor)
+                                and (py > by0)
+                                and (pz - bz0) <= (by1 - py)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                py = by1
+                                if vy < 0.0:
+                                    vy = 0.0
 
         if pidx >= 0 and body_q_xyz is not None and body_qd_xyz is not None:
             if (
@@ -225,6 +289,7 @@ def _get_seal_kernel():
     @wp.kernel(enable_backward=False)
     def project_particles_analytic_seal_kernel(
         particle_q: wp.array[wp.vec3],
+        prev_particle_q: wp.array[wp.vec3],
         particle_qd: wp.array[wp.vec3],
         particle_mass: wp.array[float],
         body_q: wp.array[wp.transform],
@@ -250,12 +315,16 @@ def _get_seal_kernel():
     ):
         i = wp.tid()
         p = particle_q[i]
+        p_prev = prev_particle_q[i]
         v = particle_qd[i]
 
         # 1. Outer vessel inner walls
         px = p[0]
         py = p[1]
         pz = p[2]
+        qx0 = p_prev[0]
+        qy0 = p_prev[1]
+        qz0 = p_prev[2]
         vx = v[0]
         vy = v[1]
         vz = v[2]
@@ -294,7 +363,7 @@ def _get_seal_kernel():
             if vz > 0.0:
                 vz = 0.0
 
-        # 2. Optional interior baffle (push out along minimum penetration axis)
+        # 2. Optional interior baffle (swept-plane anti-tunneling + U-tube underflow support)
         if baffle_max[0] > baffle_min[0] and baffle_max[1] > baffle_min[1] and baffle_max[2] > baffle_min[2]:
             bx0 = baffle_min[0] - margin
             bx1 = baffle_max[0] + margin
@@ -302,22 +371,76 @@ def _get_seal_kernel():
             by1 = baffle_max[1] + margin
             bz0 = baffle_min[2] - margin
             bz1 = baffle_max[2] + margin
-            if px > bx0 and px < bx1 and py > by0 and py < by1 and pz > bz0 and pz < bz1:
-                dx0 = px - bx0
-                dx1 = bx1 - px
-                dz0 = pz - bz0
-                if dz0 <= dx0 and dz0 <= dx1:
-                    pz = bz0
-                    if vz > 0.0:
-                        vz = 0.0
-                elif dx0 <= dx1:
-                    px = bx0
-                    if vx > 0.0:
-                        vx = 0.0
+            bx_mid = 0.5 * (baffle_min[0] + baffle_max[0])
+            by_mid = 0.5 * (baffle_min[1] + baffle_max[1])
+            baffle_thin_x = (baffle_max[0] - baffle_min[0]) <= (baffle_max[1] - baffle_min[1])
+            reaches_floor = baffle_min[2] <= box_min[2] + 1.0e-3
+            z_min_step = wp.min(pz, qz0)
+            z_hits = (pz > bz0 or qz0 > bz0) and (z_min_step < bz1)
+            under_pass = (not reaches_floor) and (qz0 <= bz0) and (pz <= bz0)
+            if z_hits and (not under_pass):
+                if baffle_thin_x:
+                    y_hits = (py > by0 and py < by1) or (qy0 > by0 and qy0 < by1)
+                    if y_hits:
+                        if qx0 <= bx_mid and px > bx0:
+                            if (
+                                (not reaches_floor)
+                                and (px < bx1)
+                                and (pz - bz0) <= (px - bx0)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                px = bx0
+                                if vx > 0.0:
+                                    vx = 0.0
+                        elif qx0 > bx_mid and px < bx1:
+                            if (
+                                (not reaches_floor)
+                                and (px > bx0)
+                                and (pz - bz0) <= (bx1 - px)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                px = bx1
+                                if vx < 0.0:
+                                    vx = 0.0
                 else:
-                    px = bx1
-                    if vx < 0.0:
-                        vx = 0.0
+                    x_hits = (px > bx0 and px < bx1) or (qx0 > bx0 and qx0 < bx1)
+                    if x_hits:
+                        if qy0 <= by_mid and py > by0:
+                            if (
+                                (not reaches_floor)
+                                and (py < by1)
+                                and (pz - bz0) <= (py - by0)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                py = by0
+                                if vy > 0.0:
+                                    vy = 0.0
+                        elif qy0 > by_mid and py < by1:
+                            if (
+                                (not reaches_floor)
+                                and (py > by0)
+                                and (pz - bz0) <= (by1 - py)
+                                and (qz0 <= bz0 + 0.005)
+                            ):
+                                pz = bz0
+                                if vz > 0.0:
+                                    vz = 0.0
+                            else:
+                                py = by1
+                                if vy < 0.0:
+                                    vy = 0.0
 
         # 3. Optional moving piston seal (top-pushing, bottom-supporting, or bidirectional)
         if piston_body_idx >= 0:
@@ -411,11 +534,13 @@ class AnalyticSDFSealGPU:
             else wp.ones(n, dtype=float, device=self.device)
         )
         dt_f = max(float(dt), 1.0e-8)
+        prev_q = state_in.particle_q if getattr(state_in, "particle_q", None) is not None else state_out.particle_q
         wp.launch(
             self.kernel,
             dim=n,
             inputs=[
                 state_out.particle_q,
+                prev_q,
                 state_out.particle_qd,
                 pmass,
                 body_q,

@@ -230,8 +230,10 @@ class SceneIntrospector:
         est_contacts = max(0, int(round(0.5 * n_dyn * est_deg * nw)))
         if not is_sparse_ballistic:
             if tight_contact_gap:
-                # Touching 3D boxes: ~24 manifold contacts/body peak during dense pile settling
-                est_contacts = max(est_contacts, n_dyn * 24 * nw)
+                # Dense 3D piles peak near ~24 manifold contacts/body; small multi-world stacks
+                # stay well within ~8 contacts/body (with RuntimeGovernor dynamic resize fallback).
+                per_body_c = 8 if (nw >= 16 and n_dyn <= 32) else 24
+                est_contacts = max(est_contacts, n_dyn * per_body_c * nw)
             else:
                 if n_dyn >= 128:
                     est_contacts = max(est_contacts, n_dyn * 80 * nw)

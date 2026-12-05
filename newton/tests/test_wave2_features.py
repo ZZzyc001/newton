@@ -249,6 +249,55 @@ class TestWave2Features(unittest.TestCase):
         self.assertGreater(h0, 0.0)
         self.assertEqual(eval_ogc_cubic_barrier_cpu(0.002, 0.002, 100.0), (0.0, 0.0, 0.0))
 
+    def test_analytic_seal_swept_baffle_and_utube_underflow(self) -> None:
+        # Case 1: Full-height 3 mm thin baffle reached to floor (v*dt = 10 mm > 3 mm thickness)
+        cfg_full = AnalyticVesselSealConfig(
+            box_min=(-0.25, -0.08, 0.0),
+            box_max=(0.25, 0.08, 0.20),
+            baffle_min=(0.0385, -0.08, 0.0),
+            baffle_max=(0.0415, 0.08, 0.20),
+            piston_body_idx=-1,
+            seal_bottom=True,
+            seal_top=False,
+            margin=0.00075,
+        )
+        # Particle jumps completely across the 3 mm baffle in one step (x: 0.035 -> 0.045)
+        q_prev = np.array([[0.035, 0.0, 0.05], [0.045, 0.0, 0.05]], dtype=np.float64)
+        q_curr = np.array([[0.045, 0.0, 0.05], [0.035, 0.0, 0.05]], dtype=np.float64)
+        v_curr = np.array([[2.4, 0.0, 0.0], [-2.4, 0.0, 0.0]], dtype=np.float64)
+        m_arr = np.array([0.001, 0.001], dtype=np.float64)
+        q_new, v_new, fz = project_particles_analytic_seal_cpu(
+            q_curr, v_curr, m_arr, None, None, cfg_full, dt=1.0 / 240.0, prev_particle_q=q_prev
+        )
+        self.assertAlmostEqual(fz, 0.0, places=9)
+        self.assertLessEqual(float(q_new[0, 0]), 0.0385 - 0.00075 + 1e-9)
+        self.assertLessEqual(float(v_new[0, 0]), 0.0)
+        self.assertGreaterEqual(float(q_new[1, 0]), 0.0415 + 0.00075 - 1e-9)
+        self.assertGreaterEqual(float(v_new[1, 0]), 0.0)
+
+        # Case 2: Elevated U-tube baffle (bottom passage z < 0.04) must permit horizontal underflow
+        cfg_utube = AnalyticVesselSealConfig(
+            box_min=(-0.20, -0.08, 0.0),
+            box_max=(0.20, 0.08, 0.25),
+            baffle_min=(-0.005, -0.08, 0.04),
+            baffle_max=(0.005, 0.08, 0.25),
+            piston_body_idx=-1,
+            seal_bottom=True,
+            seal_top=False,
+            margin=0.001,
+        )
+        q_prev_u = np.array([[-0.010, 0.0, 0.02], [-0.010, 0.0, 0.12]], dtype=np.float64)
+        q_curr_u = np.array([[0.010, 0.0, 0.02], [0.010, 0.0, 0.12]], dtype=np.float64)
+        v_curr_u = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+        q_new_u, v_new_u, _ = project_particles_analytic_seal_cpu(
+            q_curr_u, v_curr_u, m_arr, None, None, cfg_utube, dt=1.0 / 240.0, prev_particle_q=q_prev_u
+        )
+        # Under-baffle particle passes cleanly; upper-chamber particle is blocked at left face
+        self.assertAlmostEqual(float(q_new_u[0, 0]), 0.010, places=9)
+        self.assertAlmostEqual(float(v_new_u[0, 0]), 1.0, places=9)
+        self.assertLessEqual(float(q_new_u[1, 0]), -0.005 - 0.001 + 1e-9)
+        self.assertLessEqual(float(v_new_u[1, 0]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

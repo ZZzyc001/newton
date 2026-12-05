@@ -2249,6 +2249,11 @@ class CollisionPipeline:
                 if shape_world is None:
                     raise ValueError("model.shape_world is required for broad_phase=NXN")
                 self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
+                if model.particle_count == 0 and variant_options is None and shape_flags is not None:
+                    sf_np = shape_flags.numpy() if hasattr(shape_flags, "numpy") else np.asarray(shape_flags)
+                    colliding_mask = (sf_np & int(ShapeFlags.COLLIDE_SHAPES)) != 0
+                    if 0 < int(np.count_nonzero(colliding_mask)) < shape_count:
+                        self._updated_shapes = wp.array(np.flatnonzero(colliding_mask), dtype=wp.int32, device=device)
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)

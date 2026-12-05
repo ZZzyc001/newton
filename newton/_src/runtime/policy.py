@@ -223,10 +223,12 @@ class PolicySynthesizer:
                 int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 2 * desc.num_worlds))),
             )
         elif desc.contact_gap_m <= 0.005:
-            # Tight physical detection gap (<= 5 mm): keep small worlds in SMEM while avoiding N>=1024 peak overflow
+            # Tight physical detection gap (<= 5 mm): keep multi-world small stacks compact in SMEM
+            # (with RuntimeGovernor dynamic resize fallback) while avoiding N>=1024 peak overflow.
+            per_body_c = 8 if (desc.num_worlds >= 16 and desc.num_dynamic_bodies <= 32) else 24
             contact_max = max(
                 256,
-                int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * 24 * desc.num_worlds))),
+                int(math.ceil(1.5 * max(desc.estimated_contacts, desc.num_dynamic_bodies * per_body_c * desc.num_worlds))),
             )
         else:
             contact_max = max(

@@ -2886,6 +2886,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         finally:
             collider.query_max_dist = prev_gap
+        if self._analytic_seal is not None:
+            self._analytic_seal.project(state_in, state_out, self.model, dt)
 
     def update_particle_frames(
         self,

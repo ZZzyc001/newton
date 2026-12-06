@@ -16,7 +16,7 @@ from warp.fem import cache
 import newton
 
 from .rasterized_collisions import Collider, collision_sdf, make_cell_locator, quadratic_bspline
-from .seal_kernels import SealPrim, seal_solid_sdf
+from .seal_kernels import SealPrim, seal_solid_sdf, thin_wall_sdf
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 0})
 
@@ -456,10 +456,11 @@ _HALF_CELL_DIAGONAL = wp.constant(0.8660254037844386)
 def make_boundary_bias_cell_kernel(grid):
     """Seal-aware free half-cell masks and the boundary-bias flag of every cell.
 
-    Half-cell boxes whose centers lie inside analytic seal solids (walls thinner than the half-cell sampling
-    that the collider cannot see) are cleared from the collider masks. A cell is biased when it is partly
-    solid (``0 < popcount < 8``) or a seal surface crosses it (``|sdf_seal(center)| < (sqrt 3 / 2) h``): there the
-    measured and available fractions of the volume-recovery measurement do not match.
+    Half-cell boxes whose centers lie in analytic seal solids are cleared from the collider masks: thin walls the
+    collider cannot resolve, and the space behind closed cavity faces within the reach of the measurement kernels
+    (two cells), which the fluid inside cannot occupy. A cell is biased when a seal wall thinner than a cell crosses
+    it (``|sdf_thin(center)| < (sqrt 3 / 2) h``): which side holds fluid is unknown there, so its measured and
+    available fractions do not match.
     """
 
     @cache.dynamic_kernel(suffix=grid.name)
@@ -477,23 +478,20 @@ def make_boundary_bias_cell_kernel(grid):
             if cell >= wp.volume_voxel_count(geo.cell_grid):
                 biased[cell] = 0
                 return
+        biased[cell] = 0
+        if n_prims <= 0:
+            return
         sample = fem.make_free_sample(cell, wp.vec3(0.5))
         center = grid.cell_position(geo, sample)
         mask = masks[cell]
-        near_seal = False
-        if n_prims > 0:
-            for k in range(8):
-                if mask & (wp.uint32(1) << wp.uint32(k)):
-                    q = wp.vec3(float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5)
-                    if seal_solid_sdf(center + 0.5 * h * q, prims, n_prims, body_q) < 0.0:
-                        mask = mask ^ (wp.uint32(1) << wp.uint32(k))
-            masks[cell] = mask
-            near_seal = wp.abs(seal_solid_sdf(center, prims, n_prims, body_q)) < _HALF_CELL_DIAGONAL * h
-        count = int(0)
         for k in range(8):
             if mask & (wp.uint32(1) << wp.uint32(k)):
-                count += 1
-        biased[cell] = wp.where((count > 0 and count < 8) or near_seal, 1, 0)
+                q = wp.vec3(float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5)
+                if seal_solid_sdf(center + 0.5 * h * q, prims, n_prims, body_q, 2.0 * h) < 0.0:
+                    mask = mask ^ (wp.uint32(1) << wp.uint32(k))
+        masks[cell] = mask
+        if wp.abs(thin_wall_sdf(center, prims, n_prims, body_q, h)) < _HALF_CELL_DIAGONAL * h:
+            biased[cell] = 1
 
     return boundary_bias_cells
 

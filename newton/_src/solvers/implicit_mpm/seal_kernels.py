@@ -314,11 +314,14 @@ def _sdf_cyl(p: wp.vec3, radius: float, z_lo: float, z_hi: float):
 
 
 @wp.func
-def seal_prim_solid_sdf(prim: SealPrim, x: wp.vec3, body_q: wp.array(dtype=wp.transform)):
-    """Signed distance to the solid of one primitive (positive outside), in the start-of-step frame."""
+def seal_prim_solid_sdf(prim: SealPrim, x: wp.vec3, body_q: wp.array(dtype=wp.transform), reach: float):
+    """Signed distance to the solid of one primitive (positive outside), in the start-of-step frame.
+
+    Cavities are solid on the far side of every closed face up to ``shell + reach`` from it (the wall and the space
+    behind it that the fluid inside cannot reach), and open through their open faces.
+    """
     p = wp.transform_point(wp.transform_inverse(_body_start(prim, body_q)), x)
     h = prim.h
-    sh = prim.shell
     if prim.kind == SEAL_SLAB:
         return _sdf_box(p, -h, h)
     if prim.kind == SEAL_PISTON:
@@ -328,29 +331,43 @@ def seal_prim_solid_sdf(prim: SealPrim, x: wp.vec3, body_q: wp.array(dtype=wp.tr
         lo = _vset(_vset(_vset(wp.vec3(0.0), ax, -h[ax]), b, prim.foot_lo[0]), c, prim.foot_lo[1])
         hi = _vset(_vset(_vset(wp.vec3(0.0), ax, h[ax]), b, prim.foot_hi[0]), c, prim.foot_hi[1])
         return _sdf_box(p, lo, hi)
-    # Cavity walls: outer shell minus the cavity, the cavity running through its open faces
+    band = prim.shell + reach
     lo_o = wp.vec3(0.0)
     hi_o = wp.vec3(0.0)
     lo_i = wp.vec3(0.0)
     hi_i = wp.vec3(0.0)
     for a in range(3):
-        through = 2.0 * (h[a] + sh)
+        through = 2.0 * (h[a] + band)
         c_lo = _closed(prim, a, -1.0)
         c_hi = _closed(prim, a, 1.0)
-        lo_o = _vset(lo_o, a, -h[a] - wp.where(c_lo, sh, 0.0))
-        hi_o = _vset(hi_o, a, h[a] + wp.where(c_hi, sh, 0.0))
+        lo_o = _vset(lo_o, a, -h[a] - wp.where(c_lo, band, 0.0))
+        hi_o = _vset(hi_o, a, h[a] + wp.where(c_hi, band, 0.0))
         lo_i = _vset(lo_i, a, -h[a] - wp.where(c_lo, 0.0, through))
         hi_i = _vset(hi_i, a, h[a] + wp.where(c_hi, 0.0, through))
     if prim.kind == SEAL_CAVITY_CYL:
-        return wp.max(_sdf_cyl(p, h[0] + sh, lo_o[2], hi_o[2]), -_sdf_cyl(p, h[0], lo_i[2], hi_i[2]))
+        return wp.max(_sdf_cyl(p, h[0] + band, lo_o[2], hi_o[2]), -_sdf_cyl(p, h[0], lo_i[2], hi_i[2]))
     return wp.max(_sdf_box(p, lo_o, hi_o), -_sdf_box(p, lo_i, hi_i))
 
 
 @wp.func
-def seal_solid_sdf(x: wp.vec3, prims: wp.array(dtype=SealPrim), n_prims: int, body_q: wp.array(dtype=wp.transform)):
+def seal_solid_sdf(
+    x: wp.vec3, prims: wp.array(dtype=SealPrim), n_prims: int, body_q: wp.array(dtype=wp.transform), reach: float
+):
     """Signed distance to the union of the seal solids (positive outside; ``SEAL_SDF_FAR`` without primitives)."""
     d = float(SEAL_SDF_FAR)
     for k in range(n_prims):
-        d = wp.min(d, seal_prim_solid_sdf(prims[k], x, body_q))
+        d = wp.min(d, seal_prim_solid_sdf(prims[k], x, body_q, reach))
     return d
 
+
+@wp.func
+def thin_wall_sdf(
+    x: wp.vec3, prims: wp.array(dtype=SealPrim), n_prims: int, body_q: wp.array(dtype=wp.transform), h: float
+):
+    """Signed distance to the seal slabs thinner than a cell (walls the half-cell sampling cannot resolve)."""
+    d = float(SEAL_SDF_FAR)
+    for k in range(n_prims):
+        prim = prims[k]
+        if prim.kind == SEAL_SLAB and 2.0 * prim.h[prim.axis] < h:
+            d = wp.min(d, seal_prim_solid_sdf(prim, x, body_q, 0.0))
+    return d

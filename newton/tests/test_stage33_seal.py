@@ -28,6 +28,10 @@ import numpy as np
 # Some BLAS builds flag spurious floating-point exceptions in small matmuls; results are checked explicitly
 warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
 
+
+def setUpModule():
+    np.seterr(all="ignore")
+
 SRC_ROOT = Path(__file__).resolve().parents[1] / "_src"
 PKG = "_s33_root"
 
@@ -431,12 +435,24 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
         masks, biased = S.boundary_bias_mask_cpu(centers, free, h, [slab])
         # The 2 mm wall falls between the half-cell samples (mask stays free) but crosses the centre cell
         self.assertEqual(int(masks[2]), 255)
-        self.assertEqual(biased.tolist(), [False, False, True, True, False])
+        self.assertEqual(biased.tolist(), [False, False, True, False, False])
+        # Partly solid cells without a thin seal wall are measured (no bias flag)
         _m, no_seal = S.boundary_bias_mask_cpu(centers, free, h, [])
-        self.assertEqual(no_seal.tolist(), [False, False, False, True, False])
+        self.assertEqual(no_seal.tolist(), [False] * 5)
         thick = S.SealPrimitive(kind=S.SEAL_SLAB, pos=(-0.016, 0.0, 0.0), h=(0.005, 1.0, 1.0), axis=0)
-        masks_t, _b = S.boundary_bias_mask_cpu(centers, free, h, [thick])
+        masks_t, b_t = S.boundary_bias_mask_cpu(centers, free, h, [thick])
         self.assertEqual(int(masks_t[1]), 0)  # all half-cell centers (offset 4 mm) lie inside the 10 mm wall
+        self.assertEqual(b_t.tolist(), [True, True, True, False, False])  # 10 mm < 16 mm cell: thin
+        # A cavity with a half-cell wall: the space behind the wall (within two cells) leaves the free mask
+        cav = S.SealPrimitive(kind=S.SEAL_CAVITY_BOX, pos=(0.0, 0.0, 0.0), h=(0.02, 1.0, 1.0),
+                              closed=S.ALL_FACES & ~S.face_bit(2, 1), shell=0.004)
+        m_c, b_c = S.boundary_bias_mask_cpu(np.array([[0.0, 0.0, 0.0], [0.024, 0.0, 0.0], [0.04, 0.0, 0.0], [0.08, 0.0, 0.0]]),
+                                            np.array([255, 255, 255, 255]), h, [cav])
+        self.assertEqual(int(m_c[0]), 255)
+        self.assertEqual(bin(int(m_c[1])).count("1"), 4)  # half of the cell lies behind the +x wall
+        self.assertEqual(int(m_c[2]), 0)
+        self.assertEqual(int(m_c[3]), 255)  # beyond the reach of the measurement kernels
+        self.assertFalse(np.any(b_c))
 
     def test_iteration_budget_and_tolerance(self):
         tank = RT.ModelMetadata(fluids=[_fluid([((-0.1, -0.1, 0.0), (0.1, 0.1, 0.2))], spacing=0.01)])

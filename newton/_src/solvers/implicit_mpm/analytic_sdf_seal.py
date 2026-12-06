@@ -582,10 +582,18 @@ def _sdf_cyl_cpu(p, radius: float, z_lo: float, z_hi: float) -> float:
     return float(math.hypot(max(dr, 0.0), max(dz, 0.0)) + min(max(dr, dz), 0.0))
 
 
-def seal_solid_sdf_cpu(x: np.ndarray, prims: list, body_q: np.ndarray | None = None) -> float:
-    """Float64 reference of ``seal_kernels.seal_solid_sdf`` (start-of-step frames; positive outside)."""
+def seal_solid_sdf_cpu(
+    x: np.ndarray, prims: list, body_q: np.ndarray | None = None, reach: float = 0.0, *, thin_below: float | None = None
+) -> float:
+    """Float64 reference of ``seal_kernels.seal_solid_sdf`` (start-of-step frames; positive outside).
+
+    Cavities are solid behind closed faces up to ``shell + reach``; with ``thin_below`` only slabs thinner than it
+    count (``seal_kernels.thin_wall_sdf``).
+    """
     d = math.inf
     for pr in prims:
+        if thin_below is not None and not (pr.kind == SEAL_SLAB and 2.0 * pr.h[pr.axis] < thin_below):
+            continue
         X = (np.asarray(pr.pos, dtype=np.float64), np.asarray(pr.quat_xyzw, dtype=np.float64))
         if pr.body >= 0 and body_q is not None:
             bq = np.asarray(body_q[pr.body], dtype=np.float64)
@@ -603,7 +611,7 @@ def seal_solid_sdf_cpu(x: np.ndarray, prims: list, body_q: np.ndarray | None = N
             lo[(ax + 2) % 3], hi[(ax + 2) % 3] = pr.foot_lo[1], pr.foot_hi[1]
             d = min(d, _sdf_box_cpu(p, lo, hi))
             continue
-        sh = float(pr.shell)
+        sh = float(pr.shell) + float(reach)
         lo_o, hi_o, lo_i, hi_i = np.zeros(3), np.zeros(3), np.zeros(3), np.zeros(3)
         for a in range(3):
             through = 2.0 * (h[a] + sh)
@@ -630,23 +638,23 @@ def boundary_bias_mask_cpu(
     """Float64 reference of the cell boundary-bias mask of the volume-recovery measurement.
 
     ``free_masks`` are the collider free half-cell bits of each cell (8 bits). Half-cell boxes whose centers lie in a
-    seal solid are cleared; a cell is biased when it is partly solid (``0 < popcount < 8``) or a seal surface
-    crosses it (``|sdf_seal(center)| < (sqrt 3 / 2) h``). Returns ``(seal-aware masks, biased)``.
+    seal solid (thin walls; behind closed cavity faces within two cells) are cleared; a cell is biased when a seal
+    wall thinner than a cell crosses it (``|sdf_thin(center)| < (sqrt 3 / 2) h``). Returns ``(seal-aware masks,
+    biased)``.
     """
     centers = np.asarray(centers, dtype=np.float64)
     masks = np.asarray(free_masks, dtype=np.int64).copy()
     biased = np.zeros(len(centers), dtype=bool)
+    if not prims:
+        return masks, biased
     for ci, c in enumerate(centers):
         mask = int(masks[ci])
-        if prims:
-            for k in range(8):
-                off = np.array([float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5])
-                if (mask >> k) & 1 and seal_solid_sdf_cpu(c + 0.5 * h * off, prims, body_q) < 0.0:
-                    mask &= ~(1 << k)
+        for k in range(8):
+            off = np.array([float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5])
+            if (mask >> k) & 1 and seal_solid_sdf_cpu(c + 0.5 * h * off, prims, body_q, 2.0 * h) < 0.0:
+                mask &= ~(1 << k)
         masks[ci] = mask
-        count = bin(mask & 0xFF).count("1")
-        near_seal = bool(prims) and abs(seal_solid_sdf_cpu(c, prims, body_q)) < HALF_CELL_DIAGONAL * h
-        biased[ci] = (0 < count < 8) or near_seal
+        biased[ci] = abs(seal_solid_sdf_cpu(c, prims, body_q, thin_below=h)) < HALF_CELL_DIAGONAL * h
     return masks, biased
 
 

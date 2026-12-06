@@ -140,6 +140,7 @@ class MPMDomainAdapter:
         from .coupled_n_kernels import (
             harvest_mpm_wrenches_zerocopy_kernel,
             inject_analytic_seal_reaction_kernel,
+            inject_analytic_seal_wrench_kernel,
         )
 
         raw_body_wrench.zero_()
@@ -170,7 +171,15 @@ class MPMDomainAdapter:
             )
         # Fold AnalyticSDFSealGPU residual reaction force into momentum-conserving coupling wrench
         seal = getattr(self.solver, "_analytic_seal", None)
-        if (
+        if seal is not None and int(getattr(seal, "n_slots", 0)) > 0:
+            # Oriented seal: full force + torque per dynamic body slot
+            wp.launch(
+                inject_analytic_seal_wrench_kernel,
+                dim=int(seal.n_slots),
+                inputs=[seal.slot_body, seal.reaction, model.body_inv_mass, raw_body_wrench],
+                device=model.device,
+            )
+        elif (
             seal is not None
             and getattr(seal.config, "piston_body_idx", -1) >= 0
             and bool(getattr(seal.config, "piston_reaction_enabled", True))

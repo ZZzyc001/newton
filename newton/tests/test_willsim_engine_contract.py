@@ -293,7 +293,16 @@ class TestWillSimEngineContract(unittest.TestCase):
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
             self.assertIs(type(getattr(LC, name)), type(val), name)
-        self.assertEqual(reg["MPM_LARGE_FSI_PARTICLE_THRESHOLD"].retire_in, "3.3")
+        # Stage 3.3 could not retire the seal activation / MPM budget / volume-recovery constants without regressions:
+        # 3.3-lite keeps them in "3.3" (flagged in the note); grid sizing, capacity and guards became non-retiring
+        for kept in ("MPM_LARGE_FSI_PARTICLE_THRESHOLD", "SEAL_VOLUME_RECOVERY_TARGET", "LARGE_FSI_VOLUME_RECOVERY_TARGET",
+                     "SEAL_SUBVOXEL_FRACTION", "SEAL_VOXEL_SIZE_MAX_M", "MPM_MAX_ITERATIONS_CAP", "MPM_TOLERANCE"):
+            self.assertEqual(reg[kept].retire_in, "3.3", kept)
+            self.assertTrue(reg[kept].note.endswith(LC._KEPT_33), kept)
+        for permanent in ("MPM_VOXEL_MAX_M", "MPM_PARTICLES_PER_CELL", "MPM_GRID_PADDING", "QUAT_NORM_EPS"):
+            self.assertEqual(reg[permanent].retire_in, LC.NON_RETIRING, permanent)
+        # Seal resolution of the derived recipe used by oriented-seal scenes only
+        self.assertEqual(reg["SEAL_RESOLUTION_VOXELS"].retire_in, LC.NON_RETIRING)
         self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
         # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
         self.assertNotIn("3.1", LC.CATEGORIES)

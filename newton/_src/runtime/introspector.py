@@ -399,7 +399,7 @@ class SceneIntrospector:
         if routing.uses_mpm_grid(md):
             voxel_size = float(mpm_builder.voxel_size_m(md, pref))
 
-        min_gap = seal_builder.estimate_subvoxel_clearance_m(md)
+        min_gap = seal_builder.seal_feature_m(md, voxel_size)
 
         # Deformable invariants (authored geometry + material constants)
         def_verts = deformable_geometry_points(md)

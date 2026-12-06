@@ -351,6 +351,7 @@ def attach_seal(engine: Any, solver: Any, disc: Optional[Dict[str, Any]]) -> Non
     extra["analytic_seal_primitives"] = [str(p["kind"]) for p in disc["prims"]]
     extra["analytic_seal_min_feature_m"] = disc.get("min_feature")
     extra["analytic_seal_reaction_slots"] = int(cfg.n_slots)
+    extra["analytic_seal_thin_static_wall"] = bool(disc.get("thin_static_slab"))
 
 
 def instantiate_implicit_mpm(engine: Any) -> Any:
@@ -387,9 +388,9 @@ def project_outside(engine: Any, dt: float) -> None:
         return
     backend = engine.backend
     if backend == "implicit_mpm":
-        if getattr(engine.solver, "_analytic_seal", None) is not None and not engine.metadata.kinematic_bodies:
-            # Static seals already keep particles out of every sub-voxel solid; the rasterized projection would
-            # move them across walls thinner than a cell
+        if extra.get("analytic_seal_thin_static_wall") and not engine.metadata.kinematic_bodies:
+            # A static wall thinner than a cell: the rasterized projection would move particles across it, and the
+            # seal already keeps them out of it (other solids still need the collider projection)
             extra["mpm_project_outside_active"] = False
             extra["mpm_project_outside_bypassed_for_analytic_seal"] = True
             return

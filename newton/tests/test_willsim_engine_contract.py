@@ -183,7 +183,8 @@ class TestWillSimEngineContract(unittest.TestCase):
             "steel": self._md(primitives=[self._plane(), dyn_box]),
             "elastic_ogc": self._md(deformables=[_solid(rt)]),
             "coupled_rigid_elastic": self._md(primitives=[pan], deformables=[_solid(rt, pos=(0, 0, 0.3))], joints=[_spring(rt, 0, 0)]),
-            "vbd": self._md(primitives=[self._plane(), dyn_box], deformables=[_cloth(rt)]),
+            "vbd": self._md(primitives=[self._plane(), dyn_box, dataclasses.replace(dyn_box, body_index=1, pos=(0.5, 0.0, 0.2))],
+                            deformables=[_cloth(rt)]),
             "implicit_mpm": self._md(primitives=[self._plane()], fluids=[_liquid(rt)]),
             "coupled_rigid_mpm": self._md(primitives=[self._plane(), dyn_box], fluids=[_liquid(rt)]),
             "coupled_cloth_mpm": self._md(primitives=[self._plane()], deformables=[_cloth(rt)], fluids=[_liquid(rt)]),
@@ -199,6 +200,10 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertEqual(routing.LEGACY_TO_BACKEND["mujoco"], "mujoco")
         with self.assertRaises(ValueError):
             routing.base_architecture(self._md(primitives=[dyn_box], deformables=[_solid(rt)], fluids=[_liquid(rt)]))
+        # One free rigid body + cloth: monolithic rigid block (free root, n_q = 6) once FREE_BODY_COUPLING is on
+        free_md = self._md(primitives=[self._plane(), dyn_box], deformables=[_cloth(rt)])
+        self.assertEqual(routing.ogc_capability(free_md), (True, 6))
+        self.assertEqual(rt.plan_scene(free_md).backend, "coupled_rigid_elastic")
         # Batched worlds: no OGC route (one world only), determinism requested
         batched = dataclasses.replace(cases["coupled_rigid_elastic"], num_worlds=4)
         self.assertEqual(routing.ogc_capability(batched), (False, 0))

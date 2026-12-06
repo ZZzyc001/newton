@@ -135,7 +135,7 @@ def uses_mpm_grid(md: Any) -> bool:
 
 #: Commit-B rollout switch: free rigid roots and kinematic (prescribed-motion) obstacles join the OGC
 #: rigid-block route. When ``False`` such scenes keep their previous backend.
-FREE_BODY_COUPLING = False
+FREE_BODY_COUPLING = True
 
 _OGC_DEFORMABLE_GEOMETRIES = ("box", "sphere", "sheet")
 _OGC_STATIC_KINDS = ("plane", "box", "sphere", "capsule")

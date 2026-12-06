@@ -3,6 +3,11 @@
 
 """Experimental coupled-solver framework.
 
+``SolverCoupledN`` is the production multi-physics coordinator used by
+:class:`newton.runtime.WillSimEngine` (rigid + continuum, rigid + cloth + continuum; single-world and batched).
+``SolverCoupled``, ``SolverCoupledProxy`` and ``SolverCoupledADMM`` are the upstream coordinators and stay
+available unchanged.
+
 .. experimental::
 """
 

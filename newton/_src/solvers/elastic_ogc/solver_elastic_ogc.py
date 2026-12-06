@@ -4,7 +4,7 @@
 """Matrix-Free Implicit Newton-PCG Elastic & Cloth Solver with Stiff-GIPC MAS Preconditioner & OGC.
 
 Supports:
-  - 3D Stable Neo-Hookean tetrahedra (M2-01 uniaxial/shear, M4-09 soft solids)
+  - 3D Stable Neo-Hookean tetrahedra (large-strain uniaxial/shear and soft volumetric solids)
   - 3D Selective Reduced Integration Hexahedra (SRI-Hex8 / B-bar, locking-free bending)
   - 2D Continuum Plane-Stress St. Venant-Kirchhoff (SVK) triangle membrane + Wardetzky
     quadratic discrete-shell bending (or legacy edge-spring stretching)
@@ -13,8 +13,9 @@ Supports:
   - Connectivity/Morton Multilevel Additive Schwarz (MAS) + GPU 6-DOF RBM/SA-AMG coarse space
   - OGC (Offset Geometric Contact) floor, oriented box obstacles, mollified friction, and
     unified 4-node VF + EE cloth self-contact safety bubbles (zero global CCD line search)
-  - Tier C Monolithic Schur rigid-spring pan + OGC elastic coupling
-  - CouplingInterfaceV2 conformance and standard Newton ``step(state_in, state_out, ...)``
+  - Tier C monolithic Schur coupling of a spring-mounted rigid carrier with OGC elastic bodies
+  - ``SolverBase`` subclass with ``SolverElasticOGC.from_model(model, ...)`` construction,
+    CouplingInterfaceV2 conformance and standard Newton ``step(state_in, state_out, ...)``
 """
 
 from __future__ import annotations
@@ -39,6 +40,18 @@ from .mas_preconditioner import (
     edges_from_tris,
 )
 from .ogc_contact import OGCContactConfig, get_ogc_kernels
+
+try:
+    from ..solver import SolverBase
+except ImportError:  # pragma: no cover - exercised only by warp-free CPU loading of the numpy helpers
+    # ``..solver`` imports warp and the full ``newton`` package. CPU unit tests load this module by file
+    # path (outside the ``newton`` package, without warp) to reach the pure-numpy helpers; this stand-in
+    # keeps that working. Inside the real package the genuine ``SolverBase`` is always used.
+    class SolverBase:  # type: ignore[no-redef]
+        """Warp-free stand-in for :class:`newton.solvers.SolverBase` (file-path loading only)."""
+
+        def __init__(self, model: Any, **_kwargs: Any) -> None:
+            self.model = model
 
 
 @dataclass
@@ -948,13 +961,42 @@ def _get_elastic_kernels():
     return _ELASTIC_KERNELS
 
 
-class SolverElasticOGC:
+def _model_elements_in_range(indices: Any, nodes_per_elem: int, start: int, end: int) -> np.ndarray | None:
+    """Return elements of a model index array lying fully in ``[start, end)``, re-indexed to local ids.
+
+    Elements that reference any vertex outside the range are dropped. Returns ``None`` when the array is
+    missing or no element lies inside the range.
+    """
+    if indices is None:
+        return None
+    arr = indices.numpy() if hasattr(indices, "numpy") else indices
+    arr = np.asarray(arr, dtype=np.int32).reshape(-1, nodes_per_elem)
+    if len(arr) == 0:
+        return None
+    inside = np.all((arr >= start) & (arr < end), axis=1)
+    local = arr[inside] - np.int32(start)
+    if len(local) == 0:
+        return None
+    return local.astype(np.int32)
+
+
+class SolverElasticOGC(SolverBase):
     """Matrix-Free Implicit Newton-PCG solver with Stiff-GIPC MAS preconditioner & OGC bubbles.
 
-    Implements ``CouplingInterfaceV2`` (``name``, ``domain_kind="elastic"``, ``enrich_state``,
-    ``step_domain``) and standard Newton ``step(state_in, state_out, control, contacts, dt)``.
+    Implements ``CouplingInterfaceV2`` (``name``, ``domain_kind="elastic"``, ``graph_mode="recordable"``,
+    ``enrich_state``, ``step_domain``) and standard Newton
+    ``step(state_in, state_out, control, contacts, dt)``.
+
+    Two construction paths build identical solver state:
+
+    - raw arrays, ``SolverElasticOGC(verts0, tets=..., ...)``: no :class:`newton.Model` is bound
+      (``self.model is None``) and ``SolverBase.__init__`` is not called;
+    - :meth:`from_model`: reads rest positions, masses, pinning and default topology of a particle
+      range from a :class:`newton.Model`, then calls the raw constructor with ``model=model``,
+      which runs ``SolverBase.__init__(self, model)``.
     """
 
+    name: str = "elastic_ogc"
     domain_kind = "elastic"
     graph_mode = "recordable"
 
@@ -976,8 +1018,24 @@ class SolverElasticOGC:
         config: ElasticOGCConfig | None = None,
         device: str | object = "cuda:0",
         name: str = "elastic_ogc",
+        model: Any | None = None,
     ) -> None:
         import warp as wp
+
+        if model is not None:
+            SolverBase.__init__(self, model)
+        else:
+            # Raw-array construction binds no Model, so SolverBase.__init__ (which validates collision
+            # pipelines against a Model) is skipped; set the attributes inherited SolverBase helpers read.
+            self.model = None
+            self.collision_pipeline = None
+            self._pipeline_contacts = None
+            self._module_options = {}
+            self._applied_module_options_revision = -1
+            slot_enum = getattr(SolverBase, "CollisionSlot", None)
+            if slot_enum is not None:
+                self._collision_frequency = dict.fromkeys(slot_enum, 1)
+                self._collision_frequency_type = dict.fromkeys(slot_enum, SolverBase.CollisionFrequencyType.AUTO)
 
         self.name = name
         self.device = device
@@ -1174,7 +1232,7 @@ class SolverElasticOGC:
             self._sc_ids = wp.zeros(self._sc_max_pairs, dtype=wp.vec4i, device=device)
             self._sc_w = wp.zeros(self._sc_max_pairs, dtype=wp.vec4, device=device)
 
-        # Optional Tier C Monolithic Schur rigid-spring pan configuration
+        # Optional Tier C monolithic Schur spring-mounted rigid carrier configuration
         self._spring_pan_cfg: dict[str, Any] | None = None
 
         # 100% GPU-resident 6-DOF Rigid-Body-Mode / SA-AMG coarse space from MAS clusters
@@ -1188,6 +1246,96 @@ class SolverElasticOGC:
             P_tent = build_rbm_basis_cpu(v0, chosen_lv.fine_to_cluster, chosen_lv.num_clusters, pin_np)
             if P_tent is not None:
                 self._coarse_gpu = GPUCoarseSpace(P_tent, device=device, reg_rel=1.0e-7)
+
+    @classmethod
+    def from_model(
+        cls,
+        model: Any,
+        *,
+        particle_range: tuple[int, int],
+        tets: np.ndarray | None = None,
+        hexes: np.ndarray | None = None,
+        tris: np.ndarray | None = None,
+        pinned: np.ndarray | None = None,
+        youngs_modulus: float,
+        poissons_ratio: float,
+        density: float,
+        cloth_thickness: float = 0.002,
+        cloth_stretch_stiffness: float = 2000.0,
+        cloth_bend_stiffness: float = 1.0e-3,
+        config: ElasticOGCConfig | None = None,
+        device: str | object | None = None,
+        name: str = "elastic_ogc",
+        use_model_mass: bool = True,
+    ) -> SolverElasticOGC:
+        """Build the solver for the model particles ``[start, end)`` given by ``particle_range``.
+
+        Equivalent to calling the raw constructor with
+        ``verts0 = model.particle_q.numpy()[start:end]`` and ``mass = model.particle_mass.numpy()[start:end]``
+        (both cast to float32) and ``model=model``, so both paths produce identical internal state.
+
+        Args:
+            model: ``newton.Model`` holding the elastic particles.
+            particle_range: Global particle index range ``(start, end)`` owned by this solver.
+            tets, hexes, tris: Element connectivity in *local* vertex ids (0 = particle ``start``).
+                When all three are ``None``, topology is read from the model: ``model.tet_indices``
+                elements fully inside the range (re-indexed locally) when there are any, otherwise
+                ``model.tri_indices`` elements fully inside the range. Surface triangles that the model
+                builder adds around tetrahedral meshes are therefore not used as cloth elements. Hexahedra
+                are never stored on the model and must be passed explicitly. When any of the three is
+                given, the others are treated as absent.
+            pinned: Per-vertex 0/1 pin flags of length ``end - start`` (same convention as the raw
+                constructor). Defaults to ``(mass <= 0.0)`` over the range, i.e. zero-mass particles.
+            youngs_modulus, poissons_ratio, density, cloth_thickness, cloth_stretch_stiffness,
+                cloth_bend_stiffness, config, name: Forwarded unchanged to the raw constructor.
+            device: Device for solver buffers. Defaults to ``model.device``.
+            use_model_mass: When ``True`` (default), pass the model particle masses of the range as
+                ``mass``. When ``False``, pass ``mass=None`` so the solver lumps element masses from
+                ``density`` (the pinning default still uses the model masses).
+        """
+        start, end = int(particle_range[0]), int(particle_range[1])
+        q_all = model.particle_q.numpy()
+        if not (0 <= start <= end <= len(q_all)):
+            raise ValueError(f"particle_range {particle_range!r} is outside [0, {len(q_all)}]")
+        verts0 = np.asarray(q_all[start:end]).astype(np.float32)
+        mass_np = np.asarray(model.particle_mass.numpy()[start:end]).astype(np.float32)
+        if pinned is None:
+            pinned = (mass_np <= 0.0).astype(np.int32)
+        if tets is None and hexes is None and tris is None:
+            tets = _model_elements_in_range(getattr(model, "tet_indices", None), 4, start, end)
+            if tets is None:
+                tris = _model_elements_in_range(getattr(model, "tri_indices", None), 3, start, end)
+        return cls(
+            verts0,
+            tets=tets,
+            hexes=hexes,
+            tris=tris,
+            pinned=pinned,
+            mass=mass_np if use_model_mass else None,
+            density=density,
+            youngs_modulus=youngs_modulus,
+            poissons_ratio=poissons_ratio,
+            cloth_thickness=cloth_thickness,
+            cloth_stretch_stiffness=cloth_stretch_stiffness,
+            cloth_bend_stiffness=cloth_bend_stiffness,
+            config=config,
+            device=model.device if device is None else device,
+            name=name,
+            model=model,
+        )
+
+    @property
+    def device(self) -> Any:
+        """Device the solver buffers live on, exactly as passed at construction.
+
+        Overrides ``SolverBase.device`` (which reads ``self.model.device``) so the raw-array path
+        works without a model; :meth:`from_model` defaults it to ``model.device``.
+        """
+        return self._device
+
+    @device.setter
+    def device(self, value: Any) -> None:
+        self._device = value
 
     def reset(self) -> None:
         """Reset transient integrator state (accelerations & preconditioner cache) for replays."""
@@ -1250,7 +1398,13 @@ class SolverElasticOGC:
         gravity: float = 9.81,
         coupled_iters: int = 4,
     ) -> None:
-        """Enable Tier C Monolithic Schur rigid-spring pan coupling inside ``step()``."""
+        """Enable Tier C monolithic Schur coupling of a spring-mounted rigid carrier inside ``step()``.
+
+        The carrier is rigid body ``pan_body_idx`` moving vertically on a linear spring; its top face
+        (``pan_top_offset_z`` above the body origin) is the OGC contact surface for the elastic vertices.
+        The name and keyword names are kept for existing callers;
+        :meth:`configure_spring_mounted_carrier` is the same call with neutral argument names.
+        """
         self._spring_pan_cfg = {
             "pan_body_idx": int(pan_body_idx),
             "pan_mass": float(pan_mass),
@@ -1267,6 +1421,38 @@ class SolverElasticOGC:
             "gravity": float(gravity),
             "coupled_iters": int(coupled_iters),
         }
+
+    def configure_spring_mounted_carrier(
+        self,
+        *,
+        carrier_body_idx: int,
+        carrier_mass: float,
+        spring_anchor_z: float,
+        contact_top_offset_z: float,
+        spring_k: float,
+        spring_c: float,
+        carrier_center_xy: tuple[float, float] = (0.0, 0.0),
+        carrier_half_extents_xy: tuple[float, float] | None = None,
+        gravity: float = 9.81,
+        coupled_iters: int = 4,
+    ) -> None:
+        """Neutral-name alias of :meth:`configure_spring_pan` (identical behaviour and stored state).
+
+        Forwards every argument unchanged, so callers and call-recording wrappers of
+        :meth:`configure_spring_pan` observe the same values.
+        """
+        self.configure_spring_pan(
+            pan_body_idx=carrier_body_idx,
+            pan_mass=carrier_mass,
+            pan_anchor_z=spring_anchor_z,
+            pan_top_offset_z=contact_top_offset_z,
+            spring_k=spring_k,
+            spring_c=spring_c,
+            pan_center_xy=carrier_center_xy,
+            pan_half_extents_xy=carrier_half_extents_xy,
+            gravity=gravity,
+            coupled_iters=coupled_iters,
+        )
 
     def enrich_state(self, state: Any) -> None:
         del state
@@ -2090,11 +2276,11 @@ class SolverElasticOGC:
         gravity: float = 9.81,
         coupled_iters: int = 4,
     ) -> tuple[float, float, float]:
-        """Implicitly coupled rigid-spring pan + OGC soft body step (Tier C Monolithic Schur).
+        """Implicitly coupled spring-mounted rigid carrier + OGC soft body step (Tier C monolithic Schur).
 
         Unconditionally stable for arbitrary OGC barrier stiffness and mass ratios.
-        ``pan_z`` is the rigid body COM height; the OGC contact surface lies at
-        ``pan_z + pan_top_offset_z``. Returns ``(new_pan_z, new_pan_vz, max_penetration_m)``.
+        ``pan_z`` is the carrier body COM height; the OGC contact surface lies at
+        ``pan_z + pan_top_offset_z``. Returns ``(new_carrier_z, new_carrier_vz, max_penetration_m)``.
         """
         import warp as wp
 
@@ -2119,7 +2305,7 @@ class SolverElasticOGC:
 
         use_graph = self.config.use_cuda_graph and wp.get_device(self.device).is_cuda
         for _cit in range(coupled_iters):
-            # 1. Soft body implicit Newton-PCG step against current pan top surface (z_p + top_off)
+            # 1. Soft body implicit Newton-PCG step against current carrier top surface (z_p + top_off)
             self.ogc_cfg.floor_z = z_p + top_off
             self._assemble_grad_and_mas(inv_h2, c_v=inv_h, v_prev_coeff=0.0, refactor_precond=True)
             if use_graph:
@@ -2154,7 +2340,7 @@ class SolverElasticOGC:
                 device=self.device,
             )
 
-            # 2. Exact 2x2 monolithic Schur complement for coupled (soft_z_shift, pan_z)
+            # 2. Exact 2x2 monolithic Schur complement for coupled (soft_z_shift, carrier_z)
             x_np = self.x_wp.numpy()
             x_tilde_np = self.x_tilde_wp.numpy()
             z_surf = z_p + top_off
@@ -2264,7 +2450,7 @@ class SolverElasticOGC:
                 device=self.device,
             )
 
-        # Copy rigid body states forward before any Tier C pan update
+        # Copy rigid body states forward before any Tier C carrier update
         if (
             getattr(state_in, "body_q", None) is not None
             and getattr(state_out, "body_q", None) is not None

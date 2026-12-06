@@ -33,6 +33,9 @@ class RuntimeTelemetrySample:
     hotspot_cfl_ratio: float = 0.0  # eta = max(v*H/L, pen/d_safe)
     interface_momentum_err: float = 0.0  # relative momentum residual across coupling window
     contact_buffer_occupancy: float = 0.0  # active_contacts / capacity in [0, 1+]
+    max_body_speed_m_s: float = 0.0  # max rigid body speed over the window (dynamic CFL)
+    min_feature_thickness_m: float = 0.0  # thinnest body / obstacle feature (dynamic CFL); 0 = unknown
+    active_world_count: int = 0  # worlds with non-sleeping islands; 0 = unknown
 
 
 @dataclass

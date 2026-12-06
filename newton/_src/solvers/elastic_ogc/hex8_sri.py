@@ -5,7 +5,7 @@
 
 Integrates axial/normal bending strains at 8 Gauss points and volumetric + transverse shear
 strains at the element center (Hughes 1980), completely eliminating both volumetric locking
-and shear locking on slender 10:1 cantilevers (M2-04) while remaining strictly SPD and
+and shear locking on slender (10:1 aspect ratio) bending-dominated meshes while remaining strictly SPD and
 matrix-free on GPU.
 """
 

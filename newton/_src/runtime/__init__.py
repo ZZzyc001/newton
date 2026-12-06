@@ -5,9 +5,13 @@
 
 Provides a clean 4-stage pipeline decoupled from specific benchmark names:
   1. ``SceneIntrospector`` -> ``SceneDescriptor`` (dimensionless physics + topology invariants)
-  2. ``PolicySynthesizer`` -> ``ExecutionPlan`` (immutable JSON-serializable execution plan)
+  2. ``PolicySynthesizer`` -> ``ExecutionPlan`` (immutable JSON-serializable execution plan incl. backend)
   3. ``RuntimeGovernor`` -> ``GovernorAction`` (5-scalar hysteresis closed-loop control)
   4. ``AgentDiagnosticsContract`` -> ``AgentDiagnosticsReport`` (Agent-actionable JSON report)
+
+``WillSimEngine`` composes the four stages with the Layer 3 assemblers in ``builders``: it takes a
+``newton.Model`` plus neutral ``ModelMetadata`` and a ``UserPreference``, and owns solver construction,
+stepping, CUDA graphs and diagnostics. Importing this package does not import Warp.
 """
 
 from .diagnostics import (
@@ -20,11 +24,27 @@ from .governor import (
     RuntimeGovernor,
     RuntimeTelemetrySample,
 )
+from .engine import (
+    PlannedScene,
+    StepHooks,
+    StepReport,
+    WillSimEngine,
+    plan_scene,
+    prepare_builder,
+)
 from .introspector import (
     SceneDescriptor,
     SceneIntrospector,
     estimate_packing_fraction,
     estimate_pca_aspect_ratio,
+)
+from .metadata import (
+    DeformableEntityMeta,
+    FluidEntityMeta,
+    JointMeta,
+    ModelMetadata,
+    PrimitiveMeta,
+    SpringMeta,
 )
 from .policy import (
     BufferPlan,
@@ -42,18 +62,30 @@ __all__ = [
     "AgentDiagnosticsReport",
     "BufferPlan",
     "CouplingPlan",
+    "DeformableEntityMeta",
     "DiscretizationPlan",
     "ExecutionPlan",
+    "FluidEntityMeta",
     "GovernorAction",
+    "JointMeta",
+    "ModelMetadata",
+    "PlannedScene",
     "PolicySynthesizer",
     "PreconditionerPlan",
+    "PrimitiveMeta",
     "PriorityMode",
     "RuntimeGovernor",
     "RuntimeTelemetrySample",
     "SceneDescriptor",
     "SceneIntrospector",
+    "SpringMeta",
+    "StepHooks",
+    "StepReport",
     "TimeBreakdownMs",
     "UserPreference",
+    "WillSimEngine",
     "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
+    "plan_scene",
+    "prepare_builder",
 ]

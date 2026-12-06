@@ -4,7 +4,7 @@
 """Degree-weighted parallel global-memory PGS solver for large free-body worlds in SolverSteel.
 
 Replaces the 1-thread-per-world serial ``pgs_solve_mf_gs_cpu`` fallback on CUDA when static
-shared memory exceeds ``_COLORED_STAGING_BYTES`` (e.g., N >= 500 rigid bodies in M5-01 / M5-03).
+shared memory exceeds ``_COLORED_STAGING_BYTES`` (e.g., several hundred densely packed rigid bodies per world).
 Each active free-body constraint row executes on its own GPU thread with contact-degree
 Jacobi damping for unconditional convergence and O(1) parallel depth per iteration.
 """

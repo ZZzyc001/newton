@@ -1,0 +1,391 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU contract tests for ``WillSimEngine`` Layers 1-3 (pure NumPy; runnable as a script without Warp).
+
+Covers the neutral metadata IR, metadata-first introspection, backend routing, ``ExecutionPlan`` purity,
+the legacy calibration registry and the pure recipes of the Layer 3 assemblers.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import importlib
+from pathlib import Path
+import re
+import sys
+import types
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "_src"
+RT_DIR = SRC_ROOT / "runtime"
+PKG = "_wsec_root"
+
+
+def _load_runtime():
+    """Import newton._src.runtime under a stub root so no Warp-importing package __init__ runs."""
+    for pkg_name, path in (
+        (PKG, SRC_ROOT),
+        (f"{PKG}.solvers", SRC_ROOT / "solvers"),
+        (f"{PKG}.solvers.coupled", SRC_ROOT / "solvers" / "coupled"),
+    ):
+        if pkg_name not in sys.modules:
+            mod = types.ModuleType(pkg_name)
+            mod.__path__ = [str(path)]
+            sys.modules[pkg_name] = mod
+    rt = importlib.import_module(f"{PKG}.runtime")
+    mods = {
+        name: importlib.import_module(f"{PKG}.runtime.builders.{name}")
+        for name in ("legacy_calibration", "routing", "rigid_builder", "elastic_builder", "seal_builder", "mpm_builder", "coupled_builder")
+    }
+    return rt, mods
+
+
+def _prim(rt, kind, pos, dims, *, static, body=-1, mass=1.0, kin=False, vel=(0.0, 0.0, 0.0), mu=0.5, rest=0.0):
+    return rt.PrimitiveMeta(
+        kind=kind, body_index=body, pos=tuple(pos), quat_wxyz=(1.0, 0.0, 0.0, 0.0), dims=dict(dims), is_static=static,
+        is_kinematic=kin, mu=mu, restitution=rest, mass_kg=None if static else mass, vel=tuple(vel),
+    )
+
+
+def _cloth(rt, size=(0.4, 0.4), pos=(0.0, 0.0, 0.3), rng=(0, 0)):
+    return rt.DeformableEntityMeta(
+        kind="cloth", particle_range=rng, tris=None, tets=None, hexes=None, pinned=None, youngs_modulus_pa=1.0e5,
+        poissons_ratio=0.3, density_kg_m3=200.0, damping_ratio=0.01, thickness_m=0.001, mu=0.4, self_collision=False,
+        params={"size_m": list(size)}, geometry="sheet", pos=pos,
+    )
+
+
+def _solid(rt, size=(0.1, 0.1, 0.1), pos=(0.0, 0.0, 0.5), geometry="box"):
+    return rt.DeformableEntityMeta(
+        kind="volumetric", particle_range=(0, 0), tris=None, tets=None, hexes=None, pinned=None,
+        youngs_modulus_pa=5.0e4, poissons_ratio=0.3, density_kg_m3=1000.0, damping_ratio=0.05, thickness_m=0.0,
+        mu=0.5, self_collision=False, params={"size_m": list(size)}, geometry=geometry, pos=pos,
+    )
+
+
+def _liquid(rt, lo=(-0.1, -0.1, 0.0), hi=(0.1, 0.1, 0.1), spacing=0.005):
+    return rt.FluidEntityMeta(
+        kind="liquid", particle_range=(0, 0), particle_spacing_m=spacing, density_kg_m3=1000.0, viscosity_pa_s=1.0e-3,
+        friction_angle_deg=0.0, cohesion_pa=0.0, init_box_min=lo, init_box_max=hi,
+        params={"fill_box_min": list(lo), "fill_box_max": list(hi)},
+    )
+
+
+def _spring(rt, child_prim, child_body, k=100.0, axis=(0.0, 0.0, 1.0), rest=(0.0, 0.0, 0.2)):
+    return rt.JointMeta(
+        kind="spring_1d", joint_index=-1, parent_body=-1, child_body=child_body, axis=axis, limits=None, stiffness=k,
+        damping=1.0, restitution=0.0, parent_primitive=-1, child_primitive=child_prim, anchor=(0.0, 0.0, 0.3), rest_pos=rest,
+    )
+
+
+class TestWillSimEngineContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rt, cls.m = _load_runtime()
+        cls.LC = cls.m["legacy_calibration"]
+
+    def _md(self, **kw):
+        return self.rt.ModelMetadata(**kw)
+
+    def _plane(self):
+        return _prim(self.rt, "plane", (0.0, 0.0, 0.0), {"normal": [0.0, 0.0, 1.0]}, static=True)
+
+    # -- metadata ----------------------------------------------------------------
+
+    def test_metadata_dataclasses_and_authored_geometry(self):
+        rt = self.rt
+        box = _prim(rt, "box", (0, 0, 0.1), {"half_extents_m": [0.1, 0.2, 0.05]}, static=False, body=0, mass=None)
+        self.assertEqual(box.char_extents(), (0.2, 0.4, 0.1))
+        self.assertEqual(box.resolved_mass_kg(), self.LC.DEFAULT_BODY_MASS_KG)
+        dense = dataclasses.replace(box, density_kg_m3=500.0)
+        self.assertAlmostEqual(dense.resolved_mass_kg(), 500.0 * 0.2 * 0.4 * 0.1)
+        cup = _prim(rt, "open_box", (0, 0, 0), {"inner_size_m": [0.2, 0.2, 0.1], "wall_thickness_m": 0.01}, static=True)
+        self.assertEqual(cup.char_extents(), (0.22, 0.22, 0.11))
+        self.assertTrue(_cloth(rt).is_cloth_family)
+        self.assertFalse(_solid(rt).is_cloth_family)
+        md = self._md(primitives=[box, cup], gravity=(0.0, 0.0, -9.81))
+        self.assertAlmostEqual(md.gravity_magnitude, 9.81)
+        self.assertIs(md.primitive_for_body(0), box)
+        sub = _liquid(rt)
+        self.assertEqual(len(sub.seeding_boxes()), 1)
+        sub.params["sub_boxes"] = [[[0, 0, 0], [1, 1, 1]], [[2, 0, 0], [3, 1, 1]]]
+        self.assertEqual(len(sub.seeding_boxes()), 2)
+        for cls_name in ("PrimitiveMeta", "DeformableEntityMeta", "FluidEntityMeta", "SpringMeta", "JointMeta", "ModelMetadata"):
+            self.assertTrue(dataclasses.is_dataclass(getattr(rt, cls_name)))
+
+    # -- Layer 1 -------------------------------------------------------------------
+
+    def test_inspect_metadata_rigid_continuum_and_spring_support(self):
+        rt = self.rt
+        boxes = [
+            _prim(rt, "box", (0.05 * i, 0.05 * j, 0.03 + 0.05 * k), {"half_extents_m": [0.02] * 3}, static=False,
+                  body=25 * i + 5 * j + k, mass=0.1)
+            for i in range(5) for j in range(5) for k in range(4)
+        ]
+        pile = self._md(primitives=[self._plane(), *boxes])
+        desc = rt.SceneIntrospector.inspect(pile)
+        self.assertEqual(desc.domains_present, ("rigid",))
+        self.assertEqual(desc.num_dynamic_bodies, 100)
+        self.assertLessEqual(desc.contact_gap_m, self.LC.RIGID_GAP_MAX_M)
+        self.assertGreater(desc.packing_fraction, 0.05)
+
+        cup = _prim(rt, "open_box", (0, 0, 0), {"inner_size_m": [0.3, 0.3, 0.2], "wall_thickness_m": 0.02}, static=True)
+        tank = self._md(primitives=[cup], fluids=[_liquid(rt)])
+        d_tank = rt.SceneIntrospector.inspect(tank, preference=rt.UserPreference(resolution_scale=1.0))
+        self.assertEqual(set(d_tank.domains_present), {"rigid", "mpm"})
+        self.assertGreater(d_tank.num_particles, 0)
+
+        pan = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.1, 0.1, 0.01]}, static=False, body=0, mass=0.5)
+        md_c = self._md(primitives=[pan], deformables=[_solid(rt, pos=(0.0, 0.0, 0.3))], joints=[_spring(rt, 0, 0)])
+        d_c = rt.SceneIntrospector.inspect(md_c)
+        self.assertEqual(d_c.interface_dofs, self.LC.TIER_C_INTERFACE_DOFS)
+        self.assertFalse(d_c.has_nonsmooth_contact_or_plasticity)
+        k_barrier = self.LC.TIER_C_BARRIER_FORCE_N / self.LC.TIER_C_BARRIER_DISTANCE_M
+        self.assertAlmostEqual(d_c.impedance_ratio_Z, round(k_barrier / 100.0, 4), places=3)
+
+    def test_inspect_model_counts_continuum_particles_next_to_cloth(self):
+        class _Arr:
+            def __init__(self, a):
+                self._a = np.asarray(a)
+
+            def numpy(self):
+                return self._a
+
+            def __len__(self):
+                return int(self._a.size)
+
+        model = SimpleNamespace(body_count=0, particle_count=10, tet_count=0, tri_count=2, world_count=1,
+                                articulation_count=0, tri_indices=_Arr([[0, 1, 2], [1, 2, 3]]),
+                                particle_q=_Arr(np.random.default_rng(0).random((10, 3))))
+        d = self.rt.SceneIntrospector.inspect_model(model)
+        self.assertIn("cloth", d.domains_present)
+        self.assertIn("mpm", d.domains_present)
+        cloth_only = SimpleNamespace(**{**model.__dict__, "particle_count": 4, "particle_q": _Arr(np.zeros((4, 3)))})
+        self.assertNotIn("mpm", self.rt.SceneIntrospector.inspect_model(cloth_only).domains_present)
+
+    # -- Layer 2 routing -------------------------------------------------------------
+
+    def test_routing_table_covers_all_backends(self):
+        rt = self.rt
+        dyn_box = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.05] * 3}, static=False, body=0)
+        hung_cup = _prim(rt, "open_box", (0, 0, 0.2), {"inner_size_m": [0.3, 0.3, 0.1]}, static=False, body=0)
+        pan = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.1, 0.1, 0.01]}, static=False, body=0, mass=0.5)
+        cases = {
+            "steel": self._md(primitives=[self._plane(), dyn_box]),
+            "elastic_ogc": self._md(deformables=[_solid(rt)]),
+            "coupled_rigid_elastic": self._md(primitives=[pan], deformables=[_solid(rt, pos=(0, 0, 0.3))], joints=[_spring(rt, 0, 0)]),
+            "vbd": self._md(primitives=[self._plane(), dyn_box], deformables=[_cloth(rt)]),
+            "implicit_mpm": self._md(primitives=[self._plane()], fluids=[_liquid(rt)]),
+            "coupled_rigid_mpm": self._md(primitives=[self._plane(), dyn_box], fluids=[_liquid(rt)]),
+            "coupled_cloth_mpm": self._md(primitives=[self._plane()], deformables=[_cloth(rt)], fluids=[_liquid(rt)]),
+            "coupled_trimedia": self._md(primitives=[self._plane(), hung_cup], deformables=[_cloth(rt)], fluids=[_liquid(rt)]),
+        }
+        routing = self.m["routing"]
+        for backend, md in cases.items():
+            planned = rt.plan_scene(md, rt.UserPreference())
+            self.assertEqual(planned.backend, backend)
+            self.assertEqual(planned.plan.backend, backend)
+            self.assertEqual(planned.legacy_arch, routing.BACKEND_TO_LEGACY[backend])
+        self.assertEqual(set(routing.BACKEND_TO_LEGACY), set(routing.BACKENDS))
+        self.assertEqual(routing.LEGACY_TO_BACKEND["mujoco"], "mujoco")
+        with self.assertRaises(ValueError):
+            routing.base_architecture(self._md(primitives=[dyn_box], deformables=[_solid(rt)], fluids=[_liquid(rt)]))
+        # Batched worlds: no Tier C / pure-OGC shortcut, determinism requested
+        batched = dataclasses.replace(cases["coupled_rigid_elastic"], num_worlds=4)
+        self.assertIsNone(routing.detect_tier_c_spring_support(batched))
+        multiworld = dataclasses.replace(cases["steel"], num_worlds=8)
+        self.assertTrue(rt.plan_scene(multiworld).plan.preconditioner.rigid_deterministic_sort)
+        # Tilted planes are outside the OGC floor barrier
+        tilted = _prim(rt, "plane", (0, 0, 0), {"normal": [0.5, 0.0, 0.8]}, static=True)
+        self.assertFalse(routing.is_pure_elastic_ogc_scene(self._md(primitives=[tilted], deformables=[_cloth(rt)])))
+
+    def test_default_routing_without_metadata(self):
+        rt = self.rt
+        for domains, backend in (
+            (("rigid",), "steel"), (("mpm",), "implicit_mpm"), (("cloth",), "elastic_ogc"),
+            (("rigid", "mpm"), "coupled_rigid_mpm"), (("cloth", "mpm"), "coupled_cloth_mpm"),
+            (("rigid", "cloth", "mpm"), "coupled_trimedia"), (("rigid", "elastic", "mpm"), "coupled_trimedia"),
+        ):
+            desc = rt.SceneIntrospector.inspect_arrays(domains_present=domains, body_masses=np.ones(3))
+            self.assertEqual(rt.PolicySynthesizer.synthesize(desc).backend, backend, domains)
+
+    def test_execution_plan_purity_and_whitelist(self):
+        rt = self.rt
+        plan = rt.PolicySynthesizer.synthesize(rt.SceneIntrospector.inspect_arrays(domains_present=("rigid",)))
+        self.assertEqual(
+            [f.name for f in dataclasses.fields(rt.ExecutionPlan)],
+            ["discretization", "preconditioner", "coupling", "buffers", "graph_ownership", "rationale", "backend"],
+        )
+        whitelist = {
+            "DiscretizationPlan": {"elastic_element", "mpm_p2g_mode", "use_analytic_subvoxel_seal"},
+            "PreconditionerPlan": {"mpm_solver", "elastic_precond", "elastic_sa_omega", "elastic_max_precond_reuse",
+                                   "rigid_pgs_mode", "rigid_deterministic_sort"},
+            "CouplingPlan": {"tier", "initial_substeps_M", "mpm_stride", "extrap_beta", "robin_impedance_gain", "anderson_window"},
+            "BufferPlan": {"rigid_contact_max", "free_body_constraint_max", "lazy_vdb_enabled", "lazy_vdb_halo",
+                           "max_cfl_safe_skip", "allow_dynamic_resize"},
+        }
+        for cls_name, names in whitelist.items():
+            self.assertEqual({f.name for f in dataclasses.fields(getattr(rt, cls_name))}, names, cls_name)
+        flat = str(plan.to_dict())
+        for forbidden in ("volume_recovery", "voxel_size", "soft_contact_ke", "particle_coupling_omega", "rayleigh",
+                          "contact_gap", "rigid_iterations", "newton_iters", "pcg_iters"):
+            self.assertNotIn(forbidden, flat)
+        self.assertIsInstance(plan.backend, str)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            plan.backend = "vbd"  # type: ignore[misc]
+        for field in ("substep_dt_s", "substeps_per_frame", "max_iters", "resolution_scale", "allow_cuda_graph",
+                      "capacity_scale", "capacity_override"):
+            self.assertIn(field, {f.name for f in dataclasses.fields(rt.UserPreference)})
+        for field in ("max_body_speed_m_s", "min_feature_thickness_m", "active_world_count"):
+            self.assertIn(field, {f.name for f in dataclasses.fields(rt.RuntimeTelemetrySample)})
+
+    # -- Layer 3 ------------------------------------------------------------------------
+
+    def test_legacy_calibration_registry_shape(self):
+        LC = self.LC
+        reg = LC.registry()
+        self.assertGreater(len(reg), 200)
+        origin_re = re.compile(r"^(willsim|newton)_adapter\.py:\d+ @cef0c17c$")
+        for name, entry in reg.items():
+            self.assertEqual(entry.name, name)
+            self.assertRegex(entry.origin, origin_re)
+            self.assertIn(entry.retire_in, LC.RETIRE_STAGES)
+            self.assertEqual(getattr(LC, name), entry.value)
+        expected = {
+            "MPM_LARGE_FSI_PARTICLE_THRESHOLD": 15000, "SEAL_VOLUME_RECOVERY_TARGET": 0.91,
+            "LARGE_FSI_VOLUME_RECOVERY_TARGET": 0.96, "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
+            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "LEGACY_PADDING_BODY_MASKING": True, "OGC_HORIZONTAL_PLANE_MIN_NZ": 0.99,
+            "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8": 1, "STEEL_BASE_ITERATIONS": 12, "STEEL_DENSE_PILE_ITERATIONS": 16,
+            "STEEL_SLEEPING_MIN_WORLDS": 128, "STEEL_FB_MAX_MAX": 786432, "CFL_MAX_SUBSTEPS": 64,
+            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0, "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008,
+            "CLOTH_MPM_PROXY_ROUTE": True,
+        }
+        for name, val in expected.items():
+            self.assertEqual(getattr(LC, name), val, name)
+            self.assertIs(type(getattr(LC, name)), type(val), name)
+        self.assertEqual(reg["MPM_LARGE_FSI_PARTICLE_THRESHOLD"].retire_in, "3.3")
+        self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
+        self.assertEqual(reg["STEEL_SLEEPING_MIN_WORLDS"].retire_in, "3.1")
+
+    def test_builders_have_no_bare_tuning_literals(self):
+        # Array shapes / indices, rounding digits, unit conversions and diagnostic-message truncation lengths only
+        allowed = {0, 1, 2, 3, 4, 6, 7, 10, 160, 180, 200, 220, 0.0, 0.5, 1.0, 2.0, 1000.0}
+        for path in sorted((RT_DIR / "builders").glob("*.py")) + [RT_DIR / "engine.py", RT_DIR / "metadata.py"]:
+            if path.name == "legacy_calibration.py":
+                continue
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                    self.assertIn(node.value, allowed, f"{path.name}:{node.lineno} bare literal {node.value!r}")
+
+    def test_runtime_modules_do_not_import_warp_at_module_level(self):
+        for path in sorted(RT_DIR.rglob("*.py")):
+            tree = ast.parse(path.read_text())
+            for node in tree.body:
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names = [node.module]
+                for n in names:
+                    self.assertFalse(n.split(".")[0] in ("warp", "newton", "mujoco_warp"), f"{path.name}: top-level import {n}")
+
+    def test_no_benchmark_identifiers_in_runtime(self):
+        pattern = re.compile(r"\bM[0-6]-\d\d\b|\bG-\d\d\b")
+        for path in sorted(RT_DIR.rglob("*.py")):
+            self.assertIsNone(pattern.search(path.read_text()), path.name)
+
+    def test_recipe_derivations(self):
+        rt, m, LC = self.rt, self.m, self.LC
+        rigid = m["rigid_builder"]
+        ball = _prim(rt, "sphere", (0, 0, 0.5), {"radius_m": 0.01}, static=False, body=0, vel=(0.0, 0.0, -20.0))
+        slab = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.2, 0.2, 0.002]}, static=True)
+        md = self._md(primitives=[slab, ball])
+        self.assertEqual(rigid.rigid_cfl_substeps(md, 1.0 / 240.0), LC.CFL_MAX_SUBSTEPS)
+        self.assertAlmostEqual(rigid.rigid_contact_gap_m(md, 1.0 / 240.0), LC.RIGID_THIN_SLAB_GAP_MAX_M)
+        self.assertEqual(rigid.rigid_cfl_substeps(dataclasses.replace(md, num_worlds=2), 1.0 / 240.0), 1)
+
+        plan = SimpleNamespace(
+            buffers=SimpleNamespace(rigid_contact_max=4096, free_body_constraint_max=12288, allow_dynamic_resize=True),
+            preconditioner=SimpleNamespace(rigid_deterministic_sort=True, rigid_pgs_mode="smem_tiled"),
+        )
+        dense = SimpleNamespace(packing_fraction=0.2, num_dynamic_bodies=100)
+        sparse = SimpleNamespace(packing_fraction=0.01, num_dynamic_bodies=100)
+        pref = rt.UserPreference()
+        self.assertEqual(rigid.steel_recipe(md, dense, plan, pref, masked_bodies=0, articulation_count=0)["iterations"], 16)
+        self.assertEqual(rigid.steel_recipe(md, sparse, plan, pref, masked_bodies=0, articulation_count=0)["iterations"], 12)
+        scaled = dataclasses.replace(pref, iteration_scale=2.0, capacity_override={"max_contacts": 100})
+        cfg = rigid.steel_recipe(md, sparse, plan, scaled, masked_bodies=0, articulation_count=0)
+        self.assertEqual((cfg["iterations"], cfg["contact_max"], cfg["fb_max"]), (24, 100, 300))
+        self.assertEqual(rigid.resized_free_body_constraint_max(10**9, 1), LC.STEEL_FB_MAX_MAX)
+        self.assertEqual(rigid.contact_growth_target(None, 100, 1000), 2000)
+
+        boxes = self._md(primitives=[dataclasses.replace(ball, body_index=i) for i in range(10)])
+        mj = rigid.mujoco_recipe(boxes, rt.UserPreference(max_iters=10), use_mujoco_contacts=True)
+        self.assertEqual((mj["nconmax"], mj["njmax"], mj["ls_iterations"]), (1024, 4096, 20))
+        mj_ov = rigid.mujoco_recipe(boxes, rt.UserPreference(capacity_override={"max_contacts": 500}), use_mujoco_contacts=False)
+        self.assertEqual((mj_ov["nconmax"], mj_ov["njmax"]), (500, 2000))
+
+        coupled = m["coupled_builder"]
+        for nworld, stride in ((1, 1), (32, 2), (64, 4), (512, 4)):
+            rec = coupled.trimedia_coupling_recipe(self._md(num_worlds=nworld), cloth_am_ratio=3.0)
+            self.assertEqual(rec["mpm_stride"], stride)
+        self.assertAlmostEqual(coupled.trimedia_coupling_recipe(self._md(), cloth_am_ratio=3.0)["particle_coupling_omega"], 0.1375)
+
+        elastic = m["elastic_builder"]
+        self.assertEqual(elastic.ogc_iteration_recipe(contact_free=True, use_hex8=True, n_verts=100)["newton_iters"], 1)
+        self.assertEqual(elastic.ogc_iteration_recipe(contact_free=False, use_hex8=False, n_verts=1000)["pcg_iters"], 32)
+        self.assertEqual(len(elastic.structured_hex_indices(2, 1, 1)), 2)
+        self.assertGreater(elastic.rayleigh_stiffness_beta(self._md(deformables=[_solid(rt, size=(0.4, 0.05, 0.05))]), 1.0), 0.0)
+        vbd = elastic.vbd_recipe(self._md(deformables=[_cloth(rt)]), rt.UserPreference(max_iters=7))
+        self.assertEqual((vbd["iterations"], vbd["particle_self_contact_gap"]), (7, 0.001))
+
+        mpm = m["mpm_builder"]
+        tank = self._md(fluids=[_liquid(rt, spacing=0.005)])
+        self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference()), 0.01)
+        self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference(resolution_scale=0.1)), LC.MPM_VOXEL_MAX_M)
+        rec = mpm.mpm_recipe(tank, rt.UserPreference(max_iters=10), 0.05)
+        self.assertEqual((rec["grid_type"], rec["max_iterations"], rec["volume_recovery_time"]), ("sparse", 50, 0.05))
+
+    def test_seal_and_suspended_container_geometry(self):
+        rt, m = self.rt, self.m
+        vessel = _prim(rt, "open_box", (0, 0, 0), {"inner_size_m": [0.1, 0.1, 0.3], "wall_thickness_m": 0.01}, static=True)
+        piston = _prim(rt, "box", (0, 0, 0.15), {"half_extents_m": [0.0498, 0.0498, 0.02]}, static=False, body=0)
+        prism = rt.JointMeta(kind="prismatic", joint_index=0, parent_body=-1, child_body=0, axis=(0.0, 0.0, 1.0),
+                             limits=None, stiffness=0.0, damping=0.0, restitution=0.0, parent_primitive=-1, child_primitive=1)
+        md = self._md(primitives=[vessel, piston], joints=[prism], fluids=[_liquid(rt, (-0.05, -0.05, 0.0), (0.05, 0.05, 0.1))])
+        seal = m["seal_builder"]
+        self.assertAlmostEqual(seal.estimate_subvoxel_clearance_m(md), 0.0002, places=9)
+        kw = seal.analytic_seal_kwargs(md, 0.01)
+        self.assertIsNotNone(kw)
+        self.assertEqual((kw["piston_body_idx"], kw["piston_side"], kw["seal_bottom"]), (0, "top", True))
+        self.assertAlmostEqual(kw["margin"], self.LC.SEAL_MARGIN_MIN_M)
+        self.assertIsNone(seal.analytic_seal_kwargs(dataclasses.replace(md, fluids=[]), 0.01))
+
+        cup = _prim(rt, "open_box", (0, 0, 0.1), {"inner_size_m": [0.3, 0.3, 0.1], "wall_thickness_m": 0.005},
+                    static=False, body=0)
+        hung = self._md(primitives=[cup], joints=[_spring(rt, 0, 0, k=1000.0)], deformables=[_cloth(rt)])
+        z_eq = m["coupled_builder"].suspended_container_min_equilibrium_bottom_z(hung)
+        self.assertAlmostEqual(z_eq, 0.1 - (200.0 * 0.4 * 0.4 * 0.001 * 9.81) / 1000.0 - 0.005)
+
+    def test_engine_api_surface(self):
+        rt = self.rt
+        for name in ("start", "step", "capture_timing_graph", "launch_graph", "extract_contacts", "observables",
+                     "diagnostics_report", "stage_breakdown_ms", "resize_contact_buffers", "readback_view", "reset",
+                     "ensure_contact_capacity", "consume_report"):
+            self.assertTrue(callable(getattr(rt.WillSimEngine, name, None)), name)
+        self.assertEqual(
+            [f.name for f in dataclasses.fields(rt.StepHooks)],
+            ["host_forcing", "device_forcing", "device_post", "host_post", "host_kinematics"],
+        )
+        planned = rt.plan_scene(self._md(primitives=[self._plane()]))
+        self.assertEqual(planned.legacy_arch, "willsim_steel")
+
+
+if __name__ == "__main__":
+    unittest.main()

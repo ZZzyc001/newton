@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 import math
-from typing import Any, Literal
+from typing import Any, Dict, Literal, Optional
 
 from ..solvers.coupled.interface_coupling import select_coupling_tier
 from .introspector import SceneDescriptor
@@ -34,12 +34,36 @@ __all__ = [
 
 @dataclass(frozen=True)
 class UserPreference:
-    """High-level semantic intent supplied by a user or upstream AI Agent."""
+    """High-level semantic intent and compute budget supplied by a user or upstream AI Agent.
+
+    Attributes:
+        priority: ``"realtime"``, ``"balanced"`` or ``"high_fidelity"``.
+        require_determinism: Explicit run-to-run determinism request.
+        conservation_tol: Coupling momentum-residual tolerance before tier escalation.
+        vram_budget_gb: Optional device-memory budget.
+        substep_dt_s: Requested substep size [s].
+        substeps_per_frame: Requested substeps per output frame.
+        max_iters: Iteration budget per substep (solver-family neutral).
+        resolution_scale: Spatial resolution request (> 1 refines continuum grids).
+        allow_cuda_graph: Whether multi-substep CUDA graph replay may be used.
+        capacity_scale: Requested over-allocation factor for contact / grid capacities (>= 1).
+        capacity_override: Explicit capacity requests (``max_contacts``, ``max_particles``,
+            ``max_constraints``, ``nconmax``, ``njmax``).
+        iteration_scale: Multiplier on the engine-chosen rigid iteration count (>= 1 refines).
+    """
 
     priority: PriorityMode = "balanced"
     require_determinism: bool = False
     conservation_tol: float = 1.0e-3
-    vram_budget_gb: float | None = None
+    vram_budget_gb: Optional[float] = None
+    substep_dt_s: float = 1.0 / 240.0
+    substeps_per_frame: int = 4
+    max_iters: int = 10
+    resolution_scale: float = 1.0
+    allow_cuda_graph: bool = True
+    capacity_scale: float = 1.0
+    capacity_override: Optional[Dict[str, Any]] = None
+    iteration_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -89,6 +113,7 @@ class ExecutionPlan:
     buffers: BufferPlan
     graph_ownership: dict[str, str]
     rationale: dict[str, str] = field(default_factory=dict)
+    backend: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,7 +126,13 @@ class PolicySynthesizer:
     """Pure-function declarative policy compiler driven solely by dimensionless invariants."""
 
     @staticmethod
-    def synthesize(desc: SceneDescriptor, pref: UserPreference | None = None) -> ExecutionPlan:
+    def synthesize(
+        desc: SceneDescriptor,
+        pref: UserPreference | None = None,
+        *,
+        metadata: Any = None,
+    ) -> ExecutionPlan:
+        """Compile the frozen plan; ``metadata`` (``ModelMetadata``) refines the backend routing."""
         p = pref or UserPreference()
         domains = set(desc.domains_present)
         rationale: dict[str, str] = {}
@@ -259,6 +290,11 @@ class PolicySynthesizer:
             "enabled" if (fast_modes and all(m == "recordable" for m in fast_modes)) else "delegated_or_eager"
         )
 
+        # 6. Backend routing (concrete solver stack owned by WillSimEngine)
+        from .builders.routing import select_backend  # noqa: PLC0415
+
+        backend = select_backend(desc, tier, metadata)
+
         return ExecutionPlan(
             discretization=DiscretizationPlan(
                 elastic_element=el_elem,
@@ -291,4 +327,5 @@ class PolicySynthesizer:
             ),
             graph_ownership=graph_own,
             rationale=rationale,
+            backend=backend,
         )

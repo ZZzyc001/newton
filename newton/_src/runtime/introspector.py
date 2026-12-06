@@ -11,13 +11,17 @@ dependency on scene names or benchmark identifiers.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from typing import Any
 
 import numpy as np
 
+from .builders import legacy_calibration as LC
+
 __all__ = [
     "SceneDescriptor",
     "SceneIntrospector",
+    "deformable_geometry_points",
     "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
 ]
@@ -89,6 +93,50 @@ def estimate_pca_aspect_ratio(points: np.ndarray) -> tuple[float, float]:
     h_ref = float(extents[0]) if extents[0] > 1.0e-7 * L_max else max(float(extents[1]), 1.0e-9)
     aspect = L_max / max(h_ref, 1.0e-9)
     return float(aspect), float(h_ref)
+
+
+def deformable_geometry_points(metadata: Any) -> np.ndarray | None:
+    """Representative bounding points of the highest-aspect-ratio deformable (authored geometry only)."""
+    if not metadata.deformables:
+        return None
+    best_aspect = 0.0
+    best_pts = None
+    eps = LC.INTROSPECT_DIM_EPS_M
+    for df in metadata.deformables:
+        p = df.params or {}
+        if df.geometry == "box":
+            sz = p.get("size_m", [LC.DEFAULT_DEFORMABLE_BOX_SIZE_M] * 3)
+            lx, ly, lz = (
+                (float(sz), float(sz), float(sz))
+                if isinstance(sz, (int, float))
+                else (float(sz[0]), float(sz[1]), float(sz[2]))
+            )
+            hx, hy, hz = 0.5 * lx, 0.5 * ly, 0.5 * lz
+            pts = np.array(
+                [[sx * hx, sy * hy, sz_i * hz] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz_i in (-1.0, 1.0)],
+                dtype=np.float64,
+            )
+            dims = sorted([max(lx, eps), max(ly, eps), max(lz, eps)])
+            aspect = dims[2] / dims[0]
+        elif df.geometry == "sphere":
+            r = max(float(p.get("radius_m", LC.DEFAULT_DEFORMABLE_RADIUS_M)), LC.INTROSPECT_RADIUS_FLOOR_M)
+            pts = np.array(
+                [[r, 0, 0], [-r, 0, 0], [0, r, 0], [0, -r, 0], [0, 0, r], [0, 0, -r]],
+                dtype=np.float64,
+            )
+            aspect = 1.0
+        elif df.geometry in ("sheet", "chain", "rod"):
+            sz = p.get("size_m", [LC.DEFAULT_CLOTH_SIZE_M, LC.DEFAULT_CLOTH_SIZE_M])
+            lx, ly = (float(sz), float(sz)) if isinstance(sz, (int, float)) else (float(sz[0]), float(sz[1]))
+            hx, hy = 0.5 * lx, 0.5 * ly
+            pts = np.array([[-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, hy, 0.0], [-hx, hy, 0.0]], dtype=np.float64)
+            aspect = max(lx, ly) / max(min(lx, ly), eps)
+        else:
+            continue
+        if best_pts is None or aspect > best_aspect:
+            best_aspect = aspect
+            best_pts = pts
+    return best_pts
 
 
 @dataclass(frozen=True)
@@ -267,8 +315,116 @@ class SceneIntrospector:
         )
 
     @classmethod
+    def inspect(cls, metadata: Any, model: Any = None, preference: Any = None) -> SceneDescriptor:
+        """Layer 1 entry point: descriptor from neutral ``ModelMetadata`` (no Warp required).
+
+        Args:
+            metadata: ``ModelMetadata`` of the scene; when ``None``, falls back to :meth:`inspect_model`.
+            model: Optional ``newton.Model``; only consulted when ``metadata`` is ``None``.
+            preference: ``UserPreference`` supplying the substep and resolution requests (defaults apply
+                when ``None``).
+        """
+        if metadata is None:
+            if model is None:
+                raise ValueError("SceneIntrospector.inspect requires metadata or a model")
+            return cls.inspect_model(model)
+        from .builders import mpm_builder, rigid_builder, routing, seal_builder  # noqa: PLC0415
+        from .policy import UserPreference  # noqa: PLC0415
+
+        md = metadata
+        pref = preference if preference is not None else UserPreference()
+        eff_media = routing.effective_media(md)
+        domains: list[str] = []
+        has_dyn_rigid = any(not p.is_static for p in md.primitives)
+        if "rigid" in eff_media or has_dyn_rigid:
+            domains.append("rigid")
+        if "fluid" in eff_media or "granular" in eff_media:
+            domains.append("mpm")
+        if "deformable" in eff_media:
+            domains.append("elastic")
+        if "cloth" in eff_media:
+            domains.append("cloth")
+        if not domains:
+            domains.append("rigid")
+
+        dyn = [p for p in md.primitives if not p.is_static]
+        masses = np.array([max(p.resolved_mass_kg(), LC.INTROSPECT_MASS_FLOOR_KG) for p in dyn], dtype=np.float64)
+        positions = (
+            np.array([[float(p.pos[0]), float(p.pos[1]), float(p.pos[2])] for p in dyn], dtype=np.float64) if dyn else None
+        )
+        extents = np.array([p.char_extents() for p in dyn], dtype=np.float64) if dyn else None
+
+        g_mag = md.gravity_magnitude
+        has_static_enclosure = any(
+            p.is_static and p.kind in ("open_box", "compound", "plane", "tri_ground", "box") for p in md.primitives
+        )
+
+        # Continuum invariants
+        f_rho = 0.0
+        f_vol = 0.0
+        voxel_size = 0.0
+        n_fluid_particles = 0
+        for fl in md.fluids:
+            f_rho = max(f_rho, float(fl.density_kg_m3))
+            dx = max(float(fl.particle_spacing_m), LC.INTROSPECT_SPACING_FLOOR_M)
+            voxel_size = max(voxel_size, LC.INTROSPECT_VOXEL_PER_SPACING * dx)
+            bmin = fl.init_box_min
+            bmax = fl.init_box_max
+            vol_box = max(0.0, (bmax[0] - bmin[0]) * (bmax[1] - bmin[1]) * (bmax[2] - bmin[2]))
+            f_vol += vol_box
+            n_fluid_particles += int(round(vol_box / max(dx ** 3, LC.INTROSPECT_PARTICLE_VOLUME_FLOOR_M3)))
+        if routing.uses_mpm_grid(md):
+            voxel_size = float(mpm_builder.voxel_size_m(md, pref))
+
+        min_gap = seal_builder.estimate_subvoxel_clearance_m(md)
+
+        # Deformable invariants (authored geometry + material constants)
+        def_verts = deformable_geometry_points(md)
+        youngs = [float(df.youngs_modulus_pa) for df in md.deformables if float(df.youngs_modulus_pa) > 0.0]
+        nus = [float(df.poissons_ratio) for df in md.deformables]
+        support_k = max((float(j.stiffness) for j in md.joints if float(j.stiffness) > 0.0), default=0.0)
+
+        tier_c_match = routing.detect_tier_c_spring_support(md)
+        barrier_k_n_m = (
+            (LC.TIER_C_BARRIER_FORCE_N / LC.TIER_C_BARRIER_DISTANCE_M) if tier_c_match is not None else 0.0
+        )
+        iface_dofs = LC.TIER_C_INTERFACE_DOFS if tier_c_match is not None else None
+        has_nonsmooth = False if tier_c_match is not None else ("mpm" in domains or len(md.joints) > 0)
+
+        n_worlds = max(1, int(md.num_worlds))
+        n_joints = len(md.joints)
+        rigid_gap_m = rigid_builder.rigid_contact_gap_m(md) if domains == ["rigid"] else None
+
+        return cls.inspect_arrays(
+            domains_present=tuple(domains),
+            deformable_verts=def_verts,
+            youngs_moduli=youngs or None,
+            poissons_ratios=nus or None,
+            body_masses=masses,
+            body_positions=positions,
+            body_extents=extents,
+            gravity_mag=g_mag,
+            has_static_enclosure=has_static_enclosure,
+            contact_gap_m=rigid_gap_m,
+            fluid_density_kg_m3=f_rho,
+            fluid_volume_m3=f_vol,
+            voxel_size_m=voxel_size,
+            min_gap_m=min_gap,
+            slow_dt_s=float(pref.substep_dt_s),
+            fast_dt_s=float(pref.substep_dt_s),
+            num_worlds=n_worlds,
+            num_articulations=1 if n_joints > 0 else 0,
+            max_joint_tree_depth=min(n_joints, LC.INTROSPECT_MAX_JOINT_TREE_DEPTH),
+            num_particles=n_fluid_particles,
+            interface_dofs=iface_dofs,
+            has_nonsmooth_contact_or_plasticity=has_nonsmooth,
+            barrier_stiffness_n_m=barrier_k_n_m,
+            support_stiffness_n_m=support_k,
+        )
+
+    @classmethod
     def inspect_model(cls, model: Any, **overrides: Any) -> SceneDescriptor:
-        """Inspect a live ``newton.Model`` object directly."""
+        """Inspect a live ``newton.Model`` object directly (no metadata available)."""
         domains: list[str] = []
         n_bodies = int(getattr(model, "body_count", 0) or 0)
         n_particles = int(getattr(model, "particle_count", 0) or 0)
@@ -277,9 +433,19 @@ class SceneIntrospector:
         n_worlds = int(getattr(model, "world_count", 1) or 1)
         n_arts = int(getattr(model, "articulation_count", 0) or 0)
 
+        # Continuum particles are those not referenced by any tet / tri element (they may coexist with cloth)
+        n_element_particles = 0
+        if n_particles > 0 and (n_tets > 0 or n_tris > 0):
+            referenced: list[np.ndarray] = []
+            for attr in ("tet_indices", "tri_indices"):
+                arr = getattr(model, attr, None)
+                if arr is not None and hasattr(arr, "numpy") and len(arr) > 0:
+                    referenced.append(np.asarray(arr.numpy()).reshape(-1))
+            n_element_particles = int(len(np.unique(np.concatenate(referenced)))) if referenced else n_particles
+
         if n_bodies > 0:
             domains.append("rigid")
-        if n_particles > 0 and n_tets == 0 and n_tris == 0:
+        if n_particles > n_element_particles:
             domains.append("mpm")
         if n_tets > 0:
             domains.append("elastic")

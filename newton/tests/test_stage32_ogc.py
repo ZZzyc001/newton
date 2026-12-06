@@ -188,6 +188,25 @@ class TestOGCCapability(unittest.TestCase):
         mv = EB.moving_obstacle_specs(RT.ModelMetadata(primitives=[jaw], deformables=[_cloth()]))
         self.assertEqual((mv["kind"], mv["body"], mv["dims"]), ([1], [1], [(0.01, 0.05, 0.05)]))
         self.assertTrue(ROUTING.is_moving_obstacle(md, jaw))
+        # geometry authored static but moved kinematically follows its body (not a world-fixed obstacle)
+        platen = _prim("box", (0.0, 0.0, 0.112), {"half_extents_m": [0.12, 0.12, 0.01]}, static=True, body=1, kin=True)
+        ground = _prim("plane", (0.0, 0.0, 0.0), {"normal": [0.0, 0.0, 1.0]}, static=True)
+        md_k = RT.ModelMetadata(primitives=[ground, platen], deformables=[_solid(pos=(0.0, 0.0, 0.05))])
+        mv_k = EB.moving_obstacle_specs(md_k)
+        self.assertEqual((mv_k["kind"], mv_k["body"]), ([1], [1]))
+        self.assertEqual([p.kind for p in EB.ogc_contact_recipe(md_k, RT.UserPreference())["statics"]], ["plane"])
+        self.assertEqual(ROUTING.ogc_capability(md_k), (False, 0))  # volumetric solid under a prescribed crush
+        md_kc = RT.ModelMetadata(primitives=[ground, platen], deformables=[_cloth(pos=(0.0, 0.0, 0.01))])
+        self.assertEqual(ROUTING.ogc_capability(md_kc), (True, 0))
+        # a ball rolling 2 mm above a ramp approaches it by free fall, not with its rolling speed
+        ramp = _prim("box", (0.0, 0.0, 0.1), {"half_extents_m": [0.2, 0.1, 0.01]}, static=True)
+        ball = _prim("sphere", (0.0, 0.0, 0.137), {"radius_m": 0.025}, static=False, body=0, mass=0.5, vel=(0.85, 0.0, 0.0))
+        md_b = RT.ModelMetadata(primitives=[ramp, ball], deformables=[_solid(pos=(0.5, 0.0, 0.2))])
+        rec_b = EB.rigid_block_recipe(md_b, RT.UserPreference())
+        v_app = EB.rigid_approach_speed(md_b, ball, rec_b["bodies"][0])
+        self.assertAlmostEqual(v_app, math.sqrt(2.0 * 9.81 * 0.002), places=6)
+        md_free = RT.ModelMetadata(primitives=[ball], deformables=[_solid(pos=(0.5, 0.0, 0.2))])
+        self.assertAlmostEqual(EB.rigid_approach_speed(md_free, ball, rec_b["bodies"][0]), 0.85)
 
     def test_layout_and_spec_extraction(self):
         md = _chain_md()
@@ -681,6 +700,17 @@ class TestGeometryAndGuards(unittest.TestCase):
         cube = OP.lowest_mode_box((0.1, 0.1, 0.1), E, nu, rho, clamped=False)
         self.assertAlmostEqual(cube, min((OP.FREE_FREE_BEAM_ROOT / 0.1) ** 2 * math.sqrt(E * 0.01 / (12 * rho)),
                                          math.pi / 0.2 * math.sqrt(E / (2 * (1 + nu)) / rho)))
+        # A sheet too limp to carry its weight in bending hangs on its membrane: that mode governs under gravity
+        E_s, t_s, rho_s, L_s = 1.0e5, 1.0e-3, 1000.0, 0.4
+        w_min = OP.lowest_mode_sheet((L_s, L_s), t_s, E_s, nu, rho_s, clamped=True)
+        w_mem = math.pi / (2.0 * L_s) * math.sqrt(E_s * t_s / ((1.0 - nu * nu) * rho_s * t_s))
+        self.assertLess(w_min, w_mem)
+        self.assertAlmostEqual(OP.lowest_mode_sheet((L_s, L_s), t_s, E_s, nu, rho_s, clamped=True, g_mag=9.81), w_mem)
+        # a plate stiff enough to carry its weight keeps its (lower) bending mode
+        t_p = 0.01
+        plate = OP.lowest_mode_sheet((0.1, 0.1), t_p, 2.0e11, nu, 7800.0, clamped=True, g_mag=9.81)
+        self.assertAlmostEqual(plate, OP.lowest_mode_sheet((0.1, 0.1), t_p, 2.0e11, nu, 7800.0, clamped=True))
+        self.assertLess(plate, math.pi / 0.2 * math.sqrt(2.0e11 / ((1.0 - nu * nu) * 7800.0)))
         I = OP.solid_inertia("box", (0.1, 0.2, 0.3), 2.0)
         np.testing.assert_allclose(np.diag(I), [2.0 / 12.0 * (0.16 + 0.36), 2.0 / 12.0 * (0.04 + 0.36), 2.0 / 12.0 * (0.04 + 0.16)])
 

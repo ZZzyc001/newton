@@ -382,6 +382,58 @@ def moving_obstacle_specs(md: Any) -> Dict[str, List[Any]]:
     return out
 
 
+def static_obstacle_table(md: Any) -> List[Tuple[int, Tuple[float, ...], Tuple[float, ...], Tuple[float, ...], Any]]:
+    """World-fixed OGC obstacles ``(kind, pos, quat_xyzw, dims, primitive)``: half-spaces of any normal, boxes,
+    spheres and capsules (kinematically moved geometry is body-attached, see :func:`moving_obstacle_specs`)."""
+    import numpy as np  # noqa: PLC0415
+
+    from ...solvers.elastic_ogc.ogc_contact import quat_from_z_to_cpu  # noqa: PLC0415
+
+    out = []
+    for p in md.primitives:
+        if not p.is_static or is_body_attached_obstacle(md, p):
+            continue
+        pos = tuple(float(v) for v in p.pos[:3])
+        if p.kind == "plane":
+            quat = tuple(float(q) for q in quat_from_z_to_cpu(np.asarray(_plane_normal(p))))
+            out.append((0, pos, quat, (0.0, 0.0, 0.0), p))
+        elif p.kind in ("box", "sphere", "capsule"):
+            shape, dm = _shape_dims(p)
+            out.append(({"box": 1, "sphere": 2, "capsule": 3}[shape], pos, _quat_xyzw(p), dm, p))
+    return out
+
+
+def rigid_approach_speed(md: Any, p: Any, body: Any) -> float:
+    """Normal approach speed of a free / jointed rigid body toward the world-fixed obstacle it starts nearest
+    to: the authored velocity's component along the obstacle normal plus free fall across the initial
+    clearance (energy balance). A body sliding or rolling along a surface does not approach it with its
+    tangential speed. Without world-fixed obstacles the authored speed is used."""
+    import numpy as np  # noqa: PLC0415
+
+    from ...solvers.elastic_ogc.ogc_contact import eval_obstacle_sdf_cpu, quat_rotate_cpu  # noqa: PLC0415
+    from ...solvers.elastic_ogc.rigid_block import _sample_points  # noqa: PLC0415
+
+    vel = np.asarray([float(v) for v in p.vel[:3]], dtype=np.float64)
+    table = static_obstacle_table(md)
+    if not table:
+        return float(np.linalg.norm(vel))
+    g_vec = np.asarray([float(v) for v in md.gravity[:3]], dtype=np.float64)
+    pts, radius = _sample_points(body)
+    pos = np.asarray([float(v) for v in p.pos[:3]], dtype=np.float64)
+    quat = np.asarray(_quat_xyzw(p), dtype=np.float64)
+    world = [pos + quat_rotate_cpu(quat, np.asarray(q, dtype=np.float64)) for q in (pts or [(0.0, 0.0, 0.0)])]
+    best_d, best_n = None, None
+    for kind, o_pos, o_quat, o_dims, _prim in table:
+        for x in world:
+            d, n = eval_obstacle_sdf_cpu(kind, x, np.asarray(o_pos), np.asarray(o_quat), np.asarray(o_dims))
+            d = float(d) - float(radius)
+            if best_d is None or d < best_d:
+                best_d, best_n = d, np.asarray(n, dtype=np.float64)
+    v_n = max(0.0, -float(np.dot(vel, best_n)))
+    g_n = max(0.0, -float(np.dot(g_vec, best_n)))
+    return float(math.sqrt(v_n * v_n + 2.0 * g_n * max(best_d, 0.0)))
+
+
 def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
     """Rigid-block bodies, body-attached obstacles and rigid-static barrier parameters (or ``None``)."""
     layout = routing.rigid_block_layout(md)
@@ -420,7 +472,7 @@ def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
         obstacles.append({"kind": kind, "body": len(bodies) - 1, "pos": (0.0, 0.0, 0.0), "quat": (0.0, 0.0, 0.0, 1.0),
                           "dims": dims, "mu": float(p.mu)})
         L = max(abs(float(v)) for v in p.pos[:3]) + max(p.char_extents())
-        v_b = math.sqrt(sum(float(v) * float(v) for v in p.vel[:3]))
+        v_b = rigid_approach_speed(md, p, bodies[-1])
         dh = op.solid_barrier_distance(g, h, L, tol, v_b, gamma_one)
         n_pts = op.rigid_support_points(shape)
         d_hat_b.append(dh)
@@ -528,7 +580,6 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
         OGCContactConfig,
         SolverElasticOGC,
     )
-    from newton._src.solvers.elastic_ogc.ogc_contact import quat_from_z_to_cpu  # noqa: PLC0415
 
     op = _physics()
     m = engine.model
@@ -657,18 +708,11 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
 
     # Static obstacle table: half-spaces of any normal, boxes, spheres, capsules
     kinds, poss, quats, dims, mus = [], [], [], [], []
-    for p in cc["statics"]:
-        if p.kind == "plane":
-            n = _plane_normal(p)
-            kinds.append(0)
-            quats.append(tuple(float(q) for q in quat_from_z_to_cpu(np.asarray(n))))
-            dims.append((0.0, 0.0, 0.0))
-        else:
-            shape, dm = _shape_dims(p)
-            kinds.append({"box": 1, "sphere": 2, "capsule": 3}[shape])
-            quats.append(_quat_xyzw(p))
-            dims.append(dm)
-        poss.append(tuple(float(v) for v in p.pos[:3]))
+    for kind, pos, quat, dm, p in static_obstacle_table(md):
+        kinds.append(kind)
+        poss.append(pos)
+        quats.append(quat)
+        dims.append(dm)
         mus.append(float(p.mu))
     if kinds:
         solver.set_obstacles(np.asarray(kinds), np.asarray(poss), np.asarray(quats), np.asarray(dims), mu=np.asarray(mus))

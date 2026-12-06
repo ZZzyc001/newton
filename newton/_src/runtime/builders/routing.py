@@ -218,7 +218,9 @@ def ogc_capability(md: Any, *, allow_free_bodies: Optional[bool] = None) -> Tupl
     """Whether ``SolverElasticOGC`` (+ its monolithic rigid block) owns the scene, and the rigid DOFs ``n_q``.
 
     Requirements: one world, no continua, box / sphere / sheet deformables without rigid attachments or an
-    initial wrap; static obstacles are planes of any normal, boxes, spheres or capsules; simulated rigid
+    initial wrap; prescribed-motion (kinematic) obstacles only with sheets (volumetric solids cannot be
+    driven inversion-free by an obstacle whose motion cannot be refused); static obstacles are planes of
+    any normal, boxes, spheres or capsules; simulated rigid
     bodies are boxes / spheres / capsules forming one world-rooted joint-forest component without limits or
     loop closures (free roots and moving obstacles only with ``FREE_BODY_COUPLING``); no actuators drive the
     rigid block (joint drives are not modelled by the block); ``n_q`` fits the exact local Schur complement;
@@ -235,7 +237,13 @@ def ogc_capability(md: Any, *, allow_free_bodies: Optional[bool] = None) -> Tupl
             return False, 0
     if self_contact_candidates(md) > LC.OGC_SELF_CONTACT_ALL_PAIRS_MAX:
         return False, 0
+    volumetric = any(not df.is_cloth_family for df in md.deformables)
     for p in md.primitives:
+        if is_moving_obstacle(md, p) and volumetric:
+            # A prescribed-motion obstacle imposes displacement on a volumetric solid; every OGC update limit
+            # (one-sided trust region, inversion guard) can refuse motion, so an imposed crush is realized only
+            # through barrier penetration and the elements cannot follow it inversion-free.
+            return False, 0
         if p.is_static and is_moving_obstacle(md, p):
             # Kinematically moved static geometry follows its body pose in the obstacle table
             if p.kind not in _OGC_DYNAMIC_KINDS or int(p.body_index) < 0:

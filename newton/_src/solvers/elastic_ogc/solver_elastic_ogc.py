@@ -2296,6 +2296,13 @@ class SolverElasticOGC(SolverBase):
     # Assembly, operator and preconditioner (device only)
     # ------------------------------------------------------------------
 
+    def _barrier_entry(self) -> float:
+        """Design barrier compression ``s = sqrt(tol)`` at which one contact vertex carries its design force
+        (:func:`ogc_physics.barrier_stiffness`): updates from outside the barrier layer enter it at most this deep.
+        ``1`` (no entry bound) without a tolerance."""
+        tol = float(self.config.newton_tol)
+        return float(np.sqrt(tol)) if 0.0 < tol < 1.0 else 1.0
+
     def _contact_scalars(self) -> tuple[float, float, float]:
         oc = self.ogc_cfg
         return float(oc.safety_gamma), float(oc.two_sided_gamma), float(oc.min_clearance)
@@ -2608,7 +2615,8 @@ class SolverElasticOGC(SolverBase):
         if obs is not None and self.num_boundary > 0:
             wp.launch(ok["obstacle_step_limit"], dim=self.num_boundary, device=dev,
                       inputs=[self.x_wp, self._dx, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_rmin_wp,
-                              obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g1), float(g2), self._alpha_v])
+                              self._v_dhat_wp, obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g1), float(g2),
+                              float(self._barrier_entry()), self._alpha_v])
         s_det = float(self.config.inversion_guard)
         if s_det > 0.0 and (self.num_tets > 0 or self.num_hexes > 0):
             self._inversion_guard(s_det)

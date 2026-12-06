@@ -823,5 +823,42 @@ class TestRegistryAndGraphSafety(unittest.TestCase):
         self.assertEqual(s._rb_gravity, (0.0, 0.0, -9.81))
 
 
+# ---------------------------------------------------------------------------
+# Round 3: barrier entry bound, clamped stable Neo-Hookean tangent, hex corner guard table
+# ---------------------------------------------------------------------------
+
+
+class TestBarrierEntryAndTangents(unittest.TestCase):
+    def test_barrier_entry_bound(self):
+        ident = np.array([0.0, 0.0, 0.0, 1.0])
+        tol = 1.0e-3
+        s_e = math.sqrt(tol)
+        g1 = 1.0 - s_e
+        d_hat = 2.0e-4
+        kw = dict(offset=0.0, r_min=tol * d_hat, d_hat=d_hat, entry=s_e, gamma_one=g1)
+        down = np.array([0.0, 0.0, -0.05])
+        for z in (d_hat * 1.0001, 3.0 * d_hat, 20.0 * d_hat, 0.004):
+            x = np.array([0.0, 0.0, z])
+            a = OC.obstacle_step_fraction_cpu(x, down, OC.OBS_HALF_SPACE, np.zeros(3), ident, np.zeros(3), gamma=g1, **kw)
+            z1 = z + a * down[2]
+            # never deeper than the design compression, never closer than the OGC bound
+            self.assertGreaterEqual(z1, d_hat * (1.0 - s_e) - 1e-12)
+            self.assertGreaterEqual(z1, (1.0 - g1) * z - 1e-12)
+            if z < d_hat * (1.0 - s_e) / s_e:  # within the entry range the update lands exactly on the entry level
+                self.assertAlmostEqual(z1, d_hat * (1.0 - s_e), delta=1e-12)
+        # inside the barrier layer the plain OGC bound applies; entry = 1 reproduces it everywhere
+        x = np.array([0.0, 0.0, 0.5 * d_hat])
+        a = OC.obstacle_step_fraction_cpu(x, down, OC.OBS_HALF_SPACE, np.zeros(3), ident, np.zeros(3), gamma=g1, **kw)
+        self.assertAlmostEqual(a, g1 * 0.5 * d_hat / 0.05)
+        x = np.array([0.0, 0.0, 0.004])
+        a_plain = OC.obstacle_step_fraction_cpu(x, down, OC.OBS_HALF_SPACE, np.zeros(3), ident, np.zeros(3), gamma=g1,
+                                                offset=0.0, r_min=tol * d_hat)
+        self.assertAlmostEqual(a_plain, g1 * 0.004 / 0.05)
+        # the barrier carries its design force at the entry level: f = k s^2 = F_v at s = sqrt(tol)
+        k = OP.barrier_stiffness(tol, 9.81, 0.5, 1)
+        f = OC.eval_ogc_cubic_barrier_cpu(d_hat * (1.0 - s_e), d_hat, k)
+        self.assertAlmostEqual(abs(f[1]) if isinstance(f, tuple) else 0.0, 9.81 * 0.5, delta=1e-6 * 9.81 * 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

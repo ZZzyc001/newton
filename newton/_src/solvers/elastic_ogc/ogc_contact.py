@@ -218,14 +218,27 @@ def eval_obstacle_sdf_cpu(kind: int, x: np.ndarray, pos: np.ndarray, quat_xyzw: 
     return d, quat_rotate_cpu(q, n_l)
 
 
+def barrier_reach_cpu(d_raw: float, r_min: float, d_hat: float, entry: float, gamma_one: float) -> float:
+    """CPU twin of the device ``_barrier_reach``: the full gap inside the barrier layer; outside it the reach down
+    to the design compression ``d_hat (1 - entry)`` (scaled by ``1 / gamma_one``)."""
+    d = max(float(d_raw), float(r_min))
+    if d_raw >= d_hat and entry < 1.0:
+        d = min(d, (float(d_raw) - float(d_hat) * (1.0 - float(entry))) / float(gamma_one))
+    return d
+
+
 def obstacle_step_fraction_cpu(x: np.ndarray, dx: np.ndarray, kind: int, pos: np.ndarray, quat_xyzw: np.ndarray,
-                               dims: np.ndarray, *, offset: float, gamma: float, r_min: float) -> float:
-    """Largest fraction of ``dx`` whose approach ``-n.dx`` toward a convex obstacle stays within ``gamma d``."""
+                               dims: np.ndarray, *, offset: float, gamma: float, r_min: float, d_hat: float = 0.0,
+                               entry: float = 1.0, gamma_one: float | None = None) -> float:
+    """Largest fraction of ``dx`` whose approach ``-n.dx`` toward a convex obstacle stays within ``gamma d``
+    (``d`` the barrier reach: a vertex outside the layer enters it at most down to the design compression)."""
     d_raw, n = eval_obstacle_sdf_cpu(kind, x, pos, quat_xyzw, dims)
     approach = -float(np.dot(n, dx))
     if approach <= 0.0:
         return 1.0
-    return min(1.0, float(gamma) * max(d_raw - float(offset), float(r_min)) / approach)
+    g1 = float(gamma) if gamma_one is None else float(gamma_one)
+    reach = barrier_reach_cpu(d_raw - float(offset), float(r_min), float(d_hat), float(entry), g1)
+    return min(1.0, float(gamma) * reach / approach)
 
 
 def eval_obstacle_contact_cpu(
@@ -611,6 +624,22 @@ def get_ogc_kernels():
         contact_diag[i] = D
         nodal_diag[i] = ND
 
+    @wp.func
+    def _barrier_reach(d_raw: float, r_min: float, d_hat: float, entry: float, gamma_one: float) -> float:
+        """Distance a vertex may close toward an obstacle (before the one-/two-sided fraction is applied).
+
+        Inside the barrier layer (``d < d_hat``) the Newton step carries the barrier curvature: the OGC bound
+        ``gamma d`` applies to the full gap. Outside it the linearization carries no contact force at all, so an
+        update may enter the layer only down to the design compression ``s = entry`` (``d_hat (1 - entry)``, where
+        one contact vertex carries its design force): extrapolating deeper lands where the quadratic barrier force
+        exceeds the physical contact force by orders of magnitude and Newton then needs ``log2(s / s*)`` halving
+        iterations to back out. Written as a reach scaled by ``1 / gamma_one`` so the one-sided fraction closes
+        exactly to the entry level (static / kinematic obstacles only, see :func:`obstacle_step_limit_kernel`)."""
+        d = wp.max(d_raw, r_min)
+        if d_raw >= d_hat and entry < 1.0:
+            d = wp.min(d, (d_raw - d_hat * (1.0 - entry)) / gamma_one)
+        return d
+
     @wp.kernel
     def obstacle_step_limit_kernel(
         x: wp.array[wp.vec3],
@@ -619,6 +648,7 @@ def get_ogc_kernels():
         boundary: wp.array[int],
         v_offset: wp.array[float],
         v_rmin: wp.array[float],
+        v_dhat: wp.array[float],
         n_obs: int,
         obs_kind: wp.array[int],
         obs_dims: wp.array[wp.vec3],
@@ -626,12 +656,17 @@ def get_ogc_kernels():
         obs_X: wp.array[wp.transform],
         gamma_one: float,
         gamma_two: float,
+        entry: float,
         alpha_v: wp.array[float],
     ):
         """Directional OGC bound for convex obstacles: the distance to a convex set is a convex function, so
         ``d(x + a dx) >= d(x) + a n.dx`` and ``a <= gamma d / (-n.dx)`` keeps every vertex outside while leaving
         tangential (sliding) motion unrestricted. Rigid-block obstacles move during the same update and use the
-        two-sided fraction (their own approach is bounded by :func:`rb_soft_step_limit_kernel`)."""
+        two-sided fraction (their own approach is bounded by :func:`rb_soft_step_limit_kernel`). A vertex outside the
+        barrier layer of a static / kinematic obstacle enters it at most down to the design compression
+        (:func:`_barrier_reach`). Rigid-block obstacles keep the plain two-sided bound: the block's step is one fraction
+        for all its contact points, so an entry bound there would brake the whole rigid body (its momentum and its
+        equilibrium pose) for every vertex near the layer edge."""
         t = wp.tid()
         i = boundary[t]
         if pinned[i] != 0:
@@ -643,10 +678,13 @@ def get_ogc_kernels():
             res = _obstacle_sdf(obs_kind[o], obs_X[o], obs_dims[o], xi)
             approach = -(res[0] * step[0] + res[1] * step[1] + res[2] * step[2])
             if approach > 0.0:
+                d = float(0.0)
                 gam = gamma_one
                 if obs_rb[o] >= 0:
                     gam = gamma_two
-                d = wp.max(res[3] - v_offset[i], v_rmin[i])
+                    d = wp.max(res[3] - v_offset[i], v_rmin[i])
+                else:
+                    d = _barrier_reach(res[3] - v_offset[i], v_rmin[i], v_dhat[i], entry, gamma_one)
                 frac = wp.min(frac, gam * d / approach)
         if frac < 1.0:
             wp.atomic_min(alpha_v, i, frac)

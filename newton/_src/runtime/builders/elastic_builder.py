@@ -265,8 +265,8 @@ def ogc_contact_recipe(md: Any, pref: Any, *, verts_by_df: Optional[Sequence[Any
     g = float(md.gravity_magnitude)
     gamma_one = op.contact_gamma(tol, two_sided=False)
     gamma_two = op.contact_gamma(tol, two_sided=True)
-    statics = [p for p in md.primitives if p.is_static]
-    moving = [p for p in md.primitives if not p.is_static]
+    statics = [p for p in md.primitives if p.is_static and not is_body_attached_obstacle(md, p)]
+    moving = [p for p in md.primitives if not p.is_static or is_body_attached_obstacle(md, p)]
     v_kin = max((math.sqrt(sum(float(v) * float(v) for v in p.vel[:3])) for p in moving), default=0.0)
     want_self = any(df.is_cloth_family for df in md.deformables) and (
         any(bool(df.self_collision) for df in md.deformables)
@@ -319,7 +319,7 @@ def ogc_contact_recipe(md: Any, pref: Any, *, verts_by_df: Optional[Sequence[Any
         "gamma_two": float(gamma_two),
         "tau_c": float(tau_c),
         "rho_inf": op.rho_inf_from_contact_time(tol, h, tau_c),
-        "has_obstacles": bool(statics),
+        "has_obstacles": bool(statics) or any(is_body_attached_obstacle(md, p) for p in moving),
     }
 
 
@@ -359,6 +359,12 @@ def _shape_dims(p: Any) -> Tuple[str, Tuple[float, float, float]]:
     return "capsule", (r, 0.5 * ez - r, 0.0)
 
 
+def is_body_attached_obstacle(md: Any, p: Any) -> bool:
+    """Prescribed-motion box / sphere / capsule on a body: the OGC obstacle table follows its pose from the
+    state every step (also when the geometry is authored static and moved kinematically)."""
+    return bool(routing.is_moving_obstacle(md, p) and int(p.body_index) >= 0 and p.kind in ("box", "sphere", "capsule"))
+
+
 def moving_obstacle_specs(md: Any) -> Dict[str, List[Any]]:
     """Body-attached OGC obstacles of prescribed-motion primitives (pose / twist synced from the state).
 
@@ -366,7 +372,7 @@ def moving_obstacle_specs(md: Any) -> Dict[str, List[Any]]:
     """
     out: Dict[str, List[Any]] = {"kind": [], "dims": [], "mu": [], "body": []}
     for p in md.primitives:
-        if p.is_static or not routing.is_moving_obstacle(md, p) or p.kind not in ("box", "sphere", "capsule"):
+        if not is_body_attached_obstacle(md, p):
             continue
         shape, dims = _shape_dims(p)
         out["kind"].append({"box": 1, "sphere": 2, "capsule": 3}[shape])

@@ -236,7 +236,11 @@ def ogc_capability(md: Any, *, allow_free_bodies: Optional[bool] = None) -> Tupl
     if self_contact_candidates(md) > LC.OGC_SELF_CONTACT_ALL_PAIRS_MAX:
         return False, 0
     for p in md.primitives:
-        if p.is_static:
+        if p.is_static and is_moving_obstacle(md, p):
+            # Kinematically moved static geometry follows its body pose in the obstacle table
+            if p.kind not in _OGC_DYNAMIC_KINDS or int(p.body_index) < 0:
+                return False, 0
+        elif p.is_static:
             if p.kind not in _OGC_STATIC_KINDS:
                 return False, 0
         elif p.kind not in _OGC_DYNAMIC_KINDS:

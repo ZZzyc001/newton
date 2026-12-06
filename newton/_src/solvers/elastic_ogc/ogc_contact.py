@@ -446,22 +446,31 @@ def get_ogc_kernels():
         obs_body: wp.array[int],
         obs_rb: wp.array[int],
         obs_local: wp.array[wp.transform],
+        h: float,
         obs_X: wp.array[wp.transform],
         obs_v: wp.array[wp.vec3],
         obs_w: wp.array[wp.vec3],
         obs_c: wp.array[wp.vec3],
     ):
-        """World pose and twist of body-attached (kinematic / externally driven) obstacles from the state."""
+        """End-of-step pose and twist of body-attached (kinematic / externally driven) obstacles: the state
+        pose advanced by its twist over the step, so the implicit solve meets the obstacle where it will be."""
         o = wp.tid()
         bi = obs_body[o]
         if bi < 0 or obs_rb[o] >= 0 or bi >= body_q.shape[0]:
             return
         Tb = body_q[bi]
-        obs_X[o] = wp.transform_multiply(Tb, obs_local[o])
         qd = body_qd[bi]
-        obs_v[o] = wp.spatial_top(qd)
-        obs_w[o] = wp.spatial_bottom(qd)
-        obs_c[o] = wp.transform_get_translation(Tb)
+        v = wp.spatial_top(qd)
+        w = wp.spatial_bottom(qd)
+        R = wp.transform_get_rotation(Tb)
+        wn = wp.length(w)
+        if wn > 0.0:
+            R = wp.normalize(wp.quat_from_axis_angle(w / wn, wn * h) * R)
+        p_end = wp.transform_get_translation(Tb) + v * h
+        obs_X[o] = wp.transform_multiply(wp.transform(p_end, R), obs_local[o])
+        obs_v[o] = v
+        obs_w[o] = w
+        obs_c[o] = p_end
 
     @wp.kernel
     def init_inertia_kernel(

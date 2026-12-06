@@ -2663,7 +2663,8 @@ class SolverElasticOGC(SolverBase):
         obs = self._obs
         if obs is not None and obs.needs_sync and has_bodies and getattr(state_in, "body_qd", None) is not None:
             wp.launch(self.ok["sync_obstacles"], dim=obs.count, device=self.device,
-                      inputs=[state_in.body_q, state_in.body_qd, obs.body, obs.rb, obs.local, obs.X, obs.v, obs.w, obs.c])
+                      inputs=[state_in.body_q, state_in.body_qd, obs.body, obs.rb, obs.local, float(dt), obs.X, obs.v,
+                              obs.w, obs.c])
 
         # Copy rigid body states forward before the rigid-block write-back
         if has_bodies and getattr(state_out, "body_q", None) is not None:

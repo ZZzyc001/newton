@@ -957,7 +957,6 @@ class AnalyticSDFSealGPU:
         self.uses_legacy_kernel = legacy is not None
         self.kernel = _get_seal_kernel() if self.uses_legacy_kernel else None
         self.piston_reaction_fz = wp.zeros(1, dtype=float, device=device)
-        self._scratch_fz = wp.zeros(1, dtype=float, device=device)
         self._zero_body_q = wp.zeros(1, dtype=wp.transform, device=device)
         self._zero_body_qd = wp.zeros(1, dtype=wp.spatial_vector, device=device)
         self._zero_body_com = wp.zeros(1, dtype=wp.vec3, device=device)
@@ -1000,8 +999,9 @@ class AnalyticSDFSealGPU:
         """Project ``state_out`` particles; ``state_in`` holds the start-of-step particles and bodies.
 
         Args:
-            accumulate: Record the reaction of this projection (the solver step); post-step projections pass
-                ``False`` so the harvested reaction is the step's own.
+            accumulate: Oriented kernel: record the reaction of this projection (the solver step); post-step
+                projections pass ``False`` so the harvested reaction is the step's own. The axis-aligned kernel keeps
+                its Phase-1 semantics: every projection overwrites ``piston_reaction_fz`` (bit-identical legacy runs).
             extrapolate_bodies: Sweep moving primitives over ``dt`` (oriented kernel); post-step projections
                 that already see end-of-step bodies pass ``False``.
         """
@@ -1024,7 +1024,7 @@ class AnalyticSDFSealGPU:
         prev_q = state_in.particle_q if getattr(state_in, "particle_q", None) is not None else state_out.particle_q
         if self.uses_legacy_kernel:
             cfg = self.config
-            out_fz = self.piston_reaction_fz if accumulate else self._scratch_fz
+            out_fz = self.piston_reaction_fz
             out_fz.zero_()
             wp.launch(
                 self.kernel,

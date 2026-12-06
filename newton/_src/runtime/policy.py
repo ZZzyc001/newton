@@ -167,10 +167,10 @@ class PolicySynthesizer:
         else:
             p2g_mode = "none"
 
-        use_seal = "mpm" in domains and (0.0 < desc.min_clearance_to_voxel_ratio <= 1.0)
+        use_seal = "mpm" in domains and (0.0 < desc.min_clearance_to_voxel_ratio < 0.5)
         if use_seal:
             rationale["discretization.subvoxel_seal"] = (
-                f"Seal feature ratio min_feature / (r_s dx) = {desc.min_clearance_to_voxel_ratio:.3f} <= 1 "
+                f"Sub-voxel clearance ratio ({desc.min_clearance_to_voxel_ratio:.3f} < 0.5) "
                 "-> enable AnalyticSDFSealGPU + conservative impulse harvest."
             )
 

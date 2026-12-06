@@ -1214,7 +1214,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         A cell is biased when it is partly solid or an analytic seal surface (:meth:`set_analytic_seal`) crosses
         it; seal solids are also removed from the free space of the measurement. With the bias removed, the
-        target is the rest packing fraction of the particles (one for lattice-consistent seeding).
+        target is the rest packing fraction of the particles (one for lattice-consistent seeding). Off by default
+        and not enabled by the WillSim builders, which keep the legacy grid-bias-compensating targets.
 
         .. experimental::
 

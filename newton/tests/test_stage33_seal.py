@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage 3.3 CPU tests: oriented analytic seal primitives, discovery, volume recovery (no Warp required).
+"""Stage 3.3(-lite) CPU tests: oriented analytic seal primitives, discovery and dispatch (no Warp required).
 
 Float64 twins of the GPU kernels: identity configurations reproduce the axis-aligned kernel, projections are
 rotation covariant, fast thin walls are never crossed, the reaction balances the particle momentum (force and
-torque), sealed bores and tilted vessels hold a particle lattice, and the volume-recovery reference packing and
-boundary-bias mask follow their definitions.
+torque), sealed bores and tilted vessels hold a particle lattice. Dispatch: only geometry the axis-aligned finder
+cannot express takes the oriented seal, under the legacy activation criterion, and the legacy MPM / coupling
+recipes and calibration constants stay in place. The (unwired) volume-recovery reference packing and boundary-bias
+mask follow their definitions.
 """
 
 from __future__ import annotations
@@ -272,7 +274,7 @@ class TestSealDiscovery(unittest.TestCase):
         bore = _prim("hollow_cylinder", (0.0, 0.0, 0.12), {"inner_radius_m": 0.07, "height_m": 0.3, "wall_thickness_m": 0.012,
                                                             "origin_bottom": False}, quat=q_y90)
         piston = _prim("cylinder", (0.034, 0.0, 0.12), {"radius_m": 0.07 - gap, "half_length_m": 0.02}, static=False, body=0, quat=q_y90, mass=0.3)
-        fluid = _fluid([((-0.146, -0.05, 0.054), (0.006, 0.05, 0.11))])
+        fluid = _fluid([((-0.146, -0.04, 0.065), (0.006, 0.04, 0.11))])
         ax = (math.cos(axis_tilt), 0.0, math.sin(axis_tilt))
         return RT.ModelMetadata(primitives=[bore, piston], fluids=[fluid], joints=[_joint("prismatic", 1, 0, ax, (-0.1, 0.02))])
 
@@ -328,19 +330,27 @@ class TestSealDiscovery(unittest.TestCase):
         np.testing.assert_allclose(slabs[0]["R"], _rotmat(q_b), atol=1.0e-12)
         self.assertTrue(disc["thin_static_slab"])
         self.assertAlmostEqual(disc["min_feature"], 0.002)
-        # Walls at half a cell (sealed) vs walls thicker than a cell (no seal); 0 < min_feature <= r_s dx
-        for wall, sealed in ((0.01, True), (0.02, True), (0.021, False)):
+        # A tilted static wall and a prescribed-motion wall are beyond the axis-aligned finder: oriented seal
+        self.assertEqual(len(SB.novel_seal_primitives(disc)), 2)
+        self.assertIsNotNone(SB.oriented_seal_discovery(md, 0.016))
+        self.assertAlmostEqual(SB.seal_feature_m(md, 0.016), 0.002)
+        # Legacy activation: walls below half a cell are sealed, walls at or above half a cell are not; axis-aligned
+        # vessels keep the axis-aligned finder (descriptor feature = its sub-voxel clearance)
+        for wall, sealed in ((0.009, True), (0.01, False), (0.02, False)):
             box = _prim("open_box", (0.0, 0.0, 0.0), {"inner_size_m": [0.2, 0.13, 0.3], "wall_thickness_m": wall})
             md_w = RT.ModelMetadata(primitives=[box], fluids=[_fluid([((-0.09, -0.06, 0.005), (0.09, 0.06, 0.12))], spacing=0.01)])
             self.assertEqual(SB.needs_seal(SB.discover_seal_primitives(md_w, 0.02), 0.02), sealed, wall)
+            self.assertIsNone(SB.oriented_seal_discovery(md_w, 0.02))
+            self.assertEqual(SB.seal_feature_m(md_w, 0.02), SB.estimate_subvoxel_clearance_m(md_w))
             planned = RT.plan_scene(md_w, RT.UserPreference())
             self.assertEqual(planned.plan.discretization.use_analytic_subvoxel_seal, sealed, wall)
+            self.assertEqual(SB.analytic_seal_kwargs(md_w, 0.02) is not None, sealed, wall)
         # Fluid seeded above an open rim is not enclosed (no seal)
         cup = _prim("open_box", (0.0, 0.0, 0.0), {"inner_size_m": [0.2, 0.2, 0.05], "wall_thickness_m": 0.005})
         above = RT.ModelMetadata(primitives=[cup], fluids=[_fluid([((-0.05, -0.05, 0.1), (0.05, 0.05, 0.15))])])
         self.assertIsNone(SB.discover_seal_primitives(above, 0.016)["min_feature"])
 
-    def test_compound_vessel_divider_and_passage_refinement(self):
+    def test_compound_vessel_divider_and_piston(self):
         subs = [
             {"shape": "box", "local_pos": [0.0, 0.0, -0.018], "half_extents_m": [0.194, 0.106, 0.018]},
             {"shape": "box", "local_pos": [-0.176, 0.0, 0.17], "half_extents_m": [0.018, 0.106, 0.17]},
@@ -359,8 +369,19 @@ class TestSealDiscovery(unittest.TestCase):
         np.testing.assert_allclose(pis["foot_lo"], (-0.07, -0.07), atol=1.0e-12)
         np.testing.assert_allclose(pis["foot_hi"], (0.07, 0.07), atol=1.0e-12)
         self.assertAlmostEqual(disc["narrowest_passage"], 0.07, places=12)
-        self.assertAlmostEqual(MB.refined_voxel_size_m(md, 0.02, disc, piston_coupling=True), 0.07 / 4.0, places=12)
+        # Axis-aligned compound vessel + vertical piston: the axis-aligned finder handles it (Phase-1 configuration),
+        # and the general discovery reproduces its geometry (margins differ: legacy clamp vs float32 guard)
+        self.assertEqual(SB.novel_seal_primitives(disc), [])
+        self.assertIsNone(SB.oriented_seal_discovery(md, 0.02))
+        legacy = SB.analytic_seal_kwargs(md, 0.02)
         kw = SB.legacy_seal_kwargs(disc, md)
+        for key, val in legacy.items():
+            if key == "margin":
+                self.assertAlmostEqual(val, LC.SEAL_MARGIN_MAX_M)
+            elif isinstance(val, tuple):
+                np.testing.assert_allclose(kw[key], val, atol=1.0e-12, err_msg=key)
+            else:
+                self.assertEqual(kw[key], val, key)
         self.assertEqual((kw["piston_body_idx"], kw["piston_side"], kw["seal_bottom"]), (0, "top", True))
         np.testing.assert_allclose(kw["baffle_min"], (-0.018, -0.07, 0.07), atol=1.0e-12)
         np.testing.assert_allclose(kw["piston_xy_max"], (-0.018, 0.07), atol=1.0e-12)
@@ -373,8 +394,21 @@ class TestSealDiscovery(unittest.TestCase):
                 np.testing.assert_allclose(got, val, atol=1.0e-12)
             else:
                 self.assertEqual(got, val, key)
-        # Rigid narrow-phase gap: half the piston clearance
         self.assertAlmostEqual(disc["piston_clearance"], 0.001, places=12)
+        self.assertAlmostEqual(SB.seal_feature_m(md, 0.02), SB.estimate_subvoxel_clearance_m(md))
+
+    def test_bore_and_tilted_vessel_dispatch(self):
+        for md in (self._bore(), self._tilted()[0]):
+            # The axis-aligned finder sees neither the horizontal bore nor the tilted vessel
+            self.assertIsNone(SB.estimate_subvoxel_clearance_m(md))
+            disc = SB.oriented_seal_discovery(md, 0.016)
+            self.assertIsNotNone(disc)
+            self.assertIsNone(SB.legacy_seal_kwargs(disc, md))
+            self.assertAlmostEqual(SB.seal_feature_m(md, 0.016), 0.0008, places=9)
+        # Too wide a clearance for the legacy criterion (>= half a cell): no seal, axis-aligned finder result
+        wide = self._bore(gap=0.009)
+        self.assertIsNone(SB.oriented_seal_discovery(wide, 0.016))
+        self.assertIsNone(SB.seal_feature_m(wide, 0.016))
 
     def _hold_lattice(self, md, dx, steps=60, dt=1.0 / 240.0):
         disc, cfg = _config(md, dx)
@@ -454,34 +488,40 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
         self.assertEqual(int(m_c[3]), 255)  # beyond the reach of the measurement kernels
         self.assertFalse(np.any(b_c))
 
-    def test_iteration_budget_and_tolerance(self):
+    def test_legacy_mpm_and_coupling_recipes(self):
         tank = RT.ModelMetadata(fluids=[_fluid([((-0.1, -0.1, 0.0), (0.1, 0.1, 0.2))], spacing=0.01)])
-        pref = RT.UserPreference()
-        dt = 1.0 / 240.0
-        desc = SimpleNamespace(impedance_ratio_Z=20.0)
-        gs = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc, plan=SimpleNamespace(preconditioner=SimpleNamespace(mpm_solver="colored_gs")))
-        cv = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc, plan=SimpleNamespace(preconditioner=SimpleNamespace(mpm_solver="coarse_voxel_vcycle_pcg")))
-        self.assertAlmostEqual(gs["tolerance"], pref.conservation_tol / 20.0)
-        v_ref = math.sqrt(2.0 * 9.81 * 0.2)
-        r0 = min(1.0, v_ref * dt / 0.02)
-        n = 0.2 / 0.02
-        self.assertEqual(gs["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.log(2.0 * r0 / gs["tolerance"])))
-        self.assertEqual(cv["max_iterations"], gs["max_iterations"])  # GS bound kept for the two-level preconditioner
-        piston = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc, confined_piston=True)
-        self.assertEqual(piston["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.sqrt(21.0) * math.log(2.0 * r0 / gs["tolerance"])))
-        scaled = MB.pressure_iteration_budget(tank, dataclasses.replace(pref, iteration_scale=2.0), 0.02, dt, desc=desc)
-        self.assertEqual(scaled["max_iterations"], 2 * gs["max_iterations"])
-        # Non-piston FSI stride bounded by the cell CFL stride floor(dx / (v_ref dt))
+        rec = MB.mpm_recipe(tank, RT.UserPreference(max_iters=10), 0.05)
+        self.assertEqual(rec["tolerance"], LC.MPM_TOLERANCE)
+        self.assertEqual(rec["max_iterations"], min(LC.MPM_MAX_ITERATIONS_CAP, max(LC.MPM_MIN_ITERATIONS, 10 * LC.MPM_ITERATIONS_PER_BUDGET_ITER)))
         cb = M["coupled_builder"]
-        self.assertEqual(cb.cfl_stride_bound(tank, 0.02, dt), int(math.floor(0.02 / (v_ref * dt))))
+        coupling = SimpleNamespace(initial_substeps_M=1, mpm_stride=1, extrap_beta=0.0)
 
-    def test_registry_retirements_and_no_identifiers(self):
+        def plan(seal):
+            return SimpleNamespace(discretization=SimpleNamespace(use_analytic_subvoxel_seal=seal), coupling=coupling)
+
+        def desc(n):
+            return SimpleNamespace(num_articulations=0, num_particles=n, impedance_ratio_Z=3.0)
+
+        large = cb.rigid_mpm_recipe(desc(LC.MPM_LARGE_FSI_PARTICLE_THRESHOLD), plan(False))
+        self.assertTrue(large["large_fsi"])
+        self.assertEqual((large["coupling"]["mpm_stride"], large["coupling"]["extrap_beta"]), (LC.LARGE_FSI_MPM_STRIDE, LC.LARGE_FSI_EXTRAP_BETA))
+        small = cb.rigid_mpm_recipe(desc(LC.MPM_LARGE_FSI_PARTICLE_THRESHOLD - 1), plan(False))
+        self.assertFalse(small["large_fsi"])
+        sealed = cb.rigid_mpm_recipe(desc(LC.MPM_LARGE_FSI_PARTICLE_THRESHOLD), plan(True))
+        self.assertFalse(sealed["large_fsi"])
+        self.assertEqual((sealed["coupling"]["mpm_stride"], sealed["coupling"]["initial_substeps"]), (1, LC.SEAL_COUPLING_MIN_SUBSTEPS))
+        self.assertEqual(sealed["coupling"]["added_mass_omega"], LC.SEAL_ADDED_MASS_OMEGA_HIGH_Z)
+
+    def test_registry_kept_constants_and_no_identifiers(self):
         reg = LC.registry()
+        # Stage 3.3 could not retire these without regressions: legacy values in category "3.3", flagged in the note
         for name in ("MPM_LARGE_FSI_PARTICLE_THRESHOLD", "SEAL_VOLUME_RECOVERY_TARGET", "LARGE_FSI_VOLUME_RECOVERY_TARGET",
                      "SEAL_MARGIN_MIN_M", "SEAL_SUBVOXEL_FRACTION", "MPM_TOLERANCE", "MPM_MIN_ITERATIONS", "SEAL_VOXEL_SIZE_MAX_M",
                      "MPM_BAFFLE_VOXEL_FLOOR_M", "RIGID_MPM_MAX_ITERATIONS", "SEAL_RIGID_GAP_MAX_M"):
-            self.assertNotIn(name, reg)
-        self.assertFalse([k for k, v in reg.items() if v.retire_in == "3.3"])
+            self.assertEqual(reg[name].retire_in, "3.3", name)
+            self.assertTrue(reg[name].note.endswith(LC._KEPT_33), name)
+        self.assertEqual((LC.SEAL_VOLUME_RECOVERY_TARGET, LC.LARGE_FSI_VOLUME_RECOVERY_TARGET, LC.SEAL_SUBVOXEL_FRACTION), (0.91, 0.96, 0.5))
+        self.assertNotIn("SEAL_RESOLUTION_VOXELS", reg)
         self.assertEqual(LC.NON_RETIRING, "keep")
         for k, v in reg.items():
             self.assertIn(v.retire_in, LC.CATEGORIES, k)

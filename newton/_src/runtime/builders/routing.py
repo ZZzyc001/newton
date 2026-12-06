@@ -24,6 +24,7 @@ __all__ = [
     "FREE_BODY_COUPLING",
     "continuum_projection",
     "effective_media",
+    "is_moving_obstacle",
     "is_trimedia",
     "legacy_architecture",
     "ogc_capability",
@@ -171,7 +172,8 @@ def self_contact_candidates(md: Any) -> int:
     return int(n_v * n_t + n_e * n_e // 2)
 
 
-def _is_moving_obstacle(md: Any, p: Any) -> bool:
+def is_moving_obstacle(md: Any, p: Any) -> bool:
+    """Prescribed-motion (kinematic) rigid primitive: an OGC obstacle that follows the state every step."""
     return bool(p.is_kinematic) or (int(p.body_index) >= 0 and int(p.body_index) in set(md.kinematic_bodies))
 
 
@@ -182,7 +184,7 @@ def rigid_block_layout(md: Any) -> Optional[List[Dict[str, Any]]]:
     (``"free"`` or the joint kind), ``joint_meta``, ``dofs``) or ``None`` when the bodies do not form a forest
     of supported, limit-free, loop-free joints.
     """
-    sim = [i for i, p in enumerate(md.primitives) if not p.is_static and not _is_moving_obstacle(md, p)]
+    sim = [i for i, p in enumerate(md.primitives) if not p.is_static and not is_moving_obstacle(md, p)]
     sim_set = set(sim)
     parent_of: Dict[int, Tuple[int, Any]] = {}
     for j in md.joints:
@@ -239,7 +241,7 @@ def ogc_capability(md: Any, *, allow_free_bodies: Optional[bool] = None) -> Tupl
                 return False, 0
         elif p.kind not in _OGC_DYNAMIC_KINDS:
             return False, 0
-        elif _is_moving_obstacle(md, p) and not allow_free:
+        elif is_moving_obstacle(md, p) and not allow_free:
             return False, 0
     layout = rigid_block_layout(md)
     if layout is None:

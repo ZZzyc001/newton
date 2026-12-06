@@ -171,6 +171,24 @@ class TestOGCCapability(unittest.TestCase):
         self.assertEqual(d.load_rotation_rad, 1.0)
         self.assertGreater(d.step_rotation_rad, 0.0)
 
+    def test_free_body_and_moving_obstacle_recipes(self):
+        striker = _prim("box", (0.0, -0.3, 0.55), {"half_extents_m": [0.03, 0.025, 0.025]}, static=False, body=0,
+                        mass=0.2, vel=(0.0, 1.6, 0.0))
+        md = RT.ModelMetadata(primitives=[_incline(20.0), striker], deformables=[_solid(pos=(0.0, 0.0, 0.55))])
+        rec = EB.rigid_block_recipe(md, RT.UserPreference())
+        spec = RB.build_rigid_block_spec(rec["bodies"])
+        self.assertEqual((spec.n_q, rec["n_q"]), (6, 6))
+        self.assertTrue(spec.has_free_roots)
+        self.assertEqual(rec["obstacles"][0]["dims"], (0.03, 0.025, 0.025))
+        # moving bodies widen the solid barrier so they may advance a full step per Newton iteration
+        cc = EB.ogc_contact_recipe(md, RT.UserPreference())
+        h = RT.UserPreference().substep_dt_s
+        self.assertGreaterEqual(cc["per_deformable"][0]["d_hat"], 1.6 * h / OP.contact_gamma(1.0e-3, two_sided=False) - 1e-12)
+        jaw = _prim("box", (0.1, 0.0, 0.2), {"half_extents_m": [0.01, 0.05, 0.05]}, static=False, body=1, kin=True)
+        mv = EB.moving_obstacle_specs(RT.ModelMetadata(primitives=[jaw], deformables=[_cloth()]))
+        self.assertEqual((mv["kind"], mv["body"], mv["dims"]), ([1], [1], [(0.01, 0.05, 0.05)]))
+        self.assertTrue(ROUTING.is_moving_obstacle(md, jaw))
+
     def test_layout_and_spec_extraction(self):
         md = _chain_md()
         layout = ROUTING.rigid_block_layout(md)

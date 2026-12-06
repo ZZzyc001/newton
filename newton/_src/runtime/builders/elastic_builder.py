@@ -25,6 +25,7 @@ __all__ = [
     "deformable_load_rotation",
     "instantiate_elastic_ogc",
     "instantiate_vbd",
+    "moving_obstacle_specs",
     "newton_template_recipe",
     "ogc_contact_recipe",
     "ogc_poll",
@@ -353,6 +354,23 @@ def _shape_dims(p: Any) -> Tuple[str, Tuple[float, float, float]]:
     return "capsule", (r, 0.5 * ez - r, 0.0)
 
 
+def moving_obstacle_specs(md: Any) -> Dict[str, List[Any]]:
+    """Body-attached OGC obstacles of prescribed-motion primitives (pose / twist synced from the state).
+
+    Shapes sit at their body origin, so the local pose is the identity.
+    """
+    out: Dict[str, List[Any]] = {"kind": [], "dims": [], "mu": [], "body": []}
+    for p in md.primitives:
+        if p.is_static or not routing.is_moving_obstacle(md, p) or p.kind not in ("box", "sphere", "capsule"):
+            continue
+        shape, dims = _shape_dims(p)
+        out["kind"].append({"box": 1, "sphere": 2, "capsule": 3}[shape])
+        out["dims"].append(dims)
+        out["mu"].append(float(p.mu))
+        out["body"].append(int(p.body_index))
+    return out
+
+
 def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
     """Rigid-block bodies, body-attached obstacles and rigid-static barrier parameters (or ``None``)."""
     layout = routing.rigid_block_layout(md)
@@ -643,6 +661,12 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
         mus.append(float(p.mu))
     if kinds:
         solver.set_obstacles(np.asarray(kinds), np.asarray(poss), np.asarray(quats), np.asarray(dims), mu=np.asarray(mus))
+    mv = moving_obstacle_specs(md)
+    if mv["kind"]:
+        n_mv = len(mv["kind"])
+        ident = np.tile(np.asarray([[0.0, 0.0, 0.0, 1.0]]), (n_mv, 1))
+        solver.set_obstacles(np.asarray(mv["kind"]), np.zeros((n_mv, 3)), ident, np.asarray(mv["dims"]),
+                             mu=np.asarray(mv["mu"]), body_idx=np.asarray(mv["body"]))
 
     if rbr is not None:
         solver.configure_rigid_block(rbr["bodies"], obstacles=rbr["obstacles"], point_contact=rbr["point_contact"],
@@ -655,7 +679,7 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
     extra["elastic_ogc_rho_inf"] = round(rho_inf, 6)
     extra["elastic_ogc_rayleigh_beta"] = round(max(betas) if betas else 0.0, 6)
     extra["elastic_ogc_self_contact"] = bool(cc["want_self_contact"])
-    extra["elastic_ogc_obstacles"] = int(len(kinds))
+    extra["elastic_ogc_obstacles"] = int(len(kinds) + len(mv["kind"]))
     extra["elastic_ogc_newton_template"] = int(its["newton_iters"])
     extra["elastic_ogc_step_rotation"] = round(its["delta"], 6)
     return solver, None

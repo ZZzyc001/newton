@@ -193,6 +193,7 @@ class WillSimEngine:
         self.device_springs_launched: bool = False
         self.profile_stages: bool = False
         self._device_springs: Optional[Dict[str, Any]] = None
+        self._solver_owns_springs: bool = False
         self._steel_graphs: Dict[Tuple[int, int, float], Any] = {}
         self._step_graph: Any = None
         self._step_graph_dt: float = 0.0
@@ -261,6 +262,7 @@ class WillSimEngine:
         # Solvers integrating their rigid bodies (OGC rigid block) own the spring joints
         owns_springs = bool(getattr(self.solver, "owns_body_springs", False))
         self._device_springs = None if owns_springs else rigid_builder.pack_device_springs(self)
+        self._solver_owns_springs = owns_springs
         if self.backend in ("elastic_ogc", "coupled_rigid_elastic"):
             elastic_builder.bind_initial_state(self)
         if self.backend == "steel":
@@ -511,6 +513,9 @@ class WillSimEngine:
                 bodies_per_world=int(self.metadata.bodies_per_world),
                 nworld=max(1, int(self.metadata.num_worlds)),
             )
+            self.device_springs_launched = True
+        elif self._solver_owns_springs:
+            # The solver integrates the spring joints itself (rigid block): host forcing must not add them again
             self.device_springs_launched = True
         if hooks.host_forcing is not None:
             hooks.host_forcing(state, self.sim_time, dt_force)

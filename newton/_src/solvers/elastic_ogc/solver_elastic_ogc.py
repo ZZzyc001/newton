@@ -538,6 +538,25 @@ def _get_elastic_kernels():
                 wp.atomic_min(g_out, 0, beta)
 
     @wp.kernel
+    def precond_sanitize_kernel(r: wp.array[wp.vec3], nodal_diag: wp.array[wp.mat33], pinned: wp.array[int],
+                                z: wp.array[wp.vec3]):
+        """Where the MAS / coarse correction is not finite (a degenerate block factorization under extreme
+        contact stiffness), fall back to the nodal (Jacobi) inverse so PCG keeps a usable descent direction."""
+        i = wp.tid()
+        if pinned[i] != 0:
+            z[i] = wp.vec3(0.0)
+            return
+        zi = z[i]
+        if wp.isfinite(zi[0]) and wp.isfinite(zi[1]) and wp.isfinite(zi[2]):
+            return
+        D = nodal_diag[i]
+        d = (D[0, 0] + D[1, 1] + D[2, 2]) / 3.0
+        if d > 0.0 and wp.isfinite(d):
+            z[i] = r[i] / d
+        else:
+            z[i] = wp.vec3(0.0)
+
+    @wp.kernel
     def fold_step_clamp_kernel(dx: wp.array[wp.vec3], safety_r: wp.array[float], pinned: wp.array[int],
                                alpha_v: wp.array[float]):
         """Fold the isotropic safety-bubble clamp into the per-vertex step fraction."""
@@ -1060,13 +1079,19 @@ def _get_elastic_kernels():
         Ap: wp.array[wp.vec3],
         rz_old: wp.array[float],
         pAp: wp.array[float],
+        pcg_it: wp.array[int],
         pcg_active: wp.array[int],
     ):
+        """CG update; negative curvature on the first direction (indefinite tangent under strong compression)
+        returns the preconditioned residual itself, a descent direction the step limits then bound
+        (truncated-Newton convention), instead of a zero step."""
         i = wp.tid()
         if pcg_active[0] == 0:
             return
         denom = pAp[0]
         if denom <= 0.0:
+            if pcg_it[0] == 0:
+                x[i] = x[i] + p[i]
             return
         alpha = rz_old[0] / denom
         x[i] = x[i] + alpha * p[i]
@@ -1211,6 +1236,7 @@ def _get_elastic_kernels():
         "tet_matvec": matvec_tet_kernel,
         "tet_guard": tet_inversion_guard_kernel,
         "fold_clamp": fold_step_clamp_kernel,
+        "precond_sanitize": precond_sanitize_kernel,
         "scale_fraction": scale_step_fraction_kernel,
         "tri_svk_grad": assemble_tri_svk_grad_kernel,
         "tri_svk_mas": assemble_tri_svk_mas_level_kernel,
@@ -2405,9 +2431,13 @@ class SolverElasticOGC(SolverBase):
                                   self.mas.blocks_wp[lv]])
 
     def _apply_precond(self, r_wp: Any, z_wp: Any) -> None:
+        import warp as wp
+
         self.mas.apply(self.pinned_wp, r_wp, z_wp)
         if self._coarse_gpu is not None:
             self._coarse_gpu.apply_add(r_wp, z_wp)
+        wp.launch(self.ek["precond_sanitize"], dim=self.num_verts, device=self.device,
+                  inputs=[r_wp, self._nodal_diag, self.pinned_wp, z_wp])
 
     def _matvec(self, v_in: Any, v_out: Any, c_m: float) -> None:
         """Soft tangent product ``(c_m M + s_f (1 + beta c_v) K(x_a) + H_contact) v`` (pinned rows zeroed)."""
@@ -2490,7 +2520,8 @@ class SolverElasticOGC(SolverBase):
             self._matvec(self._p, self._Ap, 0.0)
             self._dot_into(self._p, self._Ap, self._pAp_buf)
             wp.launch(ek["pcg_alpha"], dim=nv, device=dev,
-                      inputs=[x, self._r, self._p, self._Ap, self._rz_old_buf, self._pAp_buf, self._pcg_active])
+                      inputs=[x, self._r, self._p, self._Ap, self._rz_old_buf, self._pAp_buf, self._pcg_it,
+                              self._pcg_active])
             self._apply_precond(self._r, self._z)
             self._dot_into(self._r, self._z, self._rz_new_buf)
             wp.launch(ek["pcg_beta"], dim=nv, device=dev,

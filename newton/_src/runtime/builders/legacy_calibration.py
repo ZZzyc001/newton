@@ -218,75 +218,67 @@ VBD_SELF_CONTACT_MARGIN_MAX_M = _c("VBD_SELF_CONTACT_MARGIN_MAX_M", 0.004, "newt
 VBD_SELF_CONTACT_MARGIN_FACTOR = _c("VBD_SELF_CONTACT_MARGIN_FACTOR", 2.0, "newton_adapter.py:1657", "3.2", "self-contact margin per gap")
 
 # ---------------------------------------------------------------------------
-# Continuum grid, seals, volume recovery (retire 3.3)
+# Continuum grid, seals, volume recovery (3.3: seal / iteration / volume-recovery constants retired;
+# grid sizing, capacity and guards kept as non-retiring)
 # ---------------------------------------------------------------------------
 
-QUAT_NORM_EPS = _c("QUAT_NORM_EPS", 1.0e-12, "newton_adapter.py:111", "3.3", "degenerate quaternion guard")
-AXIS_NORM_EPS = _c("AXIS_NORM_EPS", 1.0e-9, "willsim_adapter.py:456", "3.3", "degenerate joint axis guard")
-VERTICAL_AXIS_MIN_FRACTION = _c("VERTICAL_AXIS_MIN_FRACTION", 0.90, "willsim_adapter.py:456", "3.3", "|axis_z| / |axis| above which a joint axis counts as vertical")
-VESSEL_MIN_WALL_COUNT = _c("VESSEL_MIN_WALL_COUNT", 4, "willsim_adapter.py:194", "3.3", "minimum box sub-shapes forming a compound vessel")
-VESSEL_WALL_OFFSET_EPS_M = _c("VESSEL_WALL_OFFSET_EPS_M", 1e-6, "willsim_adapter.py:206", "3.3", "wall local-offset sign threshold")
-VESSEL_FLOOR_SLAB_HEIGHT_FRACTION = _c("VESSEL_FLOOR_SLAB_HEIGHT_FRACTION", 0.25, "willsim_adapter.py:240", "3.3", "floor slab height fraction of wall height")
-VESSEL_FLOOR_Z_TOL_M = _c("VESSEL_FLOOR_Z_TOL_M", 0.05, "willsim_adapter.py:240", "3.3", "floor slab top tolerance above the wall bottom")
-VESSEL_BAFFLE_INSIDE_TOL_M = _c("VESSEL_BAFFLE_INSIDE_TOL_M", 1e-4, "willsim_adapter.py:244", "3.3", "interior divider containment tolerance")
-VESSEL_STANDALONE_BAFFLE_XY_TOL_M = _c("VESSEL_STANDALONE_BAFFLE_XY_TOL_M", 0.01, "willsim_adapter.py:277", "3.3", "standalone baffle cavity containment tolerance")
-VESSEL_STANDALONE_BAFFLE_STRICT_TOL_M = _c("VESSEL_STANDALONE_BAFFLE_STRICT_TOL_M", 1e-3, "willsim_adapter.py:281", "3.3", "standalone baffle strict-interior / z-overlap tolerance")
-SEAL_MIN_POSITIVE_GAP_M = _c("SEAL_MIN_POSITIVE_GAP_M", 1.0e-6, "willsim_adapter.py:323", "3.3", "smallest gap/thickness counted as a sub-voxel feature")
-SEAL_CHAMBER_TOL_M = _c("SEAL_CHAMBER_TOL_M", 0.02, "willsim_adapter.py:342", "3.3", "piston-in-chamber containment tolerance")
-SEAL_FLUID_ENCLOSURE_TOL_M = _c("SEAL_FLUID_ENCLOSURE_TOL_M", 0.01, "willsim_adapter.py:371", "3.3", "fluid-inside-vessel lateral/bottom tolerance")
-SEAL_FLUID_ENCLOSURE_TOP_TOL_M = _c("SEAL_FLUID_ENCLOSURE_TOP_TOL_M", 0.05, "willsim_adapter.py:376", "3.3", "fluid-inside-vessel top tolerance")
-SEAL_SUBVOXEL_FRACTION = _c("SEAL_SUBVOXEL_FRACTION", 0.5, "willsim_adapter.py:481", "3.3", "clearance / voxel ratio below which a seal is needed")
-SEAL_PISTON_SIDE_TOL_M = _c("SEAL_PISTON_SIDE_TOL_M", 0.005, "willsim_adapter.py:495", "3.3", "fluid-above/below-piston classification tolerance")
-SEAL_MARGIN_MAX_M = _c("SEAL_MARGIN_MAX_M", 0.001, "willsim_adapter.py:517", "3.3", "analytic seal margin upper bound")
-SEAL_MARGIN_MIN_M = _c("SEAL_MARGIN_MIN_M", 0.0005, "willsim_adapter.py:517", "3.3", "analytic seal margin lower bound")
-SEAL_UNBOUNDED_PISTON_XY_M = _c("SEAL_UNBOUNDED_PISTON_XY_M", 1.0e6, "willsim_adapter.py:549", "3.3", "piston footprint sentinel for static (piston-less) seals")
-SEAL_STATIC_MARGIN_FRACTION = _c("SEAL_STATIC_MARGIN_FRACTION", 0.25, "willsim_adapter.py:557", "3.3", "static seal margin as a fraction of the thinnest feature")
-SEAL_RIGID_GAP_MAX_M = _c("SEAL_RIGID_GAP_MAX_M", 0.0004, "willsim_adapter.py:1300", "3.3", "narrow-phase gap cap in sub-voxel sealed vessels")
-SEAL_RIGID_GAP_FRACTION = _c("SEAL_RIGID_GAP_FRACTION", 0.4, "willsim_adapter.py:1300", "3.3", "narrow-phase gap as a fraction of the sub-voxel clearance")
-INTROSPECT_SPACING_FLOOR_M = _c("INTROSPECT_SPACING_FLOOR_M", 1.0e-4, "willsim_adapter.py:1047", "3.3", "particle spacing floor")
-INTROSPECT_VOXEL_PER_SPACING = _c("INTROSPECT_VOXEL_PER_SPACING", 2.0, "willsim_adapter.py:1048", "3.3", "voxel size per particle spacing before grid sizing")
-INTROSPECT_PARTICLE_VOLUME_FLOOR_M3 = _c("INTROSPECT_PARTICLE_VOLUME_FLOOR_M3", 1.0e-12, "willsim_adapter.py:1053", "3.3", "particle volume floor")
-MPM_LAZY_VDB_HALO_DEFAULT = _c("MPM_LAZY_VDB_HALO_DEFAULT", 2, "willsim_adapter.py:1374", "3.3", "lazy VDB halo without a plan")
-MPM_DOMAIN_MAX_COORD_M = _c("MPM_DOMAIN_MAX_COORD_M", 20.0, "willsim_adapter.py:1375", "3.3", "MPM domain coordinate bound")
-MPM_FIXED_GRID_PADDING_MAX = _c("MPM_FIXED_GRID_PADDING_MAX", 2, "willsim_adapter.py:1387", "3.3", "fixed-grid padding cap [voxels]")
-MPM_SPARSE_GRID_PADDING_MAX = _c("MPM_SPARSE_GRID_PADDING_MAX", 4, "willsim_adapter.py:1389", "3.3", "sparse-grid padding cap [voxels]")
-MPM_LARGE_FSI_PARTICLE_THRESHOLD = _c("MPM_LARGE_FSI_PARTICLE_THRESHOLD", 15_000, "willsim_adapter.py:1644", "3.3", "particle count of the unconstrained large-FSI branch")
-SEAL_VOXEL_SIZE_MAX_M = _c("SEAL_VOXEL_SIZE_MAX_M", 0.013, "willsim_adapter.py:1651", "3.3", "voxel cap in sealed vessels")
-SEAL_MPM_MIN_ITERATIONS = _c("SEAL_MPM_MIN_ITERATIONS", 200, "willsim_adapter.py:1652", "3.3", "pressure iterations floor in sealed vessels")
-SEAL_MPM_TOLERANCE = _c("SEAL_MPM_TOLERANCE", 1.0e-4, "willsim_adapter.py:1653", "3.3", "pressure tolerance cap in sealed vessels")
-SEAL_VOLUME_RECOVERY_TIME_MAX_S = _c("SEAL_VOLUME_RECOVERY_TIME_MAX_S", 0.015, "willsim_adapter.py:1655", "3.3", "volume recovery time cap in sealed vessels")
-SEAL_VOLUME_RECOVERY_TARGET = _c("SEAL_VOLUME_RECOVERY_TARGET", 0.91, "willsim_adapter.py:1657", "3.3", "volume recovery target in sealed vessels (grid-boundary bias compensation)")
-LARGE_FSI_MPM_MAX_ITERATIONS = _c("LARGE_FSI_MPM_MAX_ITERATIONS", 55, "willsim_adapter.py:1661", "3.3", "pressure iterations cap for large unconstrained FSI")
-LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S = _c("LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S", 0.015, "willsim_adapter.py:1663", "3.3", "volume recovery time cap for large unconstrained FSI")
-LARGE_FSI_VOLUME_RECOVERY_TARGET = _c("LARGE_FSI_VOLUME_RECOVERY_TARGET", 0.96, "willsim_adapter.py:1665", "3.3", "volume recovery target for large unconstrained FSI")
-RIGID_MPM_MAX_ITERATIONS = _c("RIGID_MPM_MAX_ITERATIONS", 80, "willsim_adapter.py:1667", "3.3", "pressure iterations cap otherwise")
-MPM_BAFFLE_DEFAULT_SPACING_M = _c("MPM_BAFFLE_DEFAULT_SPACING_M", 0.008, "willsim_adapter.py:2362", "3.3", "spacing hint default for baffle grid alignment")
-MPM_BAFFLE_VOXEL_FLOOR_M = _c("MPM_BAFFLE_VOXEL_FLOOR_M", 0.008, "willsim_adapter.py:2366", "3.3", "voxel floor for baffle grid alignment")
-MPM_BAFFLE_MIN_ITERATIONS = _c("MPM_BAFFLE_MIN_ITERATIONS", 80, "willsim_adapter.py:2368", "3.3", "pressure iterations floor with a static baffle")
-MPM_DEFAULT_PARTICLE_SPACING_M = _c("MPM_DEFAULT_PARTICLE_SPACING_M", 0.005, "newton_adapter.py:1671", "3.3", "particle spacing without continua")
-MPM_PARTICLES_PER_CELL = _c("MPM_PARTICLES_PER_CELL", 2, "newton_adapter.py:1672", "3.3", "particles per cell per axis")
-MPM_VOXEL_MIN_M = _c("MPM_VOXEL_MIN_M", 0.004, "newton_adapter.py:1673", "3.3", "voxel size floor")
-MPM_VOXEL_MAX_M = _c("MPM_VOXEL_MAX_M", 0.02, "newton_adapter.py:1673", "3.3", "voxel size cap")
-MPM_RESOLUTION_SCALE_MIN = _c("MPM_RESOLUTION_SCALE_MIN", 0.25, "newton_adapter.py:1587", "3.3", "resolution request floor")
-MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M = _c("MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M", (0.3, 0.3, 0.25), "newton_adapter.py:1689", "3.3", "open container inner size default (grid sizing)")
-MPM_SPAN_PAD_XY_M = _c("MPM_SPAN_PAD_XY_M", 0.15, "newton_adapter.py:1721", "3.3", "horizontal grid span pad")
-MPM_SPAN_PAD_Z_M = _c("MPM_SPAN_PAD_Z_M", 0.20, "newton_adapter.py:1723", "3.3", "vertical grid span pad")
-MPM_DEFAULT_SPAN_M = _c("MPM_DEFAULT_SPAN_M", 0.4, "newton_adapter.py:1721", "3.3", "grid span without geometry")
-MPM_ACTIVE_CELL_PAD_CELLS = _c("MPM_ACTIVE_CELL_PAD_CELLS", 16.0, "newton_adapter.py:1724", "3.3", "active cell pad per axis [cells]")
-MPM_ACTIVE_CELLS_POW2_MIN = _c("MPM_ACTIVE_CELLS_POW2_MIN", 12, "newton_adapter.py:1725", "3.3", "active cell exponent floor")
-MPM_ACTIVE_CELLS_POW2_MAX = _c("MPM_ACTIVE_CELLS_POW2_MAX", 22, "newton_adapter.py:1725", "3.3", "active cell exponent cap")
-MPM_CELL_COUNT_FLOOR = _c("MPM_CELL_COUNT_FLOOR", 64.0, "newton_adapter.py:1725", "3.3", "cell count floor in log2")
-MPM_FIXED_GRID_ENCLOSURE_TOL_M = _c("MPM_FIXED_GRID_ENCLOSURE_TOL_M", 0.02, "newton_adapter.py:1749", "3.3", "fill-inside-container tolerance")
-MPM_SPAN_EPS_M = _c("MPM_SPAN_EPS_M", 1e-6, "newton_adapter.py:1751", "3.3", "container span guard")
-MPM_FIXED_GRID_FILL_FRACTION = _c("MPM_FIXED_GRID_FILL_FRACTION", 0.70, "newton_adapter.py:1753", "3.3", "fill footprint fraction for a fixed grid")
-MPM_ACTIVE_CELLS_POW2_CAP = _c("MPM_ACTIVE_CELLS_POW2_CAP", 23, "newton_adapter.py:1765", "3.3", "scaled active cell exponent cap")
-MPM_MIN_CELLS_FROM_PARTICLES = _c("MPM_MIN_CELLS_FROM_PARTICLES", 4096, "newton_adapter.py:1771", "3.3", "cell floor from particle overrides")
-MPM_CELLS_PER_PARTICLE_BLOCK = _c("MPM_CELLS_PER_PARTICLE_BLOCK", 4, "newton_adapter.py:1771", "3.3", "cells per ppc^3 particle block")
-MPM_TOLERANCE = _c("MPM_TOLERANCE", 1.0e-3, "newton_adapter.py:1778", "3.3", "pressure tolerance")
-MPM_MAX_ITERATIONS_CAP = _c("MPM_MAX_ITERATIONS_CAP", 250, "newton_adapter.py:1779", "3.3", "pressure iterations cap")
-MPM_MIN_ITERATIONS = _c("MPM_MIN_ITERATIONS", 50, "newton_adapter.py:1779", "3.3", "pressure iterations floor")
-MPM_ITERATIONS_PER_BUDGET_ITER = _c("MPM_ITERATIONS_PER_BUDGET_ITER", 5, "newton_adapter.py:1779", "3.3", "pressure iterations per budget iteration")
-MPM_GRID_PADDING = _c("MPM_GRID_PADDING", 8, "newton_adapter.py:1781", "3.3", "grid padding before fixed/sparse caps")
+_NON_RETIRING_33 = "keep"
+_J_GUARD_33 = "numeric guard against degenerate inputs (no effect on well-posed scenes)"
+_J_DEFAULT_33 = "authoring default or sanitization of an omitted / out-of-range scene input (not solver tuning)"
+_J_CAPACITY_33 = "grid capacity / padding / coordinate-range allocation (memory layout; solutions unchanged when not exceeded)"
+_J_CONVENTION_33 = "MPM sampling convention: two particles per cell per axis (8 per quadratic B-spline cell), which maps the authored particle spacing to the grid"
+_J_ENVELOPE_33 = "grid-resolution envelope of the target hardware (memory floor / coarsest admissible cell); clamps the authored spacing request only"
+_J_LAYOUT_33 = "selection between the fixed and sparse storage of the same grid cells (performance; solutions unchanged)"
+
+
+def _keep(name: str, value: Any, origin: str, note: str, justification: str) -> Any:
+    """Register a non-retiring Stage-3.3 constant (category ``"keep"``; the justification follows the note)."""
+    if name in _REGISTRY:
+        raise ValueError(f"{name}: duplicate legacy constant")
+    _REGISTRY[name] = LegacyConstant(
+        name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=_NON_RETIRING_33, note=f"{note} [keep: {justification}]"
+    )
+    return value
+
+
+SEAL_RESOLUTION_VOXELS = _keep(
+    "SEAL_RESOLUTION_VOXELS",
+    1.0,
+    "willsim_adapter.py:481",
+    "seal resolution r_s [cells]: a feature thinner than r_s * dx needs the analytic seal (replaces the 0.5 sub-voxel fraction)",
+    "sampling bound of the rasterized collider: solids are resolved down to one cell; thinner walls and gaps fall between samples",
+)
+
+QUAT_NORM_EPS = _keep("QUAT_NORM_EPS", 1.0e-12, "newton_adapter.py:111", "degenerate quaternion guard", _J_GUARD_33)
+AXIS_NORM_EPS = _keep("AXIS_NORM_EPS", 1.0e-9, "willsim_adapter.py:456", "degenerate joint axis guard", _J_GUARD_33)
+VERTICAL_AXIS_MIN_FRACTION = _c("VERTICAL_AXIS_MIN_FRACTION", 0.90, "willsim_adapter.py:456", "3.4", "|axis_z| / |axis| above which a joint axis counts as vertical (seal discovery retired it in 3.3; left: Tier C spring and suspended-container spring detection)")
+INTROSPECT_SPACING_FLOOR_M = _keep("INTROSPECT_SPACING_FLOOR_M", 1.0e-4, "willsim_adapter.py:1047", "particle spacing floor", _J_GUARD_33)
+INTROSPECT_VOXEL_PER_SPACING = _keep("INTROSPECT_VOXEL_PER_SPACING", 2.0, "willsim_adapter.py:1048", "voxel size per particle spacing before grid sizing", _J_CONVENTION_33)
+INTROSPECT_PARTICLE_VOLUME_FLOOR_M3 = _keep("INTROSPECT_PARTICLE_VOLUME_FLOOR_M3", 1.0e-12, "willsim_adapter.py:1053", "particle volume floor", _J_GUARD_33)
+MPM_LAZY_VDB_HALO_DEFAULT = _keep("MPM_LAZY_VDB_HALO_DEFAULT", 2, "willsim_adapter.py:1374", "lazy VDB halo without a plan", _J_CAPACITY_33)
+MPM_DOMAIN_MAX_COORD_M = _keep("MPM_DOMAIN_MAX_COORD_M", 20.0, "willsim_adapter.py:1375", "MPM domain coordinate bound", _J_CAPACITY_33)
+MPM_FIXED_GRID_PADDING_MAX = _keep("MPM_FIXED_GRID_PADDING_MAX", 2, "willsim_adapter.py:1387", "fixed-grid padding cap [voxels]", _J_CAPACITY_33)
+MPM_SPARSE_GRID_PADDING_MAX = _keep("MPM_SPARSE_GRID_PADDING_MAX", 4, "willsim_adapter.py:1389", "sparse-grid padding cap [voxels]", _J_CAPACITY_33)
+MPM_DEFAULT_PARTICLE_SPACING_M = _keep("MPM_DEFAULT_PARTICLE_SPACING_M", 0.005, "newton_adapter.py:1671", "particle spacing without continua", _J_DEFAULT_33)
+MPM_PARTICLES_PER_CELL = _keep("MPM_PARTICLES_PER_CELL", 2, "newton_adapter.py:1672", "particles per cell per axis", _J_CONVENTION_33)
+MPM_VOXEL_MIN_M = _keep("MPM_VOXEL_MIN_M", 0.004, "newton_adapter.py:1673", "voxel size floor", _J_ENVELOPE_33)
+MPM_VOXEL_MAX_M = _keep("MPM_VOXEL_MAX_M", 0.02, "newton_adapter.py:1673", "voxel size cap", _J_ENVELOPE_33)
+MPM_RESOLUTION_SCALE_MIN = _keep("MPM_RESOLUTION_SCALE_MIN", 0.25, "newton_adapter.py:1587", "resolution request floor", _J_DEFAULT_33)
+MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M = _keep("MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M", (0.3, 0.3, 0.25), "newton_adapter.py:1689", "open container inner size default (grid sizing)", _J_DEFAULT_33)
+MPM_SPAN_PAD_XY_M = _keep("MPM_SPAN_PAD_XY_M", 0.15, "newton_adapter.py:1721", "horizontal grid span pad", _J_CAPACITY_33)
+MPM_SPAN_PAD_Z_M = _keep("MPM_SPAN_PAD_Z_M", 0.20, "newton_adapter.py:1723", "vertical grid span pad", _J_CAPACITY_33)
+MPM_DEFAULT_SPAN_M = _keep("MPM_DEFAULT_SPAN_M", 0.4, "newton_adapter.py:1721", "grid span without geometry", _J_CAPACITY_33)
+MPM_ACTIVE_CELL_PAD_CELLS = _keep("MPM_ACTIVE_CELL_PAD_CELLS", 16.0, "newton_adapter.py:1724", "active cell pad per axis [cells]", _J_CAPACITY_33)
+MPM_ACTIVE_CELLS_POW2_MIN = _keep("MPM_ACTIVE_CELLS_POW2_MIN", 12, "newton_adapter.py:1725", "active cell exponent floor", _J_CAPACITY_33)
+MPM_ACTIVE_CELLS_POW2_MAX = _keep("MPM_ACTIVE_CELLS_POW2_MAX", 22, "newton_adapter.py:1725", "active cell exponent cap", _J_CAPACITY_33)
+MPM_CELL_COUNT_FLOOR = _keep("MPM_CELL_COUNT_FLOOR", 64.0, "newton_adapter.py:1725", "cell count floor in log2", _J_CAPACITY_33)
+MPM_FIXED_GRID_ENCLOSURE_TOL_M = _keep("MPM_FIXED_GRID_ENCLOSURE_TOL_M", 0.02, "newton_adapter.py:1749", "fill-inside-container tolerance", _J_LAYOUT_33)
+MPM_SPAN_EPS_M = _keep("MPM_SPAN_EPS_M", 1e-6, "newton_adapter.py:1751", "container span guard", _J_GUARD_33)
+MPM_FIXED_GRID_FILL_FRACTION = _keep("MPM_FIXED_GRID_FILL_FRACTION", 0.70, "newton_adapter.py:1753", "fill footprint fraction for a fixed grid", _J_LAYOUT_33)
+MPM_ACTIVE_CELLS_POW2_CAP = _keep("MPM_ACTIVE_CELLS_POW2_CAP", 23, "newton_adapter.py:1765", "scaled active cell exponent cap", _J_CAPACITY_33)
+MPM_MIN_CELLS_FROM_PARTICLES = _keep("MPM_MIN_CELLS_FROM_PARTICLES", 4096, "newton_adapter.py:1771", "cell floor from particle overrides", _J_CAPACITY_33)
+MPM_CELLS_PER_PARTICLE_BLOCK = _keep("MPM_CELLS_PER_PARTICLE_BLOCK", 4, "newton_adapter.py:1771", "cells per ppc^3 particle block", _J_CAPACITY_33)
+MPM_GRID_PADDING = _keep("MPM_GRID_PADDING", 8, "newton_adapter.py:1781", "grid padding before fixed/sparse caps", _J_CAPACITY_33)
 
 # ---------------------------------------------------------------------------
 # Multi-rate / tri-media / legacy proxy route (retire 3.4)

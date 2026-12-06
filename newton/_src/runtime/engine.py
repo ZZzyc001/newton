@@ -116,10 +116,11 @@ def prepare_builder(builder: Any, metadata: ModelMetadata, planned: PlannedScene
         rigid_builder.prepare_steel_builder(builder, metadata, planned.preference)
     elif backend == "coupled_rigid_mpm":
         if bool(planned.plan.discretization.use_analytic_subvoxel_seal):
-            min_gap = seal_builder.estimate_subvoxel_clearance_m(metadata)
+            disc = seal_builder.discover_seal_primitives(metadata, mpm_builder.voxel_size_m(metadata, planned.preference))
+            min_gap = disc.get("piston_clearance")
             if min_gap is not None and min_gap > 0.0:
-                # Keep the narrow-phase gap below the sub-voxel clearance (no speculative wall-to-piston contacts)
-                tight_gap = float(min(LC.SEAL_RIGID_GAP_MAX_M, LC.SEAL_RIGID_GAP_FRACTION * min_gap))
+                # Half the piston clearance: no speculative wall-to-piston contact across the bore gap
+                tight_gap = 0.5 * float(min_gap)
                 if hasattr(builder, "rigid_gap"):
                     builder.rigid_gap = tight_gap
                 if hasattr(builder, "shape_gap") and isinstance(builder.shape_gap, list):

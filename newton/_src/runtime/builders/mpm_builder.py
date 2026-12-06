@@ -3,23 +3,32 @@
 
 """MPMAssembler: ``SolverImplicitMPM`` configuration (grid, capacity, conditioning) and MPM post-step projection.
 
-``voxel_size_m`` and ``mpm_recipe`` are pure Python and reproduce the Phase-0 grid sizing formulas;
-``make_config``, ``instantiate_implicit_mpm`` and ``project_outside`` import Warp / Newton lazily.
+``voxel_size_m`` and ``mpm_recipe`` are pure Python: grid sizing follows the Phase-0 formulas; the pressure
+tolerance and iteration cap are derived from ``UserPreference.conservation_tol``, the impedance ratio and the
+Krylov bound of the grid Poisson operator (``pressure_iteration_budget``). ``make_config``,
+``instantiate_implicit_mpm``, ``rest_packing_fraction`` and ``project_outside`` import Warp / Newton lazily.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 
 from . import legacy_calibration as LC
 from . import routing, seal_builder
 
 __all__ = [
+    "apply_volume_recovery",
+    "fluid_reference_scales",
     "instantiate_implicit_mpm",
     "make_config",
     "mpm_recipe",
+    "pressure_iteration_budget",
     "project_outside",
+    "refined_voxel_size_m",
+    "rest_packing_fraction",
     "voxel_size_m",
 ]
 
@@ -53,10 +62,80 @@ def voxel_size_m(md: Any, pref: Any) -> float:
     return max(LC.MPM_VOXEL_MIN_M, min(LC.MPM_VOXEL_MAX_M, (min_spacing * LC.MPM_PARTICLES_PER_CELL) / res_scale))
 
 
-def mpm_recipe(md: Any, pref: Any, volume_recovery_time_s: Optional[float]) -> Dict[str, Any]:
-    """Grid type, active-cell capacity, iteration budget and volume recovery for ``SolverImplicitMPM``."""
-    max_iters = max(1, int(pref.max_iters))
-    dx = voxel_size_m(md, pref)
+def fluid_reference_scales(md: Any, dx: float) -> Tuple[float, float]:
+    """Fluid domain length ``L_f`` [m] and reference speed ``v_ref`` [m/s].
+
+    ``L_f`` is the largest extent of the fluid seeding boxes and the cavities enclosing them (the region the
+    pressure Poisson problem may span); ``v_ref = max(sqrt(2 g H_f), authored body speeds)`` with ``H_f`` the
+    fluid seeding height (free-fall speed of the column).
+    """
+    boxes = [b for fl in md.fluids for b in fl.seeding_boxes()]
+    if not boxes:
+        return float(dx), 0.0
+    lo = np.min(np.array([b[0] for b in boxes], dtype=np.float64), axis=0)
+    hi = np.max(np.array([b[1] for b in boxes], dtype=np.float64), axis=0)
+    h_f = float(hi[2] - lo[2])
+    for c_lo, c_hi in seal_builder.fluid_cavity_bounds(md, dx):
+        lo = np.minimum(lo, c_lo)
+        hi = np.maximum(hi, c_hi)
+    speeds = [math.sqrt(sum(float(v) * float(v) for v in p.vel[:3])) for p in md.primitives if not p.is_static or p.is_kinematic]
+    v_ref = max([math.sqrt(2.0 * md.gravity_magnitude * max(h_f, 0.0))] + speeds)
+    return float(np.max(hi - lo)), float(v_ref)
+
+
+def pressure_iteration_budget(
+    md: Any, pref: Any, dx: float, dt_mpm: float, *, desc: Any = None, plan: Any = None
+) -> Dict[str, Any]:
+    """Pressure tolerance and iteration cap of the implicit MPM solve.
+
+    ``tol_p = conservation_tol / max(1, Z)`` keeps the interface momentum residual of an impedance ratio ``Z``
+    within the conservation tolerance. The cap is the Krylov bound ``k = ceil(0.5 sqrt(kappa) ln(2 r0 / tol_p))``
+    times ``iteration_scale``, with ``sqrt(kappa) = 2 n / pi`` (colored Gauss-Seidel) or ``n / pi`` (two-level
+    coarse-voxel preconditioner) for ``n = L_f / dx`` cells and the initial residual ``r0 = min(1, v_ref dt / dx)``
+    (cell CFL number); the device convergence check still stops earlier.
+    """
+    z_ratio = float(getattr(desc, "impedance_ratio_Z", 0.0) or 0.0)
+    tol_p = float(pref.conservation_tol) / max(1.0, z_ratio)
+    l_f, v_ref = fluid_reference_scales(md, dx)
+    n_cells = max(1.0, l_f / float(dx))
+    solver = str(getattr(getattr(plan, "preconditioner", None), "mpm_solver", "colored_gs"))
+    sqrt_kappa = (n_cells if solver == "coarse_voxel_vcycle_pcg" else 2.0 * n_cells) / math.pi
+    r0 = min(1.0, v_ref * float(dt_mpm) / float(dx))
+    k = math.ceil(0.5 * sqrt_kappa * math.log(max(1.0, 2.0 * r0 / tol_p)))
+    k = max(1, int(math.ceil(k * max(1.0, float(pref.iteration_scale)))))
+    return {"tolerance": float(tol_p), "max_iterations": k, "n_cells": n_cells, "r0": r0, "v_ref": v_ref}
+
+
+def refined_voxel_size_m(md: Any, dx: float, disc: Dict[str, Any], *, piston_coupling: bool) -> float:
+    """Grid refinement for sealed scenes.
+
+    A static thin wall needs cells no larger than a particle diameter ``s`` per seal radius (``dx <= s / r_s``) so
+    that the two sides do not share pressure nodes; a dynamic piston needs ``2 r_s + 2`` cells across the
+    narrowest passage ``w_min`` between a wall edge and a closed face (a seal band on each side plus two
+    pressure cells) to carry the displaced flow.
+    """
+    r_s = float(LC.SEAL_RESOLUTION_VOXELS)
+    out = float(dx)
+    if disc.get("thin_static_slab") and md.fluids:
+        out = min(out, min(float(fl.particle_spacing_m) for fl in md.fluids) / r_s)
+    w_min = disc.get("narrowest_passage")
+    if piston_coupling and w_min is not None and w_min > 0.0:
+        out = min(out, float(w_min) / (2.0 * r_s + 2.0))
+    return out
+
+
+def mpm_recipe(
+    md: Any,
+    pref: Any,
+    volume_recovery_time_s: Optional[float],
+    *,
+    desc: Any = None,
+    plan: Any = None,
+    mpm_stride: int = 1,
+    voxel_size_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Grid type, active-cell capacity, pressure budget and volume recovery for ``SolverImplicitMPM``."""
+    dx = float(voxel_size_override) if voxel_size_override is not None else voxel_size_m(md, pref)
     co = pref.capacity_override or {}
     cap_scale = max(1.0, float(pref.capacity_scale))
     cap_max_particles = max(1, int(co["max_particles"])) if co.get("max_particles") is not None else None
@@ -157,11 +236,14 @@ def mpm_recipe(md: Any, pref: Any, volume_recovery_time_s: Optional[float]) -> D
         pow2_p = min(LC.MPM_ACTIVE_CELLS_POW2_CAP, int(math.ceil(math.log2(max(LC.MPM_CELL_COUNT_FLOOR, float(min_cells_from_p))))))
         eff_active_cells = max(eff_active_cells, 1 << pow2_p)
 
+    budget = pressure_iteration_budget(
+        md, pref, dx, float(pref.substep_dt_s) * max(1, int(mpm_stride)), desc=desc, plan=plan
+    )
     return {
         "voxel_size": dx,
         "ppc": LC.MPM_PARTICLES_PER_CELL,
-        "tolerance": LC.MPM_TOLERANCE,
-        "max_iterations": min(LC.MPM_MAX_ITERATIONS_CAP, max(LC.MPM_MIN_ITERATIONS, max_iters * LC.MPM_ITERATIONS_PER_BUDGET_ITER)),
+        "tolerance": budget["tolerance"],
+        "max_iterations": budget["max_iterations"],
         "grid_type": grid_type,
         "grid_padding": LC.MPM_GRID_PADDING,
         "max_active_cell_count": int(eff_active_cells),
@@ -192,6 +274,8 @@ def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
             extra["volume_recovery_time_missing_in_venv"] = True
     else:
         extra["volume_recovery_time_applied"] = None
+    extra["mpm_pressure_tolerance"] = float(mc.tolerance)
+    extra["mpm_max_iterations"] = int(mc.max_iterations)
 
     mc.lazy_vdb_cache = True
     mc.lazy_vdb_halo = int(plan.buffers.lazy_vdb_halo) if plan is not None else LC.MPM_LAZY_VDB_HALO_DEFAULT
@@ -213,37 +297,75 @@ def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
     return mc
 
 
+def rest_packing_fraction(model: Any, md: Any) -> float:
+    """Rest packing fraction ``phi_ref = sum (2 r)^3 / sum m / rho`` of the fluid particles of ``model``.
+
+    Particle volumes are ``(2 r)^3`` in the MPM model while the fluid occupies ``m / rho``; lattice-consistent seeding
+    gives exactly one. Falls back to one when the particle ranges are unknown.
+    """
+    radius = getattr(model, "particle_radius", None)
+    mass = getattr(model, "particle_mass", None)
+    if radius is None or mass is None:
+        return 1.0
+    r_np = np.asarray(radius.numpy() if hasattr(radius, "numpy") else radius, dtype=np.float64).reshape(-1)
+    m_np = np.asarray(mass.numpy() if hasattr(mass, "numpy") else mass, dtype=np.float64).reshape(-1)
+    vol = 0.0
+    occupied = 0.0
+    for fl in md.fluids:
+        s, e = int(fl.particle_range[0]), int(fl.particle_range[1])
+        if e <= s or e > len(m_np) or float(fl.density_kg_m3) <= 0.0:
+            continue
+        rr = r_np[s:e] if len(r_np) >= e else np.full(e - s, float(r_np[0]))
+        vol += float(np.sum((2.0 * rr) ** 3))
+        occupied += float(np.sum(m_np[s:e])) / float(fl.density_kg_m3)
+    return vol / occupied if (vol > 0.0 and occupied > 0.0) else 1.0
+
+
+def apply_volume_recovery(engine: Any, mc: Any) -> None:
+    """Volume recovery towards the rest packing fraction with the boundary-biased cells masked out."""
+    if getattr(mc, "volume_recovery_time", None) is None:
+        return
+    phi_ref = rest_packing_fraction(engine.model, engine.metadata)
+    if hasattr(mc, "volume_recovery_target"):
+        mc.volume_recovery_target = float(phi_ref)
+    if hasattr(mc, "volume_recovery_boundary_mask"):
+        mc.volume_recovery_boundary_mask = True
+    engine.extra["volume_recovery_target"] = float(phi_ref)
+
+
+def attach_seal(engine: Any, solver: Any, disc: Optional[Dict[str, Any]]) -> None:
+    """Attach the discovered seal to an implicit MPM solver and record it in the diagnostics."""
+    if disc is None or not disc.get("prims") or not hasattr(solver, "set_analytic_seal"):
+        return
+    cfg = seal_builder.instantiate_oriented_seal(solver, disc, engine.metadata)
+    extra = engine.extra
+    extra["analytic_seal_active"] = True
+    extra["analytic_seal_kernel"] = "axis_aligned" if cfg.legacy is not None else "oriented"
+    extra["analytic_seal_primitives"] = [str(p["kind"]) for p in disc["prims"]]
+    extra["analytic_seal_min_feature_m"] = disc.get("min_feature")
+    extra["analytic_seal_reaction_slots"] = int(cfg.n_slots)
+
+
 def instantiate_implicit_mpm(engine: Any) -> Any:
     """Standalone ``SolverImplicitMPM`` (+ analytic sub-voxel seal when the plan requests it)."""
     import newton  # noqa: PLC0415
 
     m = engine.model
     md = engine.metadata
-    recipe = mpm_recipe(md, engine.preference, engine.volume_recovery_time_s)
+    pref = engine.preference
+    dx = voxel_size_m(md, pref)
+    disc = None
+    if bool(engine.plan.discretization.use_analytic_subvoxel_seal):
+        disc = seal_builder.discover_seal_primitives(md, dx)
+        dx = refined_voxel_size_m(md, dx, disc, piston_coupling=False)
+    recipe = mpm_recipe(
+        md, pref, engine.volume_recovery_time_s, desc=engine.descriptor, plan=engine.plan, voxel_size_override=dx
+    )
     engine.mpm_recipe = recipe
-    if not bool(engine.plan.discretization.use_analytic_subvoxel_seal):
-        mc = make_config(engine, recipe)
-        return newton.solvers.SolverImplicitMPM(m, config=mc), None
-
-    seal_kw = seal_builder.analytic_seal_kwargs(md, float(recipe["voxel_size"]))
-    has_baffle = bool(seal_kw is not None and seal_kw["baffle_max"][0] > seal_kw["baffle_min"][0])
     mc = make_config(engine, recipe)
-    if has_baffle and not md.kinematic_bodies and seal_kw is not None:
-        # Static interior baffle: align grid resolution to particle spacing while the analytic seal keeps zero leak.
-        p_spacing = min(
-            (float(fl.params.get("spacing_param_m", LC.MPM_BAFFLE_DEFAULT_SPACING_M)) for fl in md.fluids),
-            default=LC.MPM_BAFFLE_DEFAULT_SPACING_M,
-        )
-        target_vs = max(p_spacing, LC.MPM_BAFFLE_VOXEL_FLOOR_M)
-        mc.voxel_size = min(float(mc.voxel_size), target_vs)
-        mc.max_iterations = max(int(mc.max_iterations), LC.MPM_BAFFLE_MIN_ITERATIONS)
+    apply_volume_recovery(engine, mc)
     solver = newton.solvers.SolverImplicitMPM(m, config=mc)
-    if seal_kw is not None and hasattr(solver, "set_analytic_seal"):
-        seal_builder.instantiate_seal(solver, seal_kw)
-        engine.extra["analytic_seal_active"] = True
-        engine.extra["analytic_seal_side"] = str(seal_kw["piston_side"])
-        engine.extra["analytic_seal_bottom"] = bool(seal_kw["seal_bottom"])
-        engine.extra["analytic_seal_has_baffle"] = has_baffle
+    attach_seal(engine, solver, disc)
     return solver, None
 
 
@@ -258,10 +380,6 @@ def project_outside(engine: Any, dt: float) -> None:
         return
     backend = engine.backend
     if backend == "implicit_mpm":
-        if getattr(engine.solver, "_analytic_seal", None) is not None and not engine.metadata.kinematic_bodies:
-            extra["mpm_project_outside_active"] = False
-            extra["mpm_project_outside_bypassed_for_analytic_seal"] = True
-            return
         mpm_solver = engine.solver
     elif backend == "coupled_cloth_mpm":
         solver_fn = getattr(engine.solver, "solver", None)

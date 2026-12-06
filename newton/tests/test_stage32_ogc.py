@@ -859,6 +859,14 @@ class TestBarrierEntryAndTangents(unittest.TestCase):
         f = OC.eval_ogc_cubic_barrier_cpu(d_hat * (1.0 - s_e), d_hat, k)
         self.assertAlmostEqual(abs(f[1]) if isinstance(f, tuple) else 0.0, 9.81 * 0.5, delta=1e-6 * 9.81 * 0.5)
 
+    def test_hex_corner_edges_are_right_handed(self):
+        v, hx = H8.build_hex_box_cpu(2, 2, 2, 0.2, 0.3, 0.1)
+        for e in hx:
+            for c, (a1, a2, a3) in enumerate(H8.HEX_CORNER_EDGES):
+                o = v[e[c]].astype(np.float64)
+                M_ = np.stack([v[e[a1]] - o, v[e[a2]] - o, v[e[a3]] - o], axis=1)
+                self.assertGreater(np.linalg.det(M_), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

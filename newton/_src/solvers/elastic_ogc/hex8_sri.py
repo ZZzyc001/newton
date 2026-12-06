@@ -56,6 +56,11 @@ def build_hex_box_cpu(
     return verts, np.asarray(hexes, dtype=np.int32)
 
 
+#: Neighbours of each hex corner along its three edges (local xi, eta, zeta directions), ordered so every corner edge
+#: triple is right-handed for the node ordering of :func:`build_hex_box_cpu` (mirrored by the device guard).
+HEX_CORNER_EDGES = ((1, 3, 4), (2, 0, 5), (3, 1, 6), (0, 2, 7), (7, 5, 0), (4, 6, 1), (5, 7, 2), (6, 4, 3))
+
+
 def edges_from_hexes(hexes: np.ndarray) -> np.ndarray:
     """Extract undirected edges from a ``(N_hex, 8)`` int32 array."""
     h = np.asarray(hexes, dtype=np.int32).reshape(-1, 8)
@@ -730,6 +735,34 @@ def get_hex8_sri_kernels():
             for col in range(3):
                 wp.atomic_add(level_blocks, base + (sa * 3 + r) * block_dim + (sb * 3 + col), Hab[r, col])
 
+    @wp.func
+    def _hex_corner_nb(c: int) -> wp.vec3i:
+        """Neighbours of hex corner ``c`` along its three edges (device copy of ``HEX_CORNER_EDGES``): right-handed
+        for the standard trilinear node ordering of :func:`build_hex_box_cpu`."""
+        if c == 0:
+            return wp.vec3i(1, 3, 4)
+        if c == 1:
+            return wp.vec3i(2, 0, 5)
+        if c == 2:
+            return wp.vec3i(3, 1, 6)
+        if c == 3:
+            return wp.vec3i(0, 2, 7)
+        if c == 4:
+            return wp.vec3i(7, 5, 0)
+        if c == 5:
+            return wp.vec3i(4, 6, 1)
+        if c == 6:
+            return wp.vec3i(5, 7, 2)
+        return wp.vec3i(6, 4, 3)
+
+    @wp.func
+    def _edge_mat(p: wp.array[wp.vec3], hexes: wp.array2d[int], e: int, c: int, nb: wp.vec3i) -> wp.mat33:
+        o = p[hexes[e, c]]
+        d1 = p[hexes[e, nb[0]]] - o
+        d2 = p[hexes[e, nb[1]]] - o
+        d3 = p[hexes[e, nb[2]]] - o
+        return wp.mat33(d1[0], d2[0], d3[0], d1[1], d2[1], d3[1], d1[2], d2[2], d3[2])
+
     @wp.kernel
     def hex8_inversion_guard_kernel(
         x: wp.array[wp.vec3],
@@ -743,8 +776,11 @@ def get_hex8_sri_kernels():
         beta_out: wp.array[float],
         g_out: wp.array[float],
     ):
-        """Per-element fraction of the actual (per-vertex limited) step ``alpha_a dx_a`` keeping
-        ``det F_c(x + beta s) >= s det F_c(x)``: min into the vertices (``mode 0``) or one global fraction."""
+        """Per-element fraction of the actual (per-vertex limited) step ``alpha_a dx_a`` keeping the Jacobian
+        determinant above ``s`` times its current value at the center and at all 8 corners: min into the vertices
+        (``mode 0``) or one global fraction. The trilinear Jacobian is not constant: the center alone misses the
+        corner (hourglass-type) folds an impact drives, through which interior nodes then cross the boundary.
+        Corner Jacobians are edge-triple matrices (oriented by their rest sign; the scale cancels in the fraction)."""
         e = wp.tid()
         F = wp.identity(n=3, dtype=float)
         G = wp.mat33(0.0)
@@ -754,6 +790,18 @@ def get_hex8_sri_kernels():
             F = F + wp.outer(x[va] - x0[va], b)
             G = G + wp.outer(alpha_in[va] * dx[va], b)
         beta = inversion_step_fraction_func(F, G, s_det)
+        for c in range(8):
+            nb = _hex_corner_nb(c)
+            sgn = float(1.0)
+            if wp.determinant(_edge_mat(x0, hexes, e, c, nb)) < 0.0:
+                sgn = -1.0
+            Ec = sgn * _edge_mat(x, hexes, e, c, nb)
+            s0 = alpha_in[hexes[e, c]] * dx[hexes[e, c]]
+            g1 = alpha_in[hexes[e, nb[0]]] * dx[hexes[e, nb[0]]] - s0
+            g2 = alpha_in[hexes[e, nb[1]]] * dx[hexes[e, nb[1]]] - s0
+            g3 = alpha_in[hexes[e, nb[2]]] * dx[hexes[e, nb[2]]] - s0
+            Gc = sgn * wp.mat33(g1[0], g2[0], g3[0], g1[1], g2[1], g3[1], g1[2], g2[2], g3[2])
+            beta = wp.min(beta, inversion_step_fraction_func(Ec, Gc, s_det))
         if beta < 1.0:
             if mode == 0:
                 for a in range(8):

@@ -84,22 +84,27 @@ def fluid_reference_scales(md: Any, dx: float) -> Tuple[float, float]:
 
 
 def pressure_iteration_budget(
-    md: Any, pref: Any, dx: float, dt_mpm: float, *, desc: Any = None, plan: Any = None
+    md: Any, pref: Any, dx: float, dt_mpm: float, *, desc: Any = None, plan: Any = None, confined_piston: bool = False
 ) -> Dict[str, Any]:
     """Pressure tolerance and iteration cap of the implicit MPM solve.
 
     ``tol_p = conservation_tol / max(1, Z)`` keeps the interface momentum residual of an impedance ratio ``Z``
     within the conservation tolerance. The cap is the Krylov bound ``k = ceil(0.5 sqrt(kappa) ln(2 r0 / tol_p))``
-    times ``iteration_scale``, with ``sqrt(kappa) = 2 n / pi`` (colored Gauss-Seidel) or ``n / pi`` (two-level
-    coarse-voxel preconditioner) for ``n = L_f / dx`` cells and the initial residual ``r0 = min(1, v_ref dt / dx)``
-    (cell CFL number); the device convergence check still stops earlier.
+    times ``iteration_scale``, with ``sqrt(kappa) = 2 n / pi`` of the grid Poisson operator over ``n = L_f / dx``
+    cells and the initial residual ``r0 = min(1, v_ref dt / dx)`` (cell CFL number); the device convergence check
+    still stops earlier. The two-level coarse-voxel correction preconditions only the Krylov stages of the rheology
+    solve, so the Gauss-Seidel bound is kept for every preconditioner. A dynamic piston closing a confined
+    column adds its rigid mode to the pressure operator with the added-mass weight ``Z``, which scales the
+    condition number by ``1 + Z`` (``confined_piston``).
     """
     z_ratio = float(getattr(desc, "impedance_ratio_Z", 0.0) or 0.0)
     tol_p = float(pref.conservation_tol) / max(1.0, z_ratio)
+    del plan  # the bound does not depend on the preconditioner (see above)
     l_f, v_ref = fluid_reference_scales(md, dx)
     n_cells = max(1.0, l_f / float(dx))
-    solver = str(getattr(getattr(plan, "preconditioner", None), "mpm_solver", "colored_gs"))
-    sqrt_kappa = (n_cells if solver == "coarse_voxel_vcycle_pcg" else 2.0 * n_cells) / math.pi
+    sqrt_kappa = 2.0 * n_cells / math.pi
+    if confined_piston:
+        sqrt_kappa *= math.sqrt(1.0 + z_ratio)
     r0 = min(1.0, v_ref * float(dt_mpm) / float(dx))
     k = math.ceil(0.5 * sqrt_kappa * math.log(max(1.0, 2.0 * r0 / tol_p)))
     k = max(1, int(math.ceil(k * max(1.0, float(pref.iteration_scale)))))
@@ -133,6 +138,7 @@ def mpm_recipe(
     plan: Any = None,
     mpm_stride: int = 1,
     voxel_size_override: Optional[float] = None,
+    confined_piston: bool = False,
 ) -> Dict[str, Any]:
     """Grid type, active-cell capacity, pressure budget and volume recovery for ``SolverImplicitMPM``."""
     dx = float(voxel_size_override) if voxel_size_override is not None else voxel_size_m(md, pref)
@@ -237,7 +243,8 @@ def mpm_recipe(
         eff_active_cells = max(eff_active_cells, 1 << pow2_p)
 
     budget = pressure_iteration_budget(
-        md, pref, dx, float(pref.substep_dt_s) * max(1, int(mpm_stride)), desc=desc, plan=plan
+        md, pref, dx, float(pref.substep_dt_s) * max(1, int(mpm_stride)), desc=desc, plan=plan,
+        confined_piston=confined_piston,
     )
     return {
         "voxel_size": dx,
@@ -380,6 +387,12 @@ def project_outside(engine: Any, dt: float) -> None:
         return
     backend = engine.backend
     if backend == "implicit_mpm":
+        if getattr(engine.solver, "_analytic_seal", None) is not None and not engine.metadata.kinematic_bodies:
+            # Static seals already keep particles out of every sub-voxel solid; the rasterized projection would
+            # move them across walls thinner than a cell
+            extra["mpm_project_outside_active"] = False
+            extra["mpm_project_outside_bypassed_for_analytic_seal"] = True
+            return
         mpm_solver = engine.solver
     elif backend == "coupled_cloth_mpm":
         solver_fn = getattr(engine.solver, "solver", None)

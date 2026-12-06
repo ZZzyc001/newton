@@ -230,7 +230,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         dx = mpm_builder.refined_voxel_size_m(md, dx, disc, piston_coupling=rr["piston"])
     recipe = mpm_builder.mpm_recipe(
         md, pref, engine.volume_recovery_time_s, desc=desc, plan=engine.plan,
-        mpm_stride=rr["coupling"]["mpm_stride"], voxel_size_override=dx,
+        mpm_stride=rr["coupling"]["mpm_stride"], voxel_size_override=dx, confined_piston=rr["piston"],
     )
     engine.mpm_recipe = recipe
     mc = mpm_builder.make_config(engine, recipe)

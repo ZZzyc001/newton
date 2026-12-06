@@ -466,7 +466,9 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
         r0 = min(1.0, v_ref * dt / 0.02)
         n = 0.2 / 0.02
         self.assertEqual(gs["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.log(2.0 * r0 / gs["tolerance"])))
-        self.assertEqual(cv["max_iterations"], math.ceil(0.5 * (n / math.pi) * math.log(2.0 * r0 / cv["tolerance"])))
+        self.assertEqual(cv["max_iterations"], gs["max_iterations"])  # GS bound kept for the two-level preconditioner
+        piston = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc, confined_piston=True)
+        self.assertEqual(piston["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.sqrt(21.0) * math.log(2.0 * r0 / gs["tolerance"])))
         scaled = MB.pressure_iteration_budget(tank, dataclasses.replace(pref, iteration_scale=2.0), 0.02, dt, desc=desc)
         self.assertEqual(scaled["max_iterations"], 2 * gs["max_iterations"])
         # Non-piston FSI stride bounded by the cell CFL stride floor(dx / (v_ref dt))

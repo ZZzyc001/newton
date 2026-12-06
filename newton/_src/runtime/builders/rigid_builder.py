@@ -3,9 +3,17 @@
 
 """RigidAssembler: ``SolverSteel`` + ``CollisionPipeline`` (with an internal ``SolverMuJoCo`` fallback).
 
-Recipes (``*_recipe``, ``rigid_cfl_substeps``, ``rigid_contact_gap_m``) are pure Python. The
-``instantiate_*`` functions, the explicit spring kernel, contact extraction and observable polling import
-Warp / Newton lazily. All numeric conditioning constants live in :mod:`legacy_calibration`.
+Recipes are pure Python; the rigid conditioning derivations live in :mod:`rigid_conditioning`. Each rigid
+generalisation feature is one recipe function, so a front-end can A/B a feature by replacing that single function:
+
+- :func:`joint_limit_restitution_recipe`: joint-limit rebound (opt-in ``SolverSteel`` limit restitution);
+- :func:`row_budget_recipe`: constraint rows, shared-memory row cap and edge colours;
+- :func:`pgs_budget_recipe`: PGS iterations, contact warm start and Nesterov momentum;
+- :func:`world_pruning_recipe`: world / island pruning thresholds;
+- :func:`cfl_recipe`: dynamic CFL sub-cycling bound and contact gap.
+
+The ``instantiate_*`` functions, the explicit spring kernel, contact extraction and observable polling import
+Warp / Newton lazily. Remaining numeric policy constants live in :mod:`legacy_calibration`.
 """
 
 from __future__ import annotations
@@ -14,85 +22,138 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import legacy_calibration as LC
+from . import rigid_conditioning as RC
 
 __all__ = [
+    "CFL_READBACK_LAG_FRAMES",
+    "build_steel_pipeline_and_solver",
+    "build_steel_solver",
+    "cfl_recipe",
     "configure_mujoco_guards",
+    "contact_gap_m",
     "contact_growth_target",
+    "initial_any_slow",
     "instantiate_mujoco",
     "instantiate_steel",
+    "joint_limit_restitution_recipe",
     "launch_device_springs",
+    "model_dynamic_pieces",
     "mujoco_extract_contacts",
     "mujoco_poll",
     "mujoco_recipe",
     "pack_device_springs",
+    "pgs_budget_recipe",
+    "populate_joint_limit_restitution",
     "prepare_steel_builder",
-    "resized_free_body_constraint_max",
-    "rigid_cfl_substeps",
-    "rigid_contact_gap_m",
+    "grown_free_body_constraint_max",
+    "row_budget_recipe",
     "steel_extract_contacts",
     "steel_poll",
     "steel_recipe",
+    "steel_row_demand",
+    "steel_shared_memory_budget",
+    "world_pruning_recipe",
 ]
 
+# The engine reads each frame's CFL summary one frame late (pinned-host copy + event of the previous frame).
+CFL_READBACK_LAG_FRAMES = 1
+
 
 # ---------------------------------------------------------------------------
-# Pure recipes
+# Pure recipes (one per rigid generalisation feature)
 # ---------------------------------------------------------------------------
 
 
-def rigid_cfl_substeps(md: Any, dt: float) -> int:
-    """Internal CFL sub-substep factor for ballistic impacts against thin obstacles (``1`` = none).
+def cfl_recipe(md: Any, pref: Any) -> Dict[str, Any]:
+    """Dynamic CFL bound and contact gap (:func:`rigid_conditioning.cfl_bound` with the engine's readback lag)."""
+    return RC.cfl_bound(md, pref, lag_frames=CFL_READBACK_LAG_FRAMES)
 
-    When an initial dynamic body velocity displaces a body by more than a fraction of its smallest
-    half-extent within one substep, subdivides ``dt`` so the per-sub-substep sweep stays below a
-    bounded fraction of that half-extent.
+
+def contact_gap_m(md: Any, pref: Any) -> float:
+    """Narrow-phase contact gap [m]: free-fall sink of one substep plus the scene's float32 position resolution."""
+    return float(cfl_recipe(md, pref)["gap_m"])
+
+
+def joint_limit_restitution_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
+    """Limit restitution of limited joints with a positive coefficient (``None`` when no limit rebounds)."""
+    restitutive = [j for j in md.joints if j.limits is not None and float(j.restitution) > 0.0]
+    if not restitutive:
+        return None
+    return {
+        "velocity_threshold": RC.joint_limit_restitution_threshold(md, float(pref.substep_dt_s)),
+        "dofs": [(int(j.dof_index), min(1.0, float(j.restitution))) for j in restitutive if int(j.dof_index) >= 0],
+    }
+
+
+def row_budget_recipe(
+    md: Any,
+    desc: Any,
+    plan: Any,
+    pref: Any,
+    *,
+    rows_cap: Optional[int],
+    has_limits: bool,
+    has_jfric: bool,
+    pieces: Optional[Tuple[int, int]] = None,
+    mesh_pair_contacts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Contact capacity, free-body / articulation rows per world and edge colours.
+
+    Free-body rows are the scene's physical need, 3 rows per contact of ``p (z / 2)`` contacts per dynamic collision
+    piece plus a static support manifold (:func:`rigid_conditioning.free_body_rows_needed`). A capacity request
+    (``max_contacts``) sizes the global contact buffer only, never the per-world rows or the sweep's shared memory;
+    a world that needs more rows than estimated grows them through the dynamic resize path. Articulation rows are
+    exact per limited / friction DOF and link contact. Edge colours follow Shannon's bound on the expected contact
+    degree.
+
+    Args:
+        pieces: ``(convex, mesh)`` dynamic collision shapes of one world (default: from the metadata).
+        mesh_pair_contacts: Contacts a pair with a mesh keeps after the narrow phase's reduction (default: a face
+            manifold).
     """
-    if dt <= 0.0 or int(md.num_worlds) > 1:
-        return 1
-    dyn = [p for p in md.primitives if not p.is_static]
-    if not dyn:
-        return 1
-    v_max = 0.0
-    min_r = LC.CFL_MIN_RADIUS_SENTINEL_M
-    for p in dyn:
-        v = p.vel or (0.0, 0.0, 0.0)
-        spd = math.sqrt(float(v[0]) ** 2 + float(v[1]) ** 2 + float(v[2]) ** 2)
-        if spd > v_max:
-            v_max = spd
-        ext = p.char_extents()
-        r_char = 0.5 * min(float(ext[0]), float(ext[1]), float(ext[2]))
-        if r_char > LC.CFL_MIN_RADIUS_EPS_M and r_char < min_r:
-            min_r = r_char
-    if v_max <= LC.CFL_MIN_SPEED_M_S or min_r >= LC.CFL_RADIUS_UNSET_THRESHOLD_M:
-        return 1
-    disp = v_max * float(dt)
-    if disp <= LC.CFL_TRIGGER_DISP_FRACTION * min_r:
-        return 1
-    target_disp = min(LC.CFL_TARGET_DISP_FRACTION * min_r, LC.CFL_TARGET_DISP_MAX_M)
-    return max(2, min(LC.CFL_MAX_SUBSTEPS, int(math.ceil(disp / max(target_disp, LC.CFL_TARGET_DISP_FLOOR_M)))))
+    degree = int(desc.expected_max_contact_degree)
+    convex, mesh = pieces if pieces is not None else RC.dynamic_shape_pieces(md)
+    mesh_cap = int(mesh_pair_contacts) if mesh_pair_contacts is not None else RC.FACE_MANIFOLD_POINTS
+    fb_max = RC.free_body_rows_needed(int(convex), degree, mesh_pieces=int(mesh), mesh_pair_contacts=mesh_cap)
+    cap_ov = pref.capacity_override or {}
+    capacity_override_initial: Optional[int] = None
+    governor_cap: Optional[int] = None
+    if cap_ov.get("max_contacts") is not None:
+        contact_max = max(1, int(cap_ov["max_contacts"]))
+        capacity_override_initial = contact_max
+        governor_cap = contact_max
+    else:
+        contact_max = int(plan.buffers.rigid_contact_max)
+    return {
+        "contact_max": int(contact_max),
+        "fb_max": int(fb_max),
+        "art_max": RC.articulation_rows_needed(md, limits_enabled=has_limits, friction_enabled=has_jfric),
+        "edge_colors": RC.edge_colors_shannon(int(desc.expected_max_contact_degree)),
+        "rows_cap": rows_cap,
+        "capacity_override_initial": capacity_override_initial,
+        "governor_cap": governor_cap,
+    }
 
 
-def rigid_contact_gap_m(md: Any, dt: Optional[float] = None) -> float:
-    """Per-shape narrow-phase detection gap [m] from the minimum dynamic body extent.
+def pgs_budget_recipe(md: Any, desc: Any, plan: Any, pref: Any, *, nesterov_supported: bool) -> Dict[str, Any]:
+    """PGS iterations and Nesterov momentum (:func:`rigid_conditioning.pgs_iteration_budget`; no contact warm start)."""
+    return RC.pgs_iteration_budget(
+        md, pref, num_worlds=max(1, int(md.num_worlds)), nesterov_supported=bool(nesterov_supported)
+    )
 
-    Tightens the gap further for high-speed ballistic impacts against thin static slabs.
-    """
-    dyn = [p for p in md.primitives if not p.is_static]
-    if not dyn:
-        return LC.RIGID_GAP_MAX_M
-    min_dim = min(min(p.char_extents()) for p in dyn)
-    base_gap = float(min(LC.RIGID_GAP_MAX_M, max(LC.RIGID_GAP_MIN_M, LC.RIGID_GAP_EXTENT_FRACTION * min_dim)))
-    eff_dt = float(dt) if (dt is not None and dt > 0.0) else LC.RIGID_GAP_DEFAULT_DT_S
-    if rigid_cfl_substeps(md, eff_dt) > 1:
-        static_slab_thicks = [min(p.char_extents()) for p in md.primitives if p.is_static and p.kind == "box"]
-        if static_slab_thicks:
-            min_t = min(static_slab_thicks)
-            if min_t <= LC.RIGID_THIN_SLAB_MAX_THICKNESS_M:
-                return float(
-                    min(LC.RIGID_THIN_SLAB_GAP_MAX_M, max(LC.RIGID_THIN_SLAB_GAP_MIN_M, LC.RIGID_THIN_SLAB_GAP_FRACTION * min_t))
-                )
-        return float(min(base_gap, LC.RIGID_CFL_GAP_MAX_M))
-    return base_gap
+
+def world_pruning_recipe(md: Any, plan: Any, pref: Any) -> Optional[Dict[str, Any]]:
+    """Quiescence thresholds and island labelling of the plan's ``world_pruning_mode`` (``None`` when off)."""
+    mode = str(getattr(plan.preconditioner, "world_pruning_mode", "off"))
+    if mode == "off":
+        return None
+    q = RC.quiescence_thresholds(md, pref)
+    return {
+        "mode": mode,
+        "label_rounds": RC.label_rounds(max(1, int(md.bodies_per_world))),
+        "gravity": tuple(float(g) for g in md.gravity[:3]),
+        **q,
+    }
 
 
 def steel_recipe(
@@ -101,94 +162,109 @@ def steel_recipe(
     plan: Any,
     pref: Any,
     *,
-    masked_bodies: int,
-    articulation_count: int,
+    rows_cap: Optional[int] = None,
+    cuda: bool = False,
+    shared_budget_bytes: Optional[int] = None,
+    pieces: Optional[Tuple[int, int]] = None,
+    mesh_pair_contacts: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """``SolverSteel`` iteration, capacity, gating and determinism configuration."""
+    """``SolverSteel`` iteration, capacity, gating, determinism, pruning and CFL configuration.
+
+    Nesterov momentum is usable on CUDA in the shared-memory sweep and, for worlds of free bodies only, in the
+    edge-coloured global-memory sweep that takes over beyond the shared-memory row budget (``SolverSteel``'s opt-in
+    ``nesterov_momentum`` covers both), so ``k_N`` sets the budget on either path.
+
+    Args:
+        rows_cap: Free-body rows fitting the device's shared-memory budget (``None`` when unknown).
+        cuda: Whether the model lives on a CUDA device (Nesterov momentum is CUDA-only).
+        shared_budget_bytes: Shared-memory spill threshold passed to ``SolverSteel`` (``None`` keeps its default).
+        pieces: ``(convex, mesh)`` dynamic collision shapes of one world (default: from the metadata).
+        mesh_pair_contacts: Contacts a pair with a mesh keeps after contact reduction (default: a face manifold).
+    """
     nworld = max(1, int(md.num_worlds))
-    iters_scale = float(pref.iteration_scale)
-    is_dense_pile = (
-        desc.packing_fraction >= LC.STEEL_DENSE_PILE_PACKING_FRACTION
-        and desc.num_dynamic_bodies >= LC.STEEL_DENSE_PILE_MIN_BODIES
-    )
-    base_iters = LC.STEEL_DENSE_PILE_ITERATIONS if is_dense_pile else LC.STEEL_BASE_ITERATIONS
-    iterations = max(base_iters, int(round(base_iters * iters_scale)))
     has_limits = any(j.limits is not None for j in md.joints)
     has_jfric = any(float(j.frictionloss) > 0.0 for j in md.joints)
-    n_jnt = len(md.joints)
-    art_max = max(
-        LC.STEEL_ARTICULATION_ROWS_MIN,
-        min(LC.STEEL_ARTICULATION_ROWS_MAX, n_jnt * LC.STEEL_ARTICULATION_ROWS_PER_JOINT + LC.STEEL_ARTICULATION_ROWS_MIN),
+    rows = row_budget_recipe(
+        md,
+        desc,
+        plan,
+        pref,
+        rows_cap=rows_cap,
+        has_limits=has_limits,
+        has_jfric=has_jfric,
+        pieces=pieces,
+        mesh_pair_contacts=mesh_pair_contacts,
     )
-
-    dt_cur = float(pref.substep_dt_s)
-    cfl_substeps = rigid_cfl_substeps(md, dt_cur)
-    gap_m = rigid_contact_gap_m(md, dt=dt_cur)
-    gap_gate = (
-        float(min(LC.STEEL_CONTACT_GAP_GATE_M, max(LC.STEEL_CONTACT_GAP_GATE_MIN_M, LC.STEEL_CONTACT_GAP_GATE_FACTOR * gap_m)))
-        if cfl_substeps > 1
-        else LC.STEEL_CONTACT_GAP_GATE_M
-    )
-
-    cap_ov = pref.capacity_override or {}
-    capacity_override_initial: Optional[int] = None
-    governor_cap: Optional[int] = None
-    if cap_ov.get("max_contacts") is not None:
-        contact_max = max(1, int(cap_ov["max_contacts"]))
-        capacity_override_initial = contact_max
-        governor_cap = contact_max
-        # Bound SMEM free-body row capacity by the scene estimate so oversized overrides stay in fast SMEM PGS.
-        plan_fb_max = max(LC.STEEL_FB_MAX_MIN, int(plan.buffers.free_body_constraint_max))
-        fb_max = min(max(LC.STEEL_FB_MAX_OVERRIDE_MIN, int(contact_max) * LC.STEEL_ROWS_PER_CONTACT), plan_fb_max)
-    elif masked_bodies > 0 and nworld > 1:
-        # Size contact and SMEM row buffers to the active (unmasked) dynamic bodies
-        n_dyn_per_w = max(1, int(desc.num_dynamic_bodies))
-        n_active_tot = max(1, nworld * n_dyn_per_w - masked_bodies)
-        contact_max = max(
-            LC.STEEL_ACTIVE_CONTACT_MAX_MIN,
-            int(math.ceil(LC.STEEL_ACTIVE_CONTACT_SAFETY * LC.STEEL_ACTIVE_CONTACTS_PER_BODY * n_active_tot)),
-        )
-        fb_max = max(
-            LC.STEEL_FB_MAX_MIN,
-            int(LC.STEEL_ROWS_PER_CONTACT * max(LC.STEEL_ACTIVE_ROWS_MIN, LC.STEEL_ACTIVE_ROWS_PER_BODY * n_dyn_per_w)),
-        )
-        governor_cap = contact_max
-    else:
-        contact_max = int(plan.buffers.rigid_contact_max)
-        fb_max = int(plan.buffers.free_body_constraint_max)
-
-    req_det_explicit = bool(pref.require_determinism)
-    # Large batched scenes without explicit determinism enable passive-island sleeping.
-    use_sleeping = bool(
-        (nworld >= LC.STEEL_SLEEPING_MIN_WORLDS)
-        and (not req_det_explicit)
-        and (n_jnt == 0)
-        and (int(articulation_count or 0) > 0)
-    )
-    det_flag = bool(plan.preconditioner.rigid_deterministic_sort) and (not use_sleeping)
-    use_ec = plan.preconditioner.rigid_pgs_mode != "parallel_global_jacobi"
+    use_edge_colored = plan.preconditioner.rigid_pgs_mode != "parallel_global_jacobi"
+    smem_sweep = plan.preconditioner.rigid_pgs_mode == "smem_tiled" and (rows_cap is None or rows["fb_max"] <= rows_cap)
+    # The global-memory sweep carries momentum on its edge-coloured path, which runs for worlds without articulations
+    articulated = any(j.kind in RC.JOINT_NATIVE_KINDS for j in md.joints)
+    global_momentum = use_edge_colored and not articulated
+    pgs = pgs_budget_recipe(md, desc, plan, pref, nesterov_supported=bool(cuda) and (smem_sweep or global_momentum))
+    jlr = joint_limit_restitution_recipe(md, pref) if has_limits else None
+    cfl = cfl_recipe(md, pref)
+    dt = float(pref.substep_dt_s)
     return {
-        "iterations": iterations,
+        "iterations": int(pgs["iterations"]),
+        "contact_warmstart": bool(pgs["contact_warmstart"]),
+        "nesterov_momentum": bool(pgs["nesterov_momentum"]),
         "has_limits": has_limits,
         "has_jfric": has_jfric,
-        "art_max": art_max,
-        "deterministic": det_flag,
-        "use_edge_colored_pgs": use_ec,
+        "art_max": int(rows["art_max"]),
+        "deterministic": bool(plan.preconditioner.rigid_deterministic_sort),
+        "use_edge_colored_pgs": bool(use_edge_colored),
+        "smem_sweep": bool(smem_sweep),
+        "edge_colored_max_colors": int(rows["edge_colors"]),
         "nworld": nworld,
-        "contact_max": contact_max,
-        "fb_max": fb_max,
-        "contact_gap_gate": gap_gate,
-        "enable_sleeping": use_sleeping,
-        "cfl_substeps": cfl_substeps,
-        "capacity_override_initial": capacity_override_initial,
-        "governor_cap": governor_cap,
+        "contact_max": int(rows["contact_max"]),
+        "fb_max": int(rows["fb_max"]),
+        "contact_gap_gate": RC.cfl_gap_gate(cfl, int(cfl["k0"])),
+        # A contact closing slower than it covers the contact gap in one substep does not bounce.
+        "restitution_velocity_threshold": float(cfl["gap_m"] / dt) if dt > 0.0 else 0.0,
+        "joint_limit_restitution": jlr is not None,
+        "joint_limit_restitution_velocity_threshold": float(jlr["velocity_threshold"]) if jlr is not None else 0.0,
+        "mf_gs_shared_budget_bytes": shared_budget_bytes,
+        "world_pruning": world_pruning_recipe(md, plan, pref),
+        "cfl": cfl,
+        "cfl_k0": int(cfl["k0"]),
+        "capacity_override_initial": rows["capacity_override_initial"],
+        "governor_cap": rows["governor_cap"],
+        "pgs": pgs,
     }
 
 
-def resized_free_body_constraint_max(new_contact_max: int, nworld: int) -> int:
-    """Free-body SMEM row capacity matching a resized contact capacity."""
-    per_world = max(LC.STEEL_PER_WORLD_CONTACTS_MIN, int(math.ceil(new_contact_max / float(max(1, nworld)))))
-    return max(LC.STEEL_FB_MAX_MIN, min(LC.STEEL_FB_MAX_MAX, int(LC.STEEL_ROWS_PER_CONTACT * per_world)))
+def initial_any_slow(cfl: Dict[str, Any], nworld: int) -> bool:
+    """Whether the first frame already slices slow and fast worlds (batched worlds starting below and above K = 1)."""
+    if int(cfl["k0"]) <= 1 or int(nworld) <= 1:
+        return False
+    overridden = {int(w): float(e) for w, e in (cfl.get("eta0_worlds") or {}).items() if 0 <= int(w) < int(nworld)}
+    base_slow = float(cfl.get("eta0_base", 0.0)) <= 1.0 and len(overridden) < int(nworld)
+    return bool(base_slow or any(e <= 1.0 for e in overridden.values()))
+
+
+def grown_free_body_constraint_max(demand_rows: int, current_rows: int) -> int:
+    """Free-body rows after a world requested more rows than allocated (geometric growth, as the contact buffer)."""
+    return RC.grown_free_body_rows(int(demand_rows), int(current_rows), LC.CONTACT_GROWTH_FACTOR)
+
+
+def steel_row_demand(solver: Any) -> Optional[int]:
+    """Largest free-body row count any world requested in the solver's last step when a world overflowed its rows.
+
+    Reads the solver's capacity flags and per-world row requests on the host (eager capacity checks only, never
+    inside a captured substep); ``None`` when no world overflowed or the counts are unavailable.
+    """
+    flags = getattr(solver, "constraint_overflow", None)
+    requested = getattr(solver, "_mf_slot_counter", None)
+    rows = int(getattr(solver, "_free_body_constraint_max", 0) or 0)
+    if flags is None or requested is None or rows <= 0:
+        return None
+    try:
+        if not bool(flags.numpy().any()):
+            return None
+        demand = int(requested.numpy().max())
+    except Exception:
+        return None
+    return demand if demand > rows else None
 
 
 def contact_growth_target(resize_to: Optional[int], raw_ncon: int, rc_max: int) -> int:
@@ -240,14 +316,14 @@ def mujoco_recipe(md: Any, pref: Any, *, use_mujoco_contacts: bool) -> Dict[str,
 
 
 def prepare_steel_builder(builder: Any, md: Any, pref: Any) -> None:
-    """Apply the physical detection gap and register ``SolverSteel`` custom attributes on a builder."""
+    """Apply the physical contact gap and register ``SolverSteel`` custom attributes on a builder."""
     import newton  # noqa: PLC0415
 
-    rigid_gap_m = rigid_contact_gap_m(md, dt=float(pref.substep_dt_s))
+    gap = contact_gap_m(md, pref)
     if hasattr(builder, "rigid_gap"):
-        builder.rigid_gap = rigid_gap_m
+        builder.rigid_gap = gap
     if hasattr(builder, "shape_gap") and isinstance(builder.shape_gap, list):
-        builder.shape_gap = [min(float(g), rigid_gap_m) for g in builder.shape_gap]
+        builder.shape_gap = [min(float(g), gap) for g in builder.shape_gap]
     try:
         newton.solvers.SolverSteel.register_custom_attributes(builder)
     except Exception:
@@ -286,63 +362,28 @@ def populate_shape_restitution(model: Any, md: Any, extra: Dict[str, Any]) -> No
         extra["restitution_assign_warning"] = str(exc)[:180]
 
 
-def mask_padding_bodies(model: Any, md: Any, extra: Dict[str, Any]) -> int:
-    """Mark legacy parked batch padding bodies kinematic + non-colliding (Phase-1 carry-over).
-
-    Returns:
-        Number of masked bodies.
-    """
-    import newton  # noqa: PLC0415
-    import numpy as np  # noqa: PLC0415
-    import warp as wp  # noqa: PLC0415
-
-    nworld = max(1, int(md.num_worlds))
-    if not (
-        LC.LEGACY_PADDING_BODY_MASKING
-        and md.legacy_padding_bodies
-        and nworld > 1
-        and getattr(model, "body_flags", None) is not None
-        and getattr(model, "shape_flags", None) is not None
-        and getattr(model, "shape_body", None) is not None
-    ):
-        return 0
+def populate_joint_limit_restitution(model: Any, md: Any, extra: Dict[str, Any]) -> bool:
+    """Write authored limit restitution onto the ``steel:joint_limit_restitution`` DOF attribute of every world."""
+    coeff = getattr(getattr(model, "steel", None), "joint_limit_restitution", None)
+    if coeff is None:
+        extra["joint_limit_restitution_warning"] = "steel:joint_limit_restitution not registered"
+        return False
     try:
-        bf_np = model.body_flags.numpy().copy()
-        kin_bit = int(newton.BodyFlags.KINEMATIC)
-        parked_global_mask = np.zeros(len(bf_np), dtype=bool)
-        for gb in md.legacy_padding_bodies:
-            gb = int(gb)
-            if 0 <= gb < len(bf_np):
-                bf_np[gb] = int(bf_np[gb]) | kin_bit
-                parked_global_mask[gb] = True
-        model.body_flags.assign(bf_np)
-
-        sf_np = model.shape_flags.numpy().copy()
-        sb_np = model.shape_body.numpy()
-        col_bit = int(newton.ShapeFlags.COLLIDE_SHAPES)
-        n_masked_shapes = 0
-        for sh_i in range(len(sf_np)):
-            gb = int(sb_np[sh_i])
-            if 0 <= gb < len(parked_global_mask) and parked_global_mask[gb]:
-                sf_np[sh_i] = int(sf_np[sh_i]) & (~col_bit)
-                n_masked_shapes += 1
-        if n_masked_shapes > 0:
-            model.shape_flags.assign(sf_np)
-            scp = getattr(model, "shape_contact_pairs", None)
-            if scp is not None and len(scp) > 0:
-                pairs_np = scp.numpy().reshape(-1, 2)
-                keep_p = (sf_np[pairs_np[:, 0]] & col_bit) != 0
-                keep_p &= (sf_np[pairs_np[:, 1]] & col_bit) != 0
-                kept_pairs = np.ascontiguousarray(pairs_np[keep_p], dtype=np.int32)
-                model.shape_contact_pairs = wp.array(kept_pairs, dtype=wp.vec2i, device=model.device)
-                extra["het_batch_kept_contact_pairs"] = int(len(kept_pairs))
-        masked = int(parked_global_mask.sum())
-        extra["het_batch_masked_padding_bodies"] = masked
-        extra["het_batch_masked_padding_shapes"] = int(n_masked_shapes)
-        return masked
+        vals = coeff.numpy().copy()
+        nworld = max(1, int(md.num_worlds))
+        per_world = len(vals) // nworld
+        for j in md.joints:
+            if j.limits is None or float(j.restitution) <= 0.0 or int(j.dof_index) < 0:
+                continue
+            for w in range(nworld):
+                d = w * per_world + int(j.dof_index)
+                if 0 <= d < len(vals):
+                    vals[d] = min(1.0, max(0.0, float(j.restitution)))
+        coeff.assign(vals)
+        return True
     except Exception as exc:
-        extra["het_batch_mask_warning"] = str(exc)[:180]
-        return 0
+        extra["joint_limit_restitution_warning"] = str(exc)[:180]
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -350,66 +391,184 @@ def mask_padding_bodies(model: Any, md: Any, extra: Dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def build_steel_pipeline_and_solver(model: Any, cfg: Dict[str, Any]) -> Tuple[Any, Any]:
-    """Construct a synchronized ``CollisionPipeline`` + ``SolverSteel`` for the given capacity."""
+def steel_shared_memory_budget(model: Any, art_max: int) -> Tuple[Optional[int], Optional[int]]:
+    """``(S, B_fixed)``: usable static shared memory [B] of the device and the sweep's row-independent footprint.
+
+    ``S = min(max_shared_memory_per_block, static __shared__ limit)``; ``B_fixed`` is the matrix-free Gauss-Seidel
+    block without free-body rows (``None, None`` off CUDA).
+    """
+    dev = getattr(model, "device", None)
+    attr = int(getattr(dev, "max_shared_memory_per_block", 0) or 0)
+    if not bool(getattr(dev, "is_cuda", False)) or attr <= 0:
+        return None, None
+    from ...solvers.steel import solver_steel as steel_mod  # noqa: PLC0415
+
+    budget = min(attr, int(steel_mod._STATIC_SHARED_MEMORY_BYTES))
+    nworld = max(1, int(getattr(model, "world_count", 1) or 1))
+    dofs = int(math.ceil(int(getattr(model, "joint_dof_count", 0) or 0) / float(nworld)))
+    fixed = int(
+        steel_mod._mfgs_block_shared_bytes(
+            int(art_max), 0, dofs, shared_metadata=False, has_drive_rows=False, fuse_vel_limits=False
+        )
+    )
+    return budget, fixed
+
+
+def _make_pipeline(model: Any, cfg: Dict[str, Any], *, warmstart: bool) -> Any:
     import newton  # noqa: PLC0415
+
+    kw: Dict[str, Any] = {
+        "soft_contact_max": 0,
+        "rigid_contact_max": int(cfg["contact_max"]),
+        "deterministic": bool(cfg["deterministic"]),
+    }
+    if warmstart:
+        kw["contact_matching"] = "latest"
+    if cfg.get("body_frozen") is not None:
+        kw["body_frozen"] = cfg["body_frozen"]
+    try:
+        return newton.CollisionPipeline(model, **kw)
+    except TypeError:
+        kw.pop("deterministic", None)
+        try:
+            return newton.CollisionPipeline(model, **kw)
+        except TypeError:
+            kw.pop("soft_contact_max", None)
+            return newton.CollisionPipeline(model, **kw)
+
+
+def build_steel_pipeline_and_solver(model: Any, cfg: Dict[str, Any]) -> Tuple[Any, Any]:
+    """Construct a synchronized ``CollisionPipeline`` + ``SolverSteel`` for the given configuration.
+
+    Optional features (Nesterov momentum, contact warm start, joint-limit restitution, shared-memory budget) are
+    dropped one at a time when the solver rejects a combination; the base configuration's error propagates (the
+    engine then falls back to MuJoCo). Dropped features are listed in ``cfg["dropped_options"]``.
+    """
+    model.rigid_contact_max = int(cfg["contact_max"])
+    base_kw, optional = _steel_solver_options(cfg)
+    names = [n for n, _ in optional]
+    attempts = [names] + [[n for n in names if n != drop] for drop in names] + ([[]] if len(names) > 1 else [])
+    last_exc: Optional[BaseException] = None
+    for keep in attempts:
+        try:
+            pipe = _make_pipeline(model, cfg, warmstart="contact_warmstart" in keep)
+            solver = _construct_steel(model, base_kw, optional, keep)
+        except (TypeError, ValueError, NotImplementedError) as exc:
+            last_exc = exc
+            continue
+        cfg["dropped_options"] = [n for n in names if n not in keep]
+        return solver, pipe
+    assert last_exc is not None
+    raise last_exc
+
+
+def build_steel_solver(model: Any, cfg: Dict[str, Any]) -> Any:
+    """A second ``SolverSteel`` with the configuration (and kept options) of :func:`build_steel_pipeline_and_solver`.
+
+    It holds its own step history (persistent friction patches, joint-limit rebound carries): the engine steps the
+    sub-cycled calls of fast worlds with it, so the calls that only hold slow worlds never write their history.
+    """
+    base_kw, optional = _steel_solver_options(cfg)
+    dropped = set(cfg.get("dropped_options") or [])
+    return _construct_steel(model, base_kw, optional, [n for n, _ in optional if n not in dropped])
+
+
+def _construct_steel(
+    model: Any, base_kw: Dict[str, Any], optional: List[Tuple[str, Dict[str, Any]]], keep: List[str]
+) -> Any:
+    import newton  # noqa: PLC0415
+
+    kw = dict(base_kw)
+    for name, extra_kw in optional:
+        if name in keep:
+            kw.update(extra_kw)
+    try:
+        solver = newton.solvers.SolverSteel(model, **kw)
+    except TypeError:
+        kw.pop("use_edge_colored_pgs", None)
+        kw.pop("edge_colored_max_colors", None)
+        solver = newton.solvers.SolverSteel(model, **kw)
+    if hasattr(solver, "_refresh_shape_materials"):
+        solver._refresh_shape_materials()
+    return solver
+
+
+def _steel_solver_options(cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]:
+    """``SolverSteel`` keyword arguments of a configuration: the base set and the optional features (droppable)."""
     import warp as wp  # noqa: PLC0415
 
-    contact_max = int(cfg["contact_max"])
-    deterministic = bool(cfg["deterministic"])
-    model.rigid_contact_max = int(contact_max)
-    pipe_kw: Dict[str, Any] = {
-        "soft_contact_max": 0,
-        "rigid_contact_max": int(contact_max),
-        "deterministic": bool(deterministic),
-    }
-    try:
-        pipe = newton.CollisionPipeline(model, **pipe_kw)
-    except TypeError:
-        pipe_kw.pop("deterministic", None)
-        try:
-            pipe = newton.CollisionPipeline(model, **pipe_kw)
-        except TypeError:
-            pipe_kw.pop("soft_contact_max", None)
-            pipe = newton.CollisionPipeline(model, **pipe_kw)
-
-    det_mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
-    steel_kw: Dict[str, Any] = {
+    det_mode = wp.DeterministicMode.RUN_TO_RUN if bool(cfg["deterministic"]) else wp.DeterministicMode.NOT_GUARANTEED
+    base_kw: Dict[str, Any] = {
         "iterations": int(cfg["iterations"]),
         "enable_joint_limits": bool(cfg["has_limits"]),
         "enable_joint_friction": bool(cfg["has_jfric"]),
         "free_body_constraint_max": int(cfg["fb_max"]),
         "articulation_constraint_max": int(cfg["art_max"]),
         "enable_restitution": True,
-        "restitution_velocity_threshold": LC.STEEL_RESTITUTION_VELOCITY_THRESHOLD_M_S,
-        "contact_gap_gate": float(cfg.get("contact_gap_gate", LC.STEEL_CONTACT_GAP_GATE_M)),
+        "restitution_velocity_threshold": float(cfg["restitution_velocity_threshold"]),
+        "contact_gap_gate": float(cfg["contact_gap_gate"]),
         "deterministic": det_mode,
         "use_edge_colored_pgs": bool(cfg["use_edge_colored_pgs"]),
-        "edge_colored_max_colors": LC.STEEL_EDGE_COLORED_MAX_COLORS,
+        "edge_colored_max_colors": int(cfg["edge_colored_max_colors"]),
     }
-    if bool(cfg.get("enable_sleeping", False)):
-        steel_kw["enable_sleeping"] = True
-        steel_kw["sleep_skip_constraints"] = True
-        steel_kw["sleep_quiet_time"] = float(LC.STEEL_SLEEP_QUIET_TIME_S)
+    optional: List[Tuple[str, Dict[str, Any]]] = []
+    if cfg.get("nesterov_momentum"):
+        optional.append(("nesterov_momentum", {"nesterov_momentum": True}))
+    if cfg.get("contact_warmstart"):
+        optional.append(("contact_warmstart", {"contact_warmstart": True}))
+    if cfg.get("joint_limit_restitution"):
+        optional.append(
+            (
+                "joint_limit_restitution",
+                {
+                    "joint_limit_restitution": True,
+                    "joint_limit_restitution_velocity_threshold": float(
+                        cfg["joint_limit_restitution_velocity_threshold"]
+                    ),
+                },
+            )
+        )
+    if cfg.get("mf_gs_shared_budget_bytes"):
+        budget_kw = {"mf_gs_shared_budget_bytes": int(cfg["mf_gs_shared_budget_bytes"])}
+        optional.append(("mf_gs_shared_budget_bytes", budget_kw))
+    return base_kw, optional
+
+
+def model_dynamic_pieces(model: Any) -> Optional[Tuple[int, int]]:
+    """``(convex, mesh)`` colliding shapes of the dynamic bodies of the busiest world of a finalized model.
+
+    Meshes and heightfields count as mesh pieces. ``None`` when the model carries no shape arrays.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    from ...geometry.flags import ShapeFlags  # noqa: PLC0415
+    from ...geometry.types import GeoType  # noqa: PLC0415
+
     try:
-        solver = newton.solvers.SolverSteel(model, **steel_kw)
-    except (TypeError, ValueError, NotImplementedError):
-        steel_kw.pop("enable_sleeping", None)
-        steel_kw.pop("sleep_skip_constraints", None)
-        steel_kw.pop("sleep_quiet_time", None)
-        try:
-            solver = newton.solvers.SolverSteel(model, **steel_kw)
-        except TypeError:
-            steel_kw.pop("use_edge_colored_pgs", None)
-            steel_kw.pop("edge_colored_max_colors", None)
-            solver = newton.solvers.SolverSteel(model, **steel_kw)
-    if hasattr(solver, "_refresh_shape_materials"):
-        solver._refresh_shape_materials()
-    return solver, pipe
+        shape_body = model.shape_body.numpy()
+        shape_type = model.shape_type.numpy()
+        inv_mass = model.body_inv_mass.numpy()
+    except Exception:
+        return None
+    if len(shape_body) == 0 or len(inv_mass) == 0:
+        return 0, 0
+    flags = getattr(model, "shape_flags", None)
+    collide = (
+        (flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0 if flags is not None else np.ones(len(shape_body), bool)
+    )
+    body = np.clip(shape_body, 0, len(inv_mass) - 1)
+    dynamic = (shape_body >= 0) & collide & (inv_mass[body] > 0.0)
+    body_world = getattr(model, "body_world", None)
+    world = body_world.numpy()[body] if body_world is not None else np.zeros(len(shape_body), dtype=np.int64)
+    world = np.maximum(world, 0)
+    mesh = np.isin(shape_type, (int(GeoType.MESH), int(GeoType.HFIELD)))
+    convex_w = np.bincount(world[dynamic & ~mesh], minlength=1)
+    mesh_w = np.bincount(world[dynamic & mesh], minlength=1)
+    return int(convex_w.max()), int(mesh_w.max())
 
 
 def instantiate_steel(engine: Any) -> Optional[Tuple[Any, Any]]:
-    """Build ``SolverSteel`` + pipeline; returns ``None`` when the joint topology needs the MuJoCo fallback."""
+    """Build ``SolverSteel`` + pipeline (+ pruning / CFL device state); ``None`` when MuJoCo must take over."""
     m = engine.model
     md = engine.metadata
     extra = engine.extra
@@ -423,49 +582,89 @@ def instantiate_steel(engine: Any) -> Optional[Tuple[Any, Any]]:
             except Exception:
                 pass
 
-    # Mask parked padding slots BEFORE constructing the pipeline / solver (no bogus pairs or rows).
-    masked = mask_padding_bodies(m, md, extra)
+    cuda = bool(getattr(getattr(m, "device", None), "is_cuda", False))
+    art_rows = RC.articulation_rows_needed(
+        md,
+        limits_enabled=any(j.limits is not None for j in md.joints),
+        friction_enabled=any(float(j.frictionloss) > 0.0 for j in md.joints),
+    )
+    budget, fixed = steel_shared_memory_budget(m, art_rows) if cuda else (None, None)
+    rows_cap = RC.smem_rows_cap(budget, fixed) if budget is not None and fixed is not None else None
+    from ...geometry.contact_reduction import MAX_CONTACTS_PER_PAIR  # noqa: PLC0415
 
     cfg = steel_recipe(
         md,
         engine.descriptor,
         engine.plan,
         engine.preference,
-        masked_bodies=masked,
-        articulation_count=int(getattr(m, "articulation_count", 0) or 0),
+        rows_cap=rows_cap,
+        cuda=cuda,
+        shared_budget_bytes=budget,
+        pieces=model_dynamic_pieces(m),
+        mesh_pair_contacts=int(MAX_CONTACTS_PER_PAIR),
     )
-    engine.steel_cfl_substeps = int(cfg["cfl_substeps"])
-    if engine.steel_cfl_substeps > 1:
-        extra["steel_cfl_substeps"] = int(engine.steel_cfl_substeps)
-        extra["steel_contact_gap_gate"] = round(cfg["contact_gap_gate"], 6)
+    if cfg["joint_limit_restitution"]:
+        populate_joint_limit_restitution(m, md, extra)
+
+    # Device pruning / CFL sampling state (CUDA; the pipeline drops pairs of frozen bodies)
+    pruning = cfg["world_pruning"]
+    cfl = cfg["cfl"]
+    engine.rigid_rt = None
+    if cuda and (pruning is not None or int(cfl["k_max"]) > 1):
+        from . import rigid_device  # noqa: PLC0415
+
+        engine.rigid_rt = rigid_device.RigidRuntime(m, md, pruning=pruning if cuda else None, cfl=cfl, device=m.device)
+    cfg["body_frozen"] = engine.rigid_rt.frozen_mask if engine.rigid_rt is not None else None
+    engine.cfl_bound = cfl
+    engine.cfl_K = int(cfg["cfl_k0"])
+    engine.cfl_any_slow = initial_any_slow(cfl, int(md.num_worlds)) if engine.rigid_rt is not None else False
+    engine.steel_cfl_substeps = engine.cfl_K
+
+    pgs = cfg["pgs"]
+    extra.update(
+        {
+            "steel_iterations": int(cfg["iterations"]),
+            "steel_pgs_chain_length": int(pgs["chain_length"]),
+            "steel_pgs_k_gs": int(pgs["k_gs"]),
+            "steel_pgs_k_floor": int(pgs["k_floor"]),
+            "steel_contact_warmstart": bool(cfg["contact_warmstart"]),
+            "steel_nesterov_momentum": bool(cfg["nesterov_momentum"]),
+            "steel_free_body_constraint_max": int(cfg["fb_max"]),
+            "steel_articulation_constraint_max": int(cfg["art_max"]),
+            "steel_smem_rows_cap": rows_cap,
+            "steel_world_pruning_mode": pruning["mode"] if pruning is not None else "off",
+            "steel_cfl_k_max": int(cfl["k_max"]),
+            "steel_contact_gap_m": float(cfl["gap_m"]),
+            "steel_joint_limit_restitution": bool(cfg["joint_limit_restitution"]),
+        }
+    )
+    if engine.cfl_K > 1:
+        extra["steel_cfl_substeps"] = int(engine.cfl_K)
+        extra["steel_contact_gap_gate"] = round(float(cfg["contact_gap_gate"]), 6)
+    if pgs["momentum_unavailable"]:
+        # The chain needs more than the floor but the solve has no momentum (CPU, Jacobi mode, articulated spill)
+        extra["steel_pgs_momentum_unavailable"] = True
+    if pgs["nesterov_momentum"] and not cfg["smem_sweep"]:
+        # Rows beyond the shared-memory budget: the momentum runs in the edge-coloured global-memory sweep
+        extra["steel_global_sweep_momentum"] = True
     if cfg["capacity_override_initial"] is not None:
         engine.capacity_override_initial = int(cfg["capacity_override_initial"])
+        extra["effective_rigid_contact_max"] = int(cfg["contact_max"])
     if cfg["governor_cap"] is not None:
         engine.governor.current_contact_cap = int(cfg["governor_cap"])
-    if cfg["capacity_override_initial"] is not None:
-        extra["effective_rigid_contact_max"] = int(cfg["contact_max"])
-    if cfg["enable_sleeping"]:
-        extra["steel_enable_sleeping"] = True
-    engine.steel_cfg = {
-        k: cfg[k]
-        for k in (
-            "iterations",
-            "has_limits",
-            "has_jfric",
-            "art_max",
-            "deterministic",
-            "use_edge_colored_pgs",
-            "nworld",
-            "contact_max",
-            "fb_max",
-            "contact_gap_gate",
-            "enable_sleeping",
-        )
-    }
+    engine.steel_cfg = cfg
     try:
-        return build_steel_pipeline_and_solver(m, engine.steel_cfg)
+        built = build_steel_pipeline_and_solver(m, cfg)
     except (NotImplementedError, ValueError):
+        # The MuJoCo fallback owns its own stepping: no Steel pruning or CFL sub-cycling
+        engine.rigid_rt = None
+        engine.cfl_bound = None
+        engine.cfl_K = 1
+        engine.steel_cfl_substeps = 1
         return None
+    if cfg.get("dropped_options"):
+        extra["steel_dropped_options"] = list(cfg["dropped_options"])
+    return built
 
 
 def configure_mujoco_guards(solver: Any) -> Any:
@@ -593,6 +792,9 @@ def _device_spring_kernel() -> Any:
         return _SPRING_KERNEL_CACHE[0]
     import warp as wp  # noqa: PLC0415
 
+    # Postponed annotations are resolved in module globals by Warp; expose the lazily imported module there.
+    globals()["wp"] = wp
+
     @wp.kernel
     def _apply_fallback_spring_1d_kernel(
         bodies_per_world: int,
@@ -709,14 +911,15 @@ def steel_poll(engine: Any) -> None:
                     engine.extra["rigid_contact_max"] = rc_max
         except Exception:
             pass
-    if engine.solver is not None:
-        ovf = getattr(engine.solver, "constraint_overflow", None)
+    for solver in (engine.solver, getattr(engine, "solver_fast", None)):
+        ovf = getattr(solver, "constraint_overflow", None) if solver is not None else None
         if ovf is not None:
             try:
                 val = int(ovf.numpy().max()) if hasattr(ovf, "numpy") else int(ovf)
                 if val != 0:
                     rep.buffer_overflow_count += 1
                     engine.extra["steel_constraint_overflow"] = val
+                    break
             except Exception:
                 pass
 
@@ -814,11 +1017,14 @@ def steel_extract_contacts(engine: Any) -> Optional[List[Dict[str, Any]]]:
             )
         )
         cf_arr = None
-        obs = engine.steel_observables
+        obs = getattr(engine, "steel_observables_last", None) or engine.steel_observables
         if obs is not None and getattr(obs, "contact_f", None) is not None:
             cf_arr = obs.contact_f.numpy()[:ncon]
 
         bpw = max(1, int(engine.metadata.bodies_per_world))
+        # Contacts beyond the solver's gap gate get no rows, so the gate bounds action at a distance.
+        gate = getattr(engine.solver, "contact_gap_gate", None)
+        margin = float(gate) if gate is not None else float(engine.steel_cfg.get("contact_gap_gate", 0.0))
 
         def _shape_to_body(sh_i: int) -> Tuple[int, int, int]:
             if sh_i < 0 or sh_i >= len(shape_body):
@@ -866,7 +1072,7 @@ def steel_extract_contacts(engine: Any) -> Optional[List[Dict[str, Any]]]:
                 {
                     "normal_force_N": fn,
                     "dist_m": dist_m,
-                    "margin_m": LC.STEEL_CONTACT_REPORT_MARGIN_M,
+                    "margin_m": margin,
                     "body_a": loc0,
                     "body_b": loc1,
                     "normal": [float(n_unit[0]), float(n_unit[1]), float(n_unit[2])],

@@ -4,12 +4,19 @@
 """Legacy calibration registry: every numeric conditioning constant ported from the Phase-0 front-end.
 
 Each constant is a module attribute registered with its provenance (``origin``: file and line at
-commit ``cef0c17c``) and the Phase-3 stage that replaces it with a derived quantity (``retire_in``):
+commit ``cef0c17c``) and its category (``retire_in``), either the Phase-3 stage that replaces it with a derived
+quantity or the non-retiring category:
 
-- ``"3.1"``: rigid conditioning, dynamic CFL, contact capacity, batch padding / sleeping;
 - ``"3.2"``: elastic / cloth discretization, OGC contact, Tier C coupling;
 - ``"3.3"``: continuum grid sizing, analytic seals, volume recovery;
-- ``"3.4"``: multi-rate / tri-media coupling and the legacy proxy route.
+- ``"3.4"``: multi-rate / tri-media coupling and the legacy proxy route;
+- ``"keep"`` (:data:``NON_RETIRING``): values that are not physical tuning (authoring defaults for omitted inputs,
+  numeric guards, buffer-growth and launch-scheduling policy, MuJoCo fallback sizing); each carries a
+  ``justification``.
+
+Stage 3.1 retired its rigid conditioning constants (CFL, contact gap, gap gate, restitution threshold, iteration
+counts, constraint-row bounds, batch padding and the sleeping switch): they are derived in
+:mod:``rigid_conditioning`` now.
 
 Builders reference these names (``LC.<NAME>``) instead of bare literals. Values keep the exact Python
 type of the original literal (``int`` vs ``float``) so solver constructor arguments stay identical.
@@ -21,9 +28,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict
 
-__all__ = ["LegacyConstant", "RETIRE_STAGES", "registry"]
+__all__ = ["CATEGORIES", "NON_RETIRING", "LegacyConstant", "RETIRE_STAGES", "registry"]
 
-RETIRE_STAGES = ("3.1", "3.2", "3.3", "3.4")
+RETIRE_STAGES = ("3.2", "3.3", "3.4")
+NON_RETIRING = "keep"
+CATEGORIES = (*RETIRE_STAGES, NON_RETIRING)
 
 
 @dataclass(frozen=True)
@@ -35,18 +44,31 @@ class LegacyConstant:
     origin: str
     retire_in: str
     note: str = ""
+    justification: str = ""
 
 
 _REGISTRY: Dict[str, LegacyConstant] = {}
 
 
-def _c(name: str, value: Any, origin: str, retire_in: str, note: str = "") -> Any:
-    if retire_in not in RETIRE_STAGES:
-        raise ValueError(f"{name}: unknown retire stage {retire_in!r}")
+def _c(name: str, value: Any, origin: str, retire_in: str, note: str = "", justification: str = "") -> Any:
+    if retire_in not in CATEGORIES:
+        raise ValueError(f"{name}: unknown category {retire_in!r}")
+    if retire_in == NON_RETIRING and not justification:
+        raise ValueError(f"{name}: a non-retiring constant needs a justification")
     if name in _REGISTRY:
         raise ValueError(f"{name}: duplicate legacy constant")
-    _REGISTRY[name] = LegacyConstant(name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=retire_in, note=note)
+    _REGISTRY[name] = LegacyConstant(
+        name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=retire_in, note=note, justification=justification
+    )
     return value
+
+
+# Justifications of the non-retiring categories
+_J_DEFAULT = "authoring default completing an omitted scene input (not solver tuning)"
+_J_GUARD = "numeric guard against degenerate inputs (no effect on well-posed scenes)"
+_J_GROWTH = "contact-buffer growth policy of the RuntimeGovernor (capacity management; solutions unchanged)"
+_J_SCHED = "host launch / polling cadence of CUDA-graph chunks (performance only; solutions unchanged)"
+_J_MUJOCO = "MuJoCo Warp fallback sizing and conventions, identical to newton_main (fallback route only)"
 
 
 def registry() -> Dict[str, LegacyConstant]:
@@ -55,101 +77,55 @@ def registry() -> Dict[str, LegacyConstant]:
 
 
 # ---------------------------------------------------------------------------
-# Rigid conditioning, CFL, contact capacity, graphs (retire 3.1)
+# Rigid front-end defaults, numeric guards, governor / scheduling policy, MuJoCo fallback (non-retiring)
 # ---------------------------------------------------------------------------
 
-DEFAULT_BOX_HALF_EXTENT_M = _c("DEFAULT_BOX_HALF_EXTENT_M", 0.05, "willsim_adapter.py:139", "3.1", "box half extent when authored geometry omits it")
-DEFAULT_PRIMITIVE_RADIUS_M = _c("DEFAULT_PRIMITIVE_RADIUS_M", 0.05, "willsim_adapter.py:142", "3.1", "sphere/capsule/cylinder/sub-shape radius default")
-DEFAULT_PRIMITIVE_HEIGHT_M = _c("DEFAULT_PRIMITIVE_HEIGHT_M", 0.1, "willsim_adapter.py:146", "3.1", "capsule/cylinder height default")
-DEFAULT_OPEN_BOX_INNER_SIZE_M = _c("DEFAULT_OPEN_BOX_INNER_SIZE_M", 0.2, "willsim_adapter.py:149", "3.1", "open container inner size default (characteristic extents)")
-DEFAULT_OPEN_BOX_WALL_THICKNESS_M = _c("DEFAULT_OPEN_BOX_WALL_THICKNESS_M", 0.02, "willsim_adapter.py:150", "3.1", "open container wall thickness default (characteristic extents)")
-DEFAULT_UNKNOWN_EXTENT_M = _c("DEFAULT_UNKNOWN_EXTENT_M", 0.1, "willsim_adapter.py:155", "3.1", "extent of primitives without explicit dimensions")
-DEFAULT_BODY_MASS_KG = _c("DEFAULT_BODY_MASS_KG", 1.0, "willsim_adapter.py:994", "3.1", "mass of bodies with neither mass nor density")
-CFL_MIN_RADIUS_SENTINEL_M = _c("CFL_MIN_RADIUS_SENTINEL_M", 1.0e9, "willsim_adapter.py:577", "3.1", "initial minimum body radius sentinel")
-CFL_MIN_RADIUS_EPS_M = _c("CFL_MIN_RADIUS_EPS_M", 1.0e-6, "willsim_adapter.py:585", "3.1", "smallest body radius considered")
-CFL_MIN_SPEED_M_S = _c("CFL_MIN_SPEED_M_S", 1.0e-6, "willsim_adapter.py:587", "3.1", "initial speed below which no CFL subdivision is needed")
-CFL_RADIUS_UNSET_THRESHOLD_M = _c("CFL_RADIUS_UNSET_THRESHOLD_M", 1.0e8, "willsim_adapter.py:587", "3.1", "radius sentinel threshold")
-CFL_TRIGGER_DISP_FRACTION = _c("CFL_TRIGGER_DISP_FRACTION", 0.45, "willsim_adapter.py:590", "3.1", "per-substep sweep / radius ratio triggering subdivision")
-CFL_TARGET_DISP_FRACTION = _c("CFL_TARGET_DISP_FRACTION", 0.06, "willsim_adapter.py:592", "3.1", "target per-sub-substep sweep / radius ratio")
-CFL_TARGET_DISP_MAX_M = _c("CFL_TARGET_DISP_MAX_M", 0.0006, "willsim_adapter.py:592", "3.1", "target per-sub-substep sweep cap")
-CFL_TARGET_DISP_FLOOR_M = _c("CFL_TARGET_DISP_FLOOR_M", 1.0e-5, "willsim_adapter.py:593", "3.1", "target sweep floor")
-CFL_MAX_SUBSTEPS = _c("CFL_MAX_SUBSTEPS", 64, "willsim_adapter.py:593", "3.1", "CFL sub-substep cap")
-RIGID_GAP_MAX_M = _c("RIGID_GAP_MAX_M", 0.002, "willsim_adapter.py:611", "3.1", "per-shape detection gap cap (also gap without dynamic bodies)")
-RIGID_GAP_MIN_M = _c("RIGID_GAP_MIN_M", 0.0005, "willsim_adapter.py:611", "3.1", "per-shape detection gap floor")
-RIGID_GAP_EXTENT_FRACTION = _c("RIGID_GAP_EXTENT_FRACTION", 0.04, "willsim_adapter.py:611", "3.1", "detection gap as a fraction of the smallest dynamic extent")
-RIGID_GAP_DEFAULT_DT_S = _c("RIGID_GAP_DEFAULT_DT_S", 1.0 / 240.0, "willsim_adapter.py:612", "3.1", "substep used for the gap CFL check when none is given")
-RIGID_THIN_SLAB_MAX_THICKNESS_M = _c("RIGID_THIN_SLAB_MAX_THICKNESS_M", 0.006, "willsim_adapter.py:621", "3.1", "static slab thickness treated as thin")
-RIGID_THIN_SLAB_GAP_MAX_M = _c("RIGID_THIN_SLAB_GAP_MAX_M", 0.00015, "willsim_adapter.py:622", "3.1", "thin-slab impact gap cap")
-RIGID_THIN_SLAB_GAP_MIN_M = _c("RIGID_THIN_SLAB_GAP_MIN_M", 0.00005, "willsim_adapter.py:622", "3.1", "thin-slab impact gap floor")
-RIGID_THIN_SLAB_GAP_FRACTION = _c("RIGID_THIN_SLAB_GAP_FRACTION", 0.10, "willsim_adapter.py:622", "3.1", "thin-slab gap as a fraction of slab thickness")
-RIGID_CFL_GAP_MAX_M = _c("RIGID_CFL_GAP_MAX_M", 0.0002, "willsim_adapter.py:623", "3.1", "gap cap under CFL subdivision")
-INTROSPECT_MASS_FLOOR_KG = _c("INTROSPECT_MASS_FLOOR_KG", 1.0e-6, "willsim_adapter.py:1021", "3.1", "body mass floor")
-INTROSPECT_MAX_JOINT_TREE_DEPTH = _c("INTROSPECT_MAX_JOINT_TREE_DEPTH", 8, "willsim_adapter.py:1101", "3.1", "joint-tree depth cap")
-RESTITUTION_ASSIGN_TOL = _c("RESTITUTION_ASSIGN_TOL", 1e-9, "willsim_adapter.py:1333", "3.1", "restitution write threshold")
-STEEL_CONTACT_GAP_GATE_M = _c("STEEL_CONTACT_GAP_GATE_M", 0.0045, "willsim_adapter.py:1406", "3.1", "SolverSteel contact gap gate")
-STEEL_SLEEP_QUIET_TIME_S = _c("STEEL_SLEEP_QUIET_TIME_S", 0.06, "willsim_adapter.py:1408", "3.1", "sleeping quiet time")
-STEEL_RESTITUTION_VELOCITY_THRESHOLD_M_S = _c("STEEL_RESTITUTION_VELOCITY_THRESHOLD_M_S", 0.05, "willsim_adapter.py:1435", "3.1", "restitution velocity threshold")
-STEEL_EDGE_COLORED_MAX_COLORS = _c("STEEL_EDGE_COLORED_MAX_COLORS", 16, "willsim_adapter.py:1439", "3.1", "edge-colored PGS color cap")
-GOVERNOR_BUFFER_HIGH_WATERMARK = _c("GOVERNOR_BUFFER_HIGH_WATERMARK", 0.80, "willsim_adapter.py:1466", "3.1", "RuntimeGovernor contact-buffer watermark")
-LEGACY_PADDING_BODY_MASKING = _c("LEGACY_PADDING_BODY_MASKING", True, "willsim_adapter.py:1487", "3.1", "mask parked batch padding bodies (kinematic + non-colliding)")
-STEEL_DENSE_PILE_PACKING_FRACTION = _c("STEEL_DENSE_PILE_PACKING_FRACTION", 0.05, "willsim_adapter.py:1545", "3.1", "packing fraction of a dense pile")
-STEEL_DENSE_PILE_MIN_BODIES = _c("STEEL_DENSE_PILE_MIN_BODIES", 64, "willsim_adapter.py:1545", "3.1", "dynamic bodies of a dense pile")
-STEEL_DENSE_PILE_ITERATIONS = _c("STEEL_DENSE_PILE_ITERATIONS", 16, "willsim_adapter.py:1547", "3.1", "PGS iterations for dense piles")
-STEEL_BASE_ITERATIONS = _c("STEEL_BASE_ITERATIONS", 12, "willsim_adapter.py:1547", "3.1", "PGS iterations otherwise")
-STEEL_ARTICULATION_ROWS_MIN = _c("STEEL_ARTICULATION_ROWS_MIN", 32, "willsim_adapter.py:1555", "3.1", "articulation constraint rows floor (and offset)")
-STEEL_ARTICULATION_ROWS_MAX = _c("STEEL_ARTICULATION_ROWS_MAX", 4096, "willsim_adapter.py:1555", "3.1", "articulation constraint rows cap")
-STEEL_ARTICULATION_ROWS_PER_JOINT = _c("STEEL_ARTICULATION_ROWS_PER_JOINT", 8, "willsim_adapter.py:1555", "3.1", "articulation constraint rows per joint")
-STEEL_CONTACT_GAP_GATE_MIN_M = _c("STEEL_CONTACT_GAP_GATE_MIN_M", 0.0005, "willsim_adapter.py:1560", "3.1", "gap gate floor under CFL subdivision")
-STEEL_CONTACT_GAP_GATE_FACTOR = _c("STEEL_CONTACT_GAP_GATE_FACTOR", 4.0, "willsim_adapter.py:1560", "3.1", "gap gate per detection gap under CFL subdivision")
-STEEL_FB_MAX_MIN = _c("STEEL_FB_MAX_MIN", 256, "willsim_adapter.py:1574", "3.1", "free-body SMEM row floor")
-STEEL_FB_MAX_OVERRIDE_MIN = _c("STEEL_FB_MAX_OVERRIDE_MIN", 16, "willsim_adapter.py:1575", "3.1", "free-body row floor under capacity overrides")
-STEEL_ROWS_PER_CONTACT = _c("STEEL_ROWS_PER_CONTACT", 3, "willsim_adapter.py:1575", "3.1", "constraint rows per contact (normal + 2 tangents)")
-STEEL_ACTIVE_CONTACT_MAX_MIN = _c("STEEL_ACTIVE_CONTACT_MAX_MIN", 256, "willsim_adapter.py:1581", "3.1", "contact capacity floor for masked batches")
-STEEL_ACTIVE_CONTACT_SAFETY = _c("STEEL_ACTIVE_CONTACT_SAFETY", 1.5, "willsim_adapter.py:1581", "3.1", "contact capacity safety factor for masked batches")
-STEEL_ACTIVE_CONTACTS_PER_BODY = _c("STEEL_ACTIVE_CONTACTS_PER_BODY", 8, "willsim_adapter.py:1581", "3.1", "contacts per active body for masked batches")
-STEEL_ACTIVE_ROWS_MIN = _c("STEEL_ACTIVE_ROWS_MIN", 64, "willsim_adapter.py:1582", "3.1", "per-world contact floor for masked batch rows")
-STEEL_ACTIVE_ROWS_PER_BODY = _c("STEEL_ACTIVE_ROWS_PER_BODY", 5, "willsim_adapter.py:1582", "3.1", "contacts per dynamic body for masked batch rows")
-STEEL_SLEEPING_MIN_WORLDS = _c("STEEL_SLEEPING_MIN_WORLDS", 128, "willsim_adapter.py:1592", "3.1", "world count enabling passive-island sleeping")
-SPRING_AXIS_NORM_EPS = _c("SPRING_AXIS_NORM_EPS", 1.0e-12, "willsim_adapter.py:2513", "3.1", "spring axis degeneracy guard")
-STEEL_PER_WORLD_CONTACTS_MIN = _c("STEEL_PER_WORLD_CONTACTS_MIN", 64, "willsim_adapter.py:2625", "3.1", "per-world contact floor when resizing")
-STEEL_FB_MAX_MAX = _c("STEEL_FB_MAX_MAX", 786432, "willsim_adapter.py:2626", "3.1", "free-body SMEM row cap when resizing")
-CONTACT_RESIZE_OCCUPANCY = _c("CONTACT_RESIZE_OCCUPANCY", 0.80, "willsim_adapter.py:2676", "3.1", "occupancy triggering a governor resize check")
-CONTACT_GROWTH_FACTOR = _c("CONTACT_GROWTH_FACTOR", 2.0, "willsim_adapter.py:2690", "3.1", "contact capacity growth factor")
-CONTACT_GROWTH_PAD = _c("CONTACT_GROWTH_PAD", 1024, "willsim_adapter.py:2690", "3.1", "contact capacity growth pad")
-CONTACT_REGROWTH_FACTOR = _c("CONTACT_REGROWTH_FACTOR", 2, "willsim_adapter.py:2704", "3.1", "contact capacity regrowth factor after a second overflow")
-CONTACT_REGROWTH_PAD = _c("CONTACT_REGROWTH_PAD", 2048, "willsim_adapter.py:2704", "3.1", "contact capacity regrowth pad")
-STEEL_EAGER_RESIZE_WARMUP_STEPS = _c("STEEL_EAGER_RESIZE_WARMUP_STEPS", 4, "willsim_adapter.py:2769", "3.1", "steps with per-substep capacity guard")
-STEEL_OBSERVABLE_TAIL_STEPS = _c("STEEL_OBSERVABLE_TAIL_STEPS", 2, "willsim_adapter.py:2777", "3.1", "even observable tail after graphed chunks")
-STEEL_GRAPH_CHUNK_MIN_STEPS = _c("STEEL_GRAPH_CHUNK_MIN_STEPS", 10, "willsim_adapter.py:2777", "3.1", "chunk length using an observable tail")
-GRAPH_PAIRS_LARGE = _c("GRAPH_PAIRS_LARGE", 4, "willsim_adapter.py:2800", "3.1", "ping-pong pairs per captured graph for long chunks")
-GRAPH_PAIRS_LARGE_MIN_STEPS = _c("GRAPH_PAIRS_LARGE_MIN_STEPS", 8, "willsim_adapter.py:2800", "3.1", "remaining steps for the large graph")
-GRAPH_PAIRS_MEDIUM = _c("GRAPH_PAIRS_MEDIUM", 2, "willsim_adapter.py:2800", "3.1", "ping-pong pairs per captured graph for medium chunks")
-GRAPH_PAIRS_MEDIUM_MIN_STEPS = _c("GRAPH_PAIRS_MEDIUM_MIN_STEPS", 4, "willsim_adapter.py:2800", "3.1", "remaining steps for the medium graph")
-STEEL_GRAPH_CACHE_SIZE = _c("STEEL_GRAPH_CACHE_SIZE", 4, "willsim_adapter.py:2825", "3.1", "cached steel step graphs")
-POLL_EVERY_SUBSTEP_MAX_CHUNK = _c("POLL_EVERY_SUBSTEP_MAX_CHUNK", 16, "willsim_adapter.py:2863", "3.1", "chunk length polled every substep")
-CONTACT_NORMAL_MIN_NORM = _c("CONTACT_NORMAL_MIN_NORM", 1e-9, "willsim_adapter.py:2978", "3.1", "degenerate contact normal guard")
-STEEL_CONTACT_REPORT_MARGIN_M = _c("STEEL_CONTACT_REPORT_MARGIN_M", 0.005, "willsim_adapter.py:3009", "3.1", "reported steel contact margin (action-at-a-distance bound)")
-TIMING_GRAPH_PAIRS = _c("TIMING_GRAPH_PAIRS", 5, "willsim_adapter.py:3131", "3.1", "ping-pong pairs per pure-timing graph")
-GRAPH_DT_MATCH_TOL_S = _c("GRAPH_DT_MATCH_TOL_S", 1e-12, "newton_adapter.py:5420", "3.1", "graph substep match tolerance")
-MUJOCO_NCONMAX_CEIL_LARGE_N = _c("MUJOCO_NCONMAX_CEIL_LARGE_N", 65536, "newton_adapter.py:1617", "3.1", "MuJoCo contact ceiling for N > 1200 bodies")
-MUJOCO_NCONMAX_CEIL = _c("MUJOCO_NCONMAX_CEIL", 131072, "newton_adapter.py:1617", "3.1", "MuJoCo contact ceiling")
-MUJOCO_LARGE_N_BODIES = _c("MUJOCO_LARGE_N_BODIES", 1200, "newton_adapter.py:1617", "3.1", "body count of the reduced ceiling")
-MUJOCO_NCONMAX_MIN = _c("MUJOCO_NCONMAX_MIN", 1024, "newton_adapter.py:1618", "3.1", "MuJoCo contact floor (single world)")
-MUJOCO_CONTACTS_PER_BODY = _c("MUJOCO_CONTACTS_PER_BODY", 96, "newton_adapter.py:1618", "3.1", "MuJoCo contacts per body (single world)")
-MUJOCO_NJMAX_MIN = _c("MUJOCO_NJMAX_MIN", 4096, "newton_adapter.py:1619", "3.1", "MuJoCo constraint floor (single world)")
-MUJOCO_CONSTRAINTS_PER_CONTACT = _c("MUJOCO_CONSTRAINTS_PER_CONTACT", 4, "newton_adapter.py:1619", "3.1", "MuJoCo constraint rows per contact")
-MUJOCO_NCONMAX_MIN_BATCHED = _c("MUJOCO_NCONMAX_MIN_BATCHED", 64, "newton_adapter.py:1621", "3.1", "MuJoCo contact floor per world (batched)")
-MUJOCO_CONTACTS_PER_BODY_BATCHED = _c("MUJOCO_CONTACTS_PER_BODY_BATCHED", 16, "newton_adapter.py:1621", "3.1", "MuJoCo contacts per body (batched)")
-MUJOCO_NJMAX_MIN_BATCHED = _c("MUJOCO_NJMAX_MIN_BATCHED", 256, "newton_adapter.py:1622", "3.1", "MuJoCo constraint floor per world (batched)")
-MUJOCO_NCONMAX_SCALED_CEIL = _c("MUJOCO_NCONMAX_SCALED_CEIL", 524288, "newton_adapter.py:1627", "3.1", "MuJoCo scaled contact ceiling")
-MUJOCO_NJMAX_SCALED_CEIL = _c("MUJOCO_NJMAX_SCALED_CEIL", 2097152, "newton_adapter.py:1628", "3.1", "MuJoCo scaled constraint ceiling")
-MUJOCO_LS_ITERATIONS_MIN = _c("MUJOCO_LS_ITERATIONS_MIN", 10, "newton_adapter.py:1634", "3.1", "MuJoCo line-search iterations floor")
-MUJOCO_LS_ITERATIONS_FACTOR = _c("MUJOCO_LS_ITERATIONS_FACTOR", 2, "newton_adapter.py:1634", "3.1", "MuJoCo line-search iterations per iteration")
-MUJOCO_FRICTIONLESS_MU = _c("MUJOCO_FRICTIONLESS_MU", 1e-9, "newton_adapter.py:4099", "3.1", "friction below which condim = 1")
-MUJOCO_LIMIT_MATCH_TOL = _c("MUJOCO_LIMIT_MATCH_TOL", 1e-4, "newton_adapter.py:4158", "3.1", "joint-limit range match tolerance")
-MUJOCO_LIMIT_RESTITUTION_MIN = _c("MUJOCO_LIMIT_RESTITUTION_MIN", 1e-6, "newton_adapter.py:4169", "3.1", "restitution enabling the limit solimp override")
-MUJOCO_LIMIT_SOLIMP = _c("MUJOCO_LIMIT_SOLIMP", (0.94, 0.982, 0.001, 0.5, 2.0), "newton_adapter.py:4170", "3.1", "joint-limit solimp for restitutive limits")
-MUJOCO_ITERATION_OVERFLOW_BITS = _c("MUJOCO_ITERATION_OVERFLOW_BITS", (9, 10), "newton_adapter.py:5169", "3.1", "overflow bits meaning solver / line-search iteration exhaustion")
+DEFAULT_BOX_HALF_EXTENT_M = _c("DEFAULT_BOX_HALF_EXTENT_M", 0.05, "willsim_adapter.py:139", NON_RETIRING, "box half extent when authored geometry omits it", _J_DEFAULT)
+DEFAULT_PRIMITIVE_RADIUS_M = _c("DEFAULT_PRIMITIVE_RADIUS_M", 0.05, "willsim_adapter.py:142", NON_RETIRING, "sphere/capsule/cylinder/sub-shape radius default", _J_DEFAULT)
+DEFAULT_PRIMITIVE_HEIGHT_M = _c("DEFAULT_PRIMITIVE_HEIGHT_M", 0.1, "willsim_adapter.py:146", NON_RETIRING, "capsule/cylinder height default", _J_DEFAULT)
+DEFAULT_OPEN_BOX_INNER_SIZE_M = _c("DEFAULT_OPEN_BOX_INNER_SIZE_M", 0.2, "willsim_adapter.py:149", NON_RETIRING, "open container inner size default (characteristic extents)", _J_DEFAULT)
+DEFAULT_OPEN_BOX_WALL_THICKNESS_M = _c("DEFAULT_OPEN_BOX_WALL_THICKNESS_M", 0.02, "willsim_adapter.py:150", NON_RETIRING, "open container wall thickness default (characteristic extents)", _J_DEFAULT)
+DEFAULT_UNKNOWN_EXTENT_M = _c("DEFAULT_UNKNOWN_EXTENT_M", 0.1, "willsim_adapter.py:155", NON_RETIRING, "extent of primitives without explicit dimensions", _J_DEFAULT)
+DEFAULT_BODY_MASS_KG = _c("DEFAULT_BODY_MASS_KG", 1.0, "willsim_adapter.py:994", NON_RETIRING, "mass of bodies with neither mass nor density", _J_DEFAULT)
+INTROSPECT_MASS_FLOOR_KG = _c("INTROSPECT_MASS_FLOOR_KG", 1.0e-6, "willsim_adapter.py:1021", NON_RETIRING, "body mass floor", _J_GUARD)
+RESTITUTION_ASSIGN_TOL = _c("RESTITUTION_ASSIGN_TOL", 1e-9, "willsim_adapter.py:1333", NON_RETIRING, "restitution write threshold", _J_GUARD)
+GOVERNOR_BUFFER_HIGH_WATERMARK = _c("GOVERNOR_BUFFER_HIGH_WATERMARK", 0.80, "willsim_adapter.py:1466", NON_RETIRING, "RuntimeGovernor contact-buffer watermark", _J_GROWTH)
+SPRING_AXIS_NORM_EPS = _c("SPRING_AXIS_NORM_EPS", 1.0e-12, "willsim_adapter.py:2513", NON_RETIRING, "spring axis degeneracy guard", _J_GUARD)
+CONTACT_RESIZE_OCCUPANCY = _c("CONTACT_RESIZE_OCCUPANCY", 0.80, "willsim_adapter.py:2676", NON_RETIRING, "occupancy triggering a governor resize check", _J_GROWTH)
+CONTACT_GROWTH_FACTOR = _c("CONTACT_GROWTH_FACTOR", 2.0, "willsim_adapter.py:2690", NON_RETIRING, "contact capacity growth factor", _J_GROWTH)
+CONTACT_GROWTH_PAD = _c("CONTACT_GROWTH_PAD", 1024, "willsim_adapter.py:2690", NON_RETIRING, "contact capacity growth pad", _J_GROWTH)
+CONTACT_REGROWTH_FACTOR = _c("CONTACT_REGROWTH_FACTOR", 2, "willsim_adapter.py:2704", NON_RETIRING, "contact capacity regrowth factor after a second overflow", _J_GROWTH)
+CONTACT_REGROWTH_PAD = _c("CONTACT_REGROWTH_PAD", 2048, "willsim_adapter.py:2704", NON_RETIRING, "contact capacity regrowth pad", _J_GROWTH)
+STEEL_EAGER_RESIZE_WARMUP_STEPS = _c("STEEL_EAGER_RESIZE_WARMUP_STEPS", 4, "willsim_adapter.py:2769", NON_RETIRING, "steps with per-substep capacity guard", _J_SCHED)
+STEEL_OBSERVABLE_TAIL_STEPS = _c("STEEL_OBSERVABLE_TAIL_STEPS", 2, "willsim_adapter.py:2777", NON_RETIRING, "even observable tail after graphed chunks", _J_SCHED)
+STEEL_GRAPH_CHUNK_MIN_STEPS = _c("STEEL_GRAPH_CHUNK_MIN_STEPS", 10, "willsim_adapter.py:2777", NON_RETIRING, "chunk length using an observable tail", _J_SCHED)
+GRAPH_PAIRS_LARGE = _c("GRAPH_PAIRS_LARGE", 4, "willsim_adapter.py:2800", NON_RETIRING, "ping-pong pairs per captured graph for long chunks", _J_SCHED)
+GRAPH_PAIRS_LARGE_MIN_STEPS = _c("GRAPH_PAIRS_LARGE_MIN_STEPS", 8, "willsim_adapter.py:2800", NON_RETIRING, "remaining steps for the large graph", _J_SCHED)
+GRAPH_PAIRS_MEDIUM = _c("GRAPH_PAIRS_MEDIUM", 2, "willsim_adapter.py:2800", NON_RETIRING, "ping-pong pairs per captured graph for medium chunks", _J_SCHED)
+GRAPH_PAIRS_MEDIUM_MIN_STEPS = _c("GRAPH_PAIRS_MEDIUM_MIN_STEPS", 4, "willsim_adapter.py:2800", NON_RETIRING, "remaining steps for the medium graph", _J_SCHED)
+POLL_EVERY_SUBSTEP_MAX_CHUNK = _c("POLL_EVERY_SUBSTEP_MAX_CHUNK", 16, "willsim_adapter.py:2863", NON_RETIRING, "chunk length polled every substep", _J_SCHED)
+CONTACT_NORMAL_MIN_NORM = _c("CONTACT_NORMAL_MIN_NORM", 1e-9, "willsim_adapter.py:2978", NON_RETIRING, "degenerate contact normal guard", _J_GUARD)
+TIMING_GRAPH_PAIRS = _c("TIMING_GRAPH_PAIRS", 5, "willsim_adapter.py:3131", NON_RETIRING, "ping-pong pairs per pure-timing graph", _J_SCHED)
+GRAPH_DT_MATCH_TOL_S = _c("GRAPH_DT_MATCH_TOL_S", 1e-12, "newton_adapter.py:5420", NON_RETIRING, "graph substep match tolerance", _J_GUARD)
+MUJOCO_NCONMAX_CEIL_LARGE_N = _c("MUJOCO_NCONMAX_CEIL_LARGE_N", 65536, "newton_adapter.py:1617", NON_RETIRING, "MuJoCo contact ceiling for N > 1200 bodies", _J_MUJOCO)
+MUJOCO_NCONMAX_CEIL = _c("MUJOCO_NCONMAX_CEIL", 131072, "newton_adapter.py:1617", NON_RETIRING, "MuJoCo contact ceiling", _J_MUJOCO)
+MUJOCO_LARGE_N_BODIES = _c("MUJOCO_LARGE_N_BODIES", 1200, "newton_adapter.py:1617", NON_RETIRING, "body count of the reduced ceiling", _J_MUJOCO)
+MUJOCO_NCONMAX_MIN = _c("MUJOCO_NCONMAX_MIN", 1024, "newton_adapter.py:1618", NON_RETIRING, "MuJoCo contact floor (single world)", _J_MUJOCO)
+MUJOCO_CONTACTS_PER_BODY = _c("MUJOCO_CONTACTS_PER_BODY", 96, "newton_adapter.py:1618", NON_RETIRING, "MuJoCo contacts per body (single world)", _J_MUJOCO)
+MUJOCO_NJMAX_MIN = _c("MUJOCO_NJMAX_MIN", 4096, "newton_adapter.py:1619", NON_RETIRING, "MuJoCo constraint floor (single world)", _J_MUJOCO)
+MUJOCO_CONSTRAINTS_PER_CONTACT = _c("MUJOCO_CONSTRAINTS_PER_CONTACT", 4, "newton_adapter.py:1619", NON_RETIRING, "MuJoCo constraint rows per contact", _J_MUJOCO)
+MUJOCO_NCONMAX_MIN_BATCHED = _c("MUJOCO_NCONMAX_MIN_BATCHED", 64, "newton_adapter.py:1621", NON_RETIRING, "MuJoCo contact floor per world (batched)", _J_MUJOCO)
+MUJOCO_CONTACTS_PER_BODY_BATCHED = _c("MUJOCO_CONTACTS_PER_BODY_BATCHED", 16, "newton_adapter.py:1621", NON_RETIRING, "MuJoCo contacts per body (batched)", _J_MUJOCO)
+MUJOCO_NJMAX_MIN_BATCHED = _c("MUJOCO_NJMAX_MIN_BATCHED", 256, "newton_adapter.py:1622", NON_RETIRING, "MuJoCo constraint floor per world (batched)", _J_MUJOCO)
+MUJOCO_NCONMAX_SCALED_CEIL = _c("MUJOCO_NCONMAX_SCALED_CEIL", 524288, "newton_adapter.py:1627", NON_RETIRING, "MuJoCo scaled contact ceiling", _J_MUJOCO)
+MUJOCO_NJMAX_SCALED_CEIL = _c("MUJOCO_NJMAX_SCALED_CEIL", 2097152, "newton_adapter.py:1628", NON_RETIRING, "MuJoCo scaled constraint ceiling", _J_MUJOCO)
+MUJOCO_LS_ITERATIONS_MIN = _c("MUJOCO_LS_ITERATIONS_MIN", 10, "newton_adapter.py:1634", NON_RETIRING, "MuJoCo line-search iterations floor", _J_MUJOCO)
+MUJOCO_LS_ITERATIONS_FACTOR = _c("MUJOCO_LS_ITERATIONS_FACTOR", 2, "newton_adapter.py:1634", NON_RETIRING, "MuJoCo line-search iterations per iteration", _J_MUJOCO)
+MUJOCO_FRICTIONLESS_MU = _c("MUJOCO_FRICTIONLESS_MU", 1e-9, "newton_adapter.py:4099", NON_RETIRING, "friction below which condim = 1", _J_MUJOCO)
+MUJOCO_LIMIT_MATCH_TOL = _c("MUJOCO_LIMIT_MATCH_TOL", 1e-4, "newton_adapter.py:4158", NON_RETIRING, "joint-limit range match tolerance", _J_MUJOCO)
+MUJOCO_LIMIT_RESTITUTION_MIN = _c("MUJOCO_LIMIT_RESTITUTION_MIN", 1e-6, "newton_adapter.py:4169", NON_RETIRING, "restitution enabling the limit solimp override", _J_MUJOCO)
+MUJOCO_LIMIT_SOLIMP = _c("MUJOCO_LIMIT_SOLIMP", (0.94, 0.982, 0.001, 0.5, 2.0), "newton_adapter.py:4170", NON_RETIRING, "joint-limit solimp for restitutive limits", _J_MUJOCO)
+MUJOCO_ITERATION_OVERFLOW_BITS = _c("MUJOCO_ITERATION_OVERFLOW_BITS", (9, 10), "newton_adapter.py:5169", NON_RETIRING, "overflow bits meaning solver / line-search iteration exhaustion", _J_MUJOCO)
 
 # ---------------------------------------------------------------------------
 # Elastic / cloth / OGC / Tier C (retire 3.2)

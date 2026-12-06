@@ -83,6 +83,16 @@ class RuntimeGovernor:
         self.current_tier: str = str(plan.coupling.tier)
         self._low_hotspot_streak: int = 0
         self.signals_log: list[str] = []
+        self.last_cfl_sample: RuntimeTelemetrySample | None = None
+        self.cfl_substeps: int = 0
+
+    def observe_cfl(self, sample: RuntimeTelemetrySample, substeps: int) -> None:
+        """Record a frame's dynamic-CFL telemetry (max body speed, thinnest feature, hotspot ratio) and level."""
+        self.last_cfl_sample = sample
+        substeps = int(substeps)
+        if self.cfl_substeps and substeps != self.cfl_substeps:
+            self.signals_log.append("dynamic_cfl_refined" if substeps > self.cfl_substeps else "dynamic_cfl_relaxed")
+        self.cfl_substeps = substeps
 
     def update(self, sample: RuntimeTelemetrySample) -> GovernorAction:
         """Process one amortized telemetry sample and emit safe closed-loop actions."""

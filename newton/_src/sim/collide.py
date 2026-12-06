@@ -59,6 +59,7 @@ from ..geometry.support_function import (
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
     _shape_contact_pair_count_for_mask,
@@ -390,6 +391,21 @@ def _mesh_surface_velocity(
 
     velocity_local = wp.mesh_eval_velocity(mesh_id, query.face, query.u, query.v)
     return wp.transform_vector(X_ws, wp.cw_mul(velocity_local, scale))
+
+
+@wp.kernel(enable_backward=False)
+def _compose_frozen_body_flags(
+    body_flags: wp.array[wp.int32],
+    body_frozen: wp.array[wp.int32],
+    kinematic_flag: wp.int32,
+    broad_phase_flags: wp.array[wp.int32],
+):
+    """Broad-phase body flags with frozen bodies marked immovable (see ``CollisionPipeline(body_frozen=...)``)."""
+    body = wp.tid()
+    flags = body_flags[body]
+    if body_frozen[body] != 0:
+        flags = flags | kinematic_flag
+    broad_phase_flags[body] = flags
 
 
 @wp.kernel(enable_backward=False)
@@ -1873,6 +1889,7 @@ class CollisionPipeline:
         speculative_contact_gap_max: float | None = None,
         dynamic_shape_scale: bool = False,
         publish_capacity: bool = True,
+        body_frozen: wp.array[wp.int32] | None = None,
     ):
         """
         Initialize the CollisionPipeline (expert API).
@@ -2052,6 +2069,11 @@ class CollisionPipeline:
                 default :attr:`~newton.Model.rigid_contact_max` and
                 :attr:`~newton.Model.soft_contact_max`. Pass ``False`` for a private
                 pipeline, such as a solver's internal one. Defaults to ``True``.
+            body_frozen: Optional per-body ``int32`` flags of bodies a solver holds frozen (e.g. sleeping
+                islands of quiet worlds). The broad phase then drops every pair whose two shapes are static or
+                frozen, read from the array at each :meth:`collide` (graph-capturable). Frozen bodies are
+                treated as immovable only by this filter; static-kinematic pairs are then filtered as well.
+                ``None`` (default) keeps the model's body flags.
 
         .. experimental::
 
@@ -2157,6 +2179,12 @@ class CollisionPipeline:
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
         self.include_static_kinematic_pairs = include_static_kinematic_pairs
+        self._body_frozen = body_frozen
+        self._broad_phase_body_flags = None
+        if body_frozen is not None and model.body_count:
+            if body_frozen.shape[0] < model.body_count:
+                raise ValueError("body_frozen must hold one flag per body")
+            self._broad_phase_body_flags = wp.zeros(model.body_count, dtype=wp.int32, device=model.device)
         self.speculative_contact_gap_max = speculative_contact_gap_max
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
@@ -3372,6 +3400,20 @@ class CollisionPipeline:
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
+        broad_phase_body_flags = model.body_flags
+        include_static_kinematic_pairs = self.include_static_kinematic_pairs
+        if self._broad_phase_body_flags is not None:
+            # Frozen bodies are immovable for the pair filter: pairs of frozen or static shapes are dropped.
+            wp.launch(
+                _compose_frozen_body_flags,
+                dim=model.body_count,
+                inputs=[model.body_flags, self._body_frozen, wp.int32(int(BodyFlags.KINEMATIC))],
+                outputs=[self._broad_phase_body_flags],
+                device=self.device,
+                record_tape=False,
+            )
+            broad_phase_body_flags = self._broad_phase_body_flags
+            include_static_kinematic_pairs = False
         if isinstance(self.broad_phase, BroadPhaseAllPairs):
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
@@ -3383,8 +3425,8 @@ class CollisionPipeline:
                 self.broad_phase_shape_pairs,
                 self.broad_phase_pair_count,
                 shape_body=model.shape_body,
-                body_flags=model.body_flags,
-                include_static_kinematic_pairs=self.include_static_kinematic_pairs,
+                body_flags=broad_phase_body_flags,
+                include_static_kinematic_pairs=include_static_kinematic_pairs,
                 device=self.device,
                 filter_pairs=self.shape_pairs_excluded,
                 num_filter_pairs=self.shape_pairs_excluded_count,
@@ -3404,8 +3446,8 @@ class CollisionPipeline:
                 self.broad_phase_shape_pairs,
                 self.broad_phase_pair_count,
                 shape_body=model.shape_body,
-                body_flags=model.body_flags,
-                include_static_kinematic_pairs=self.include_static_kinematic_pairs,
+                body_flags=broad_phase_body_flags,
+                include_static_kinematic_pairs=include_static_kinematic_pairs,
                 device=self.device,
                 filter_pairs=self.shape_pairs_excluded,
                 num_filter_pairs=self.shape_pairs_excluded_count,
@@ -3422,8 +3464,8 @@ class CollisionPipeline:
                 self.broad_phase_shape_pairs,
                 self.broad_phase_pair_count,
                 shape_body=model.shape_body,
-                body_flags=model.body_flags,
-                include_static_kinematic_pairs=self.include_static_kinematic_pairs,
+                body_flags=broad_phase_body_flags,
+                include_static_kinematic_pairs=include_static_kinematic_pairs,
                 device=self.device,
                 skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
                 **broad_phase_speculative_kwargs,

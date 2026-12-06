@@ -25,6 +25,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .builders import coupled_builder, elastic_builder, mpm_builder, rigid_builder, routing, seal_builder
 from .builders import legacy_calibration as LC
+from .builders import rigid_conditioning as RC
+from .builders.rigid_device import SLICE_HOLD_FAST, SLICE_HOLD_SLOW, SLICE_NONE
 from .diagnostics import AgentDiagnosticsContract, TimeBreakdownMs
 from .governor import RuntimeGovernor, RuntimeTelemetrySample
 from .introspector import SceneDescriptor, SceneIntrospector
@@ -184,16 +186,32 @@ class WillSimEngine:
         self.prev_body_q_np: Any = None
         self.steel_cfg: Dict[str, Any] = {}
         self.steel_cfl_substeps: int = 1
+        # Dynamic CFL (steel): bound from the recipe, current sub-cycling factor and world slicing
+        self.cfl_bound: Optional[Dict[str, Any]] = None
+        self.cfl_K: int = 1
+        self.cfl_any_slow: bool = False
+        self._cfl_frame_step: int = -1
+        # CFL diagnostics (host side, from the frame readback): substeps run per level, largest ratio read back
+        self._cfl_k_hist: Dict[int, int] = {}
+        self._cfl_eta_seen: Optional[float] = None
+        self._cfl_tally: bool = False
+        # Device pruning / CFL sampling state (rigid_device.RigidRuntime), owned by the steel assembler
+        self.rigid_rt: Any = None
         self.steel_observables: Any = None
+        # Sub-cycled calls of fast worlds step a second solver with its own history (None: one solver)
+        self.solver_fast: Any = None
+        self.steel_observables_fast: Any = None
+        self.steel_observables_last: Any = None
         self.capacity_override_initial: Optional[int] = None
         self.contact_resize_count: int = 0
+        self.row_resize_count: int = 0
         self.mujoco_cfg: Optional[Dict[str, Any]] = None
         self.mpm_recipe: Optional[Dict[str, Any]] = None
         self.mpm_projection_state: Any = None
         self.device_springs_launched: bool = False
         self.profile_stages: bool = False
         self._device_springs: Optional[Dict[str, Any]] = None
-        self._steel_graphs: Dict[Tuple[int, int, float], Any] = {}
+        self._steel_graphs: Dict[Tuple[int, int, float, int, bool], Tuple[Any, bool]] = {}
         self._step_graph: Any = None
         self._step_graph_dt: float = 0.0
         self._step_graph_s0_id: int = 0
@@ -203,6 +221,8 @@ class WillSimEngine:
         self._started = False
 
         self.solver, self.pipe = self._instantiate()
+        if self.backend == "steel":
+            self._init_fast_solver()
         self.legacy_arch: str = routing.BACKEND_TO_LEGACY[self.backend]
 
     # ------------------------------------------------------------------
@@ -274,8 +294,27 @@ class WillSimEngine:
                 self.solver.enrich_state(self.state_0)
                 self.solver.enrich_state(self.state_1)
 
+    def _init_fast_solver(self) -> None:
+        """Second solver for the sub-cycled calls of world-sliced batches (dynamic CFL over several worlds).
+
+        A call advancing only the fast worlds still runs the solver over every world and the hold restores the slow
+        ones, but the solver's step history (persistent friction patches, limit rebounds) would record the discarded
+        motion. Stepping those calls with their own solver leaves the slow worlds' history to the calls that advance
+        them, exactly as in a batch that never sub-cycles.
+        """
+        self.solver_fast = None
+        rt = self.rigid_rt
+        if rt is None or not rt.cfl_active or int(self.metadata.num_worlds) <= 1 or self.solver is None:
+            return
+        try:
+            self.solver_fast = rigid_builder.build_steel_solver(self.model, self.steel_cfg)
+        except Exception as exc:  # one solver for every call: slices then share the step history
+            self.extra["steel_fast_solver_error"] = str(exc)[:180]
+
     def _init_steel_observables(self) -> None:
         self.steel_observables = None
+        self.steel_observables_fast = None
+        self.steel_observables_last = None
         if self.solver is None or self.contacts is None or self.backend != "steel":
             return
         import newton  # noqa: PLC0415
@@ -285,8 +324,14 @@ class WillSimEngine:
                 [newton.solvers.SolverBase.ObservableKind.CONTACT_F],
                 contacts=self.contacts,
             )
+            if self.solver_fast is not None:
+                self.steel_observables_fast = self.solver_fast.observables(
+                    [newton.solvers.SolverBase.ObservableKind.CONTACT_F],
+                    contacts=self.contacts,
+                )
         except Exception as exc:
             self.steel_observables = None
+            self.steel_observables_fast = None
             self.report.s4_unavailable = True
             self.extra["observables_init_error"] = str(exc)[:180]
 
@@ -319,7 +364,7 @@ class WillSimEngine:
             "contact_resize_count": int(self.contact_resize_count),
             "last_raw_contact_count": self.last_raw_contact_count,
             "rigid_contact_max": int(getattr(self.contacts, "rigid_contact_max", 0) or 0),
-            "steel_cfl_substeps": int(self.steel_cfl_substeps),
+            "steel_cfl_substeps": int(self.cfl_K),
         }
         tel = getattr(self.solver, "telemetry", None)
         if tel is not None:
@@ -400,20 +445,28 @@ class WillSimEngine:
     # Contact capacity (RuntimeGovernor watermark)
     # ------------------------------------------------------------------
 
-    def resize_contact_buffers(self, new_cap: int) -> None:
-        """Rebuild the steel pipeline, contacts and solver at a new contact capacity (zero dropped contacts)."""
-        if self.model is None or self.backend != "steel":
-            return
-        nworld = max(1, int(self.steel_cfg.get("nworld", 1)))
-        self.steel_cfg["contact_max"] = int(new_cap)
-        self.steel_cfg["fb_max"] = int(rigid_builder.resized_free_body_constraint_max(int(new_cap), nworld))
+    def _rebuild_steel(self) -> None:
+        """Rebuild the steel pipeline, contacts and solver(s) from ``steel_cfg`` (captured graphs are dropped)."""
         self.solver, self.pipe = rigid_builder.build_steel_pipeline_and_solver(self.model, self.steel_cfg)
+        if self.solver_fast is not None:
+            self.solver_fast = rigid_builder.build_steel_solver(self.model, self.steel_cfg)
         self.contacts = self.pipe.contacts()
         self._init_steel_observables()
         self._step_graph = None
         self._steel_graphs = {}
         self._step_graph_s0_id = 0
         self._step_graph_steps = 0
+
+    def resize_contact_buffers(self, new_cap: int) -> None:
+        """Rebuild the steel pipeline, contacts and solver at a new contact capacity (zero dropped contacts).
+
+        Only the global contact buffer grows: the per-world free-body rows follow the scene's contacts (see
+        :meth:`_maybe_grow_free_body_rows`), so the sweep's shared memory does not depend on the buffer capacity.
+        """
+        if self.model is None or self.backend != "steel":
+            return
+        self.steel_cfg["contact_max"] = int(new_cap)
+        self._rebuild_steel()
         self.contact_resize_count += 1
         self.report.contact_resize_count += 1
         self.extra["effective_rigid_contact_max"] = int(new_cap)
@@ -464,6 +517,27 @@ class WillSimEngine:
                 self.pipe.collide(self.state_0, self.contacts)
         return True
 
+    def _maybe_grow_free_body_rows(self) -> bool:
+        """Grow the per-world free-body rows after a world requested more than allocated (dynamic resize).
+
+        Runs at host polls only (the overflow itself was counted by the poll); the rebuilt solver holds the demand
+        with geometric headroom.
+        """
+        if self.solver is None or self.model is None or self.backend != "steel":
+            return False
+        if not self.plan.buffers.allow_dynamic_resize:
+            return False
+        demands = [rigid_builder.steel_row_demand(s) for s in (self.solver, self.solver_fast) if s is not None]
+        demand = max((d for d in demands if d is not None), default=None)
+        if demand is None:
+            return False
+        self.steel_cfg["fb_max"] = int(rigid_builder.grown_free_body_constraint_max(demand, int(self.steel_cfg["fb_max"])))
+        self._rebuild_steel()
+        self.row_resize_count += 1
+        self.extra["steel_free_body_constraint_max"] = int(self.steel_cfg["fb_max"])
+        self.extra["steel_row_resize_count"] = int(self.row_resize_count)
+        return True
+
     def ensure_contact_capacity(self) -> bool:
         """Grow the contact capacity now if the last collision pass crossed the watermark (steel backend)."""
         return self._maybe_resize_rigid_contacts(recollide_if_overflow=True)
@@ -474,7 +548,11 @@ class WillSimEngine:
 
     def _poll(self) -> None:
         if self.backend == "steel":
+            overflows = int(self.report.buffer_overflow_count)
             rigid_builder.steel_poll(self)
+            if int(self.report.buffer_overflow_count) > overflows:
+                # Only a flagged poll reads the per-world row requests (no extra readback otherwise)
+                self._maybe_grow_free_body_rows()
         else:
             rigid_builder.mujoco_poll(self)
         self.report.polled = True
@@ -512,16 +590,17 @@ class WillSimEngine:
     def _swap(self) -> None:
         self.state_0, self.state_1 = self.state_1, self.state_0
 
-    def _solver_step(self, s_in: Any, s_out: Any, dt: float, observables: Any = None) -> None:
+    def _solver_step(self, s_in: Any, s_out: Any, dt: float, observables: Any = None, solver: Any = None) -> None:
+        solver = self.solver if solver is None else solver
         if self.profile_stages:
             import warp as wp  # noqa: PLC0415
 
             wp.synchronize_device()
             t0 = time.perf_counter()
         if observables is not None:
-            self.solver.step(s_in, s_out, self.control, self.contacts, dt, observables=observables)
+            solver.step(s_in, s_out, self.control, self.contacts, dt, observables=observables)
         else:
-            self.solver.step(s_in, s_out, self.control, self.contacts, dt)
+            solver.step(s_in, s_out, self.control, self.contacts, dt)
         if self.profile_stages:
             wp.synchronize_device()
             self._stage_ms["solve"] += 1000.0 * (time.perf_counter() - t0)
@@ -671,7 +750,202 @@ class WillSimEngine:
             if (not timing) and (n <= LC.POLL_EVERY_SUBSTEP_MAX_CHUNK or s_i == n - 1):
                 self._poll()
 
+    # ------------------------------------------------------------------
+    # Steel substeps: dynamic CFL sub-cycling, world slicing, pruning
+    # ------------------------------------------------------------------
+
+    def _frame_substeps(self) -> int:
+        return max(1, int(self.preference.substeps_per_frame))
+
+    def _cfl_live(self, timing: bool) -> bool:
+        """Frame-boundary CFL readback runs (CUDA sampling active, not a pure-timing run)."""
+        rt = self.rigid_rt
+        return bool(rt is not None and rt.cfl_active and not timing)
+
+    def _steel_calls(self, dt: float) -> List[Tuple[float, int, int]]:
+        """Solver calls ``(dt_call, slice_mode, K)`` of one substep at the current CFL level.
+
+        With slow and fast worlds in one batch, the slow worlds advance in one call at ``dt`` (fast worlds held) and the
+        fast worlds in ``K`` calls at ``dt / K`` (slow worlds held), so every world keeps its own step.
+        """
+        k = max(1, int(self.cfl_K))
+        if k == 1:
+            return [(dt, SLICE_NONE, 1)]
+        if self.cfl_any_slow:
+            return [(dt, SLICE_HOLD_FAST, 1)] + [(dt / k, SLICE_HOLD_SLOW, k)] * k
+        return [(dt / k, SLICE_NONE, k)] * k
+
+    def _cfl_boundary(self, live: bool) -> None:
+        """At a frame boundary: publish this frame's CFL summary and read it back (previous frame's event only)."""
+        spf = self._frame_substeps()
+        if not live or self.step_index <= 0 or self.step_index % spf != 0 or self._cfl_frame_step == self.step_index:
+            return
+        self._cfl_frame_step = self.step_index
+        rt = self.rigid_rt
+        rt.publish_frame()
+        got = rt.read_frame()
+        if got is None or self.cfl_bound is None:
+            return
+        eta_max, v_max, any_slow = got
+        self._cfl_eta_seen = max(self._cfl_eta_seen or 0.0, float(eta_max))
+        k_new = max(1, min(int(self.cfl_bound["k_max"]), RC.cfl_level(eta_max)))
+        self.cfl_any_slow = bool(any_slow and k_new > 1 and int(self.metadata.num_worlds) > 1)
+        self.cfl_K = k_new
+        self.steel_cfl_substeps = k_new
+        self.governor.observe_cfl(
+            RuntimeTelemetrySample(
+                step=int(self.step_index),
+                hotspot_cfl_ratio=float(eta_max),
+                max_body_speed_m_s=float(v_max),
+                min_feature_thickness_m=float(self.cfl_bound["min_feature_thickness_m"]),
+            ),
+            k_new,
+        )
+
+    def _steel_substep(
+        self, dt: float, hooks: StepHooks, *, capture: bool, use_obs: bool = False, check_resize: bool = False
+    ) -> None:
+        """One substep: forcing, collision and solve per sub-cycle call, then pruning / CFL sampling (capturable)."""
+        dev = hooks.device_forcing is not None
+        calls = self._steel_calls(dt)
+        rt = self.rigid_rt
+        if rt is not None:
+            rt.begin_substep()
+        for c_i, (dt_c, mode, k) in enumerate(calls):
+            last = c_i == len(calls) - 1
+            self.state_0.clear_forces()
+            if capture:
+                if dev:
+                    hooks.device_forcing(self.state_0, dt_c)
+            else:
+                self._apply_forcing(self.state_0, dt_c, hooks)
+            if self.pipe is not None and self.contacts is not None:
+                if capture:
+                    self.pipe.collide(self.state_0, self.contacts)
+                else:
+                    self._collide(self.state_0)
+                    if check_resize and last:
+                        self._maybe_resize_rigid_contacts(recollide_if_overflow=True)
+            if rt is not None and c_i == 0:
+                # Islands from the substep's start state, whatever the sub-cycling schedule of the batch
+                rt.label_islands(self.contacts, self.model.shape_body)
+            # Sub-cycled calls (fast worlds) step the second solver when there is one
+            fast = k > 1 and self.solver_fast is not None
+            solver = self.solver_fast if fast else self.solver
+            if self.cfl_bound is not None:
+                # Speculative allowance of this call: base gap plus the bounded sweep of one call
+                solver.contact_gap_gate = RC.cfl_gap_gate(self.cfl_bound, k)
+            # Fetch observables AFTER any resize so the handle is never stale
+            obs_cur = None
+            if use_obs and last:
+                obs_cur = self.steel_observables_fast if fast else self.steel_observables
+                self.steel_observables_last = obs_cur
+            if capture:
+                solver.step(self.state_0, self.state_1, self.control, self.contacts, dt_c)
+            else:
+                try:
+                    self._solver_step(self.state_0, self.state_1, dt_c, observables=obs_cur, solver=solver)
+                except Exception as exc:
+                    self._record_crash(exc)
+                    raise
+            if rt is not None:
+                rt.post_solve(self.state_0, self.state_1, dt_c, mode)
+            self._swap()
+        if dev and hooks.device_post is not None:
+            hooks.device_post()
+        if rt is not None:
+            rt.end_substep(self.state_0)
+        if not capture:
+            self._tally_cfl(1)
+        self.step_index += 1
+        self.sim_time += dt
+        if (not capture) and self.metadata.kinematic_bodies and hooks.host_kinematics is not None:
+            hooks.host_kinematics(self.sim_time)
+
+    def _steel_graph(self, steps: int, dt: float, hooks: StepHooks) -> Tuple[Any, bool]:
+        """Captured graph of ``steps`` substeps at the current CFL level (cached).
+
+        ``flips`` marks graphs that end on the other ping-pong buffer.
+        """
+        import warp as wp  # noqa: PLC0415
+
+        key = (id(self.state_0), int(steps), round(float(dt), 10), int(self.cfl_K), bool(self.cfl_any_slow))
+        entry = self._steel_graphs.get(key)
+        if entry is None:
+            s0, s1, idx, t = self.state_0, self.state_1, self.step_index, self.sim_time
+            wp.synchronize()
+            try:
+                with wp.ScopedCapture() as cap:
+                    for _ in range(int(steps)):
+                        self._steel_substep(dt, hooks, capture=True)
+                flips = self.state_0 is not s0
+            finally:
+                # Capture records without executing: restore the host-side buffer and step bookkeeping
+                self.state_0, self.state_1, self.step_index, self.sim_time = s0, s1, idx, t
+            entry = (cap.graph, flips)
+            self._steel_graphs[key] = entry
+            self._step_graph = cap.graph
+            self._step_graph_dt = dt
+            self._step_graph_s0_id = id(s0)
+            self._step_graph_steps = int(steps)
+        return entry
+
+    def _launch_steel_graph(self, entry: Tuple[Any, bool], steps: int, dt: float) -> None:
+        import warp as wp  # noqa: PLC0415
+
+        graph, flips = entry
+        wp.capture_launch(graph)
+        if flips:
+            self._swap()
+        self._tally_cfl(int(steps))
+        self.step_index += int(steps)
+        self.sim_time += int(steps) * dt
+
+    def _run_steel_chunk_graphed(self, m: int, dt: float, hooks: StepHooks) -> None:
+        """Advance ``m`` substeps (within one CFL frame) through cached CUDA graphs."""
+        rem = int(m)
+        if len(self._steel_calls(dt)) == 1:
+            # One call per substep: even ping-pong chunks keep the s0/s1 parity (no recapture)
+            if rem >= 2:
+                graph_pairs = LC.GRAPH_PAIRS_LARGE if rem >= LC.GRAPH_PAIRS_LARGE_MIN_STEPS else (
+                    LC.GRAPH_PAIRS_MEDIUM if rem >= LC.GRAPH_PAIRS_MEDIUM_MIN_STEPS else 1
+                )
+                graph_steps = 2 * graph_pairs
+                entry = self._steel_graph(graph_steps, dt, hooks)
+                for _ in range(rem // graph_steps):
+                    self._launch_steel_graph(entry, graph_steps, dt)
+                rem -= graph_steps * (rem // graph_steps)
+            for _ in range(rem):
+                self._steel_substep(dt, hooks, capture=False)
+            return
+        # Sub-cycled substeps: one graph per substep (two when a substep ends on the other buffer)
+        for _ in range(rem):
+            self._launch_steel_graph(self._steel_graph(1, dt, hooks), 1, dt)
+
+    def _tally_cfl(self, steps: int) -> None:
+        """Count ``steps`` substeps at the current CFL level (scoring runs only; host bookkeeping, no device read)."""
+        if self._cfl_tally:
+            k = int(self.cfl_K)
+            self._cfl_k_hist[k] = self._cfl_k_hist.get(k, 0) + int(steps)
+
+    def _publish_cfl_diagnostics(self) -> None:
+        """``steel_cfl_k_hist`` (substeps per sub-cycling factor) and, once a frame was read back, ``steel_cfl_eta_max``
+        (largest CFL ratio read back at a frame boundary) in ``extra``."""
+        if self.cfl_bound is None or not self._cfl_k_hist:
+            return
+        self.extra["steel_cfl_k_hist"] = {str(k): int(v) for k, v in sorted(self._cfl_k_hist.items())}
+        if self._cfl_eta_seen is not None:
+            self.extra["steel_cfl_eta_max"] = round(float(self._cfl_eta_seen), 6)
+
     def _step_steel(self, n: int, hooks: StepHooks, timing: bool) -> None:
+        self._cfl_tally = not timing
+        try:
+            self._step_steel_chunks(n, hooks, timing)
+        finally:
+            self._cfl_tally = False
+            self._publish_cfl_diagnostics()
+
+    def _step_steel_chunks(self, n: int, hooks: StepHooks, timing: bool) -> None:
         dt = self.dt
         md = self.metadata
         dev = hooks.device_forcing is not None
@@ -682,13 +956,15 @@ class WillSimEngine:
             and self.plan.buffers.allow_dynamic_resize
             and (rc_max_cur < plan_cap or self.step_index < LC.STEEL_EAGER_RESIZE_WARMUP_STEPS)
         )
+        live = self._cfl_live(timing)
+        spf = self._frame_substeps()
+        start_index = self.step_index
 
-        # Multi-substep CUDA graph chunks; an even observable tail keeps s0/s1 parity (no recapture)
+        # Multi-substep CUDA graph chunks (frame-aligned while the CFL level is read back); an even observable tail
         obs = None if timing else self.steel_observables
         tail_obs = LC.STEEL_OBSERVABLE_TAIL_STEPS if (obs is not None and n >= LC.STEEL_GRAPH_CHUNK_MIN_STEPS) else (0 if obs is None else n)
         can_graph = bool(
             (n - tail_obs) >= 2
-            and self.steel_cfl_substeps == 1
             and (self.preference.allow_cuda_graph or dev)
             and (int(md.num_actuators) == 0 or dev)
             and not md.kinematic_bodies
@@ -705,56 +981,20 @@ class WillSimEngine:
                     if self.step_index < 2:
                         warm = min(rem, 2 - self.step_index)
                         for _ in range(warm):
-                            self._step_steel_single(dt, hooks, use_obs=False, check_resize=True)
+                            self._cfl_boundary(live)
+                            self._steel_substep(dt, hooks, capture=False, check_resize=True)
                         rem -= warm
-                    if rem >= 2:
-                        graph_pairs = LC.GRAPH_PAIRS_LARGE if rem >= LC.GRAPH_PAIRS_LARGE_MIN_STEPS else (
-                            LC.GRAPH_PAIRS_MEDIUM if rem >= LC.GRAPH_PAIRS_MEDIUM_MIN_STEPS else 1
-                        )
-                        graph_steps = 2 * graph_pairs
-                        g_key = (id(self.state_0), graph_steps, round(float(dt), 10))
-                        g_cur = self._steel_graphs.get(g_key)
-                        if g_cur is None:
-                            wp.synchronize()
-                            with wp.ScopedCapture() as cap:
-                                for _ in range(graph_pairs):
-                                    self.state_0.clear_forces()
-                                    if dev:
-                                        hooks.device_forcing(self.state_0, dt)
-                                    if self.pipe is not None and self.contacts is not None:
-                                        self.pipe.collide(self.state_0, self.contacts)
-                                    self.solver.step(self.state_0, self.state_1, self.control, self.contacts, dt)
-                                    if dev and hooks.device_post is not None:
-                                        hooks.device_post()
-                                    self.state_1.clear_forces()
-                                    if dev:
-                                        hooks.device_forcing(self.state_1, dt)
-                                    if self.pipe is not None and self.contacts is not None:
-                                        self.pipe.collide(self.state_1, self.contacts)
-                                    self.solver.step(self.state_1, self.state_0, self.control, self.contacts, dt)
-                                    if dev and hooks.device_post is not None:
-                                        hooks.device_post()
-                            g_cur = cap.graph
-                            if len(self._steel_graphs) >= LC.STEEL_GRAPH_CACHE_SIZE:
-                                self._steel_graphs.clear()
-                            self._steel_graphs[g_key] = g_cur
-                            self._step_graph = g_cur
-                            self._step_graph_dt = dt
-                            self._step_graph_s0_id = id(self.state_0)
-                            self._step_graph_steps = graph_steps
-                        chunks = rem // graph_steps
-                        for _ in range(chunks):
-                            wp.capture_launch(g_cur)
-                        self.step_index += graph_steps * chunks
-                        self.sim_time += (graph_steps * chunks) * dt
-                        rem -= graph_steps * chunks
-                    for _ in range(rem):
-                        self._step_steel_single(dt, hooks, use_obs=False, check_resize=False)
+                    while rem > 0:
+                        self._cfl_boundary(live)
+                        chunk = min(rem, spf - self.step_index % spf) if live else rem
+                        self._run_steel_chunk_graphed(chunk, dt, hooks)
+                        rem -= chunk
                     for t_i in range(tail_obs):
+                        self._cfl_boundary(live)
                         is_last = t_i == tail_obs - 1
                         if is_last and getattr(self.state_0, "body_q", None) is not None and len(self.state_0.body_q) > 0:
                             self.prev_body_q_np = self.state_0.body_q.numpy().copy()
-                        self._step_steel_single(dt, hooks, use_obs=is_last, check_resize=False)
+                        self._steel_substep(dt, hooks, capture=False, use_obs=is_last)
                     self._maybe_resize_rigid_contacts(recollide_if_overflow=False)
                     self._poll()
                     return
@@ -765,43 +1005,22 @@ class WillSimEngine:
                 self._step_graph_steps = 0
                 self._graph_failed = True
 
+        # Eager substeps (also the remainder after a failed graph capture)
         use_obs = not timing
-        for s_i in range(n):
-            is_last = s_i == n - 1
+        n_left = max(0, n - (self.step_index - start_index))
+        for s_i in range(n_left):
+            self._cfl_boundary(live)
+            is_last = s_i == n_left - 1
             if (not timing) and is_last:
                 if getattr(self.state_0, "body_q", None) is not None and len(self.state_0.body_q) > 0:
                     self.prev_body_q_np = self.state_0.body_q.numpy().copy()
             check_r = need_eager_resize_guard or ((not timing) and is_last)
             self._step_steel_single(dt, hooks, use_obs=use_obs, check_resize=check_r)
-            if (not timing) and (n <= LC.POLL_EVERY_SUBSTEP_MAX_CHUNK or is_last):
+            if (not timing) and (n_left <= LC.POLL_EVERY_SUBSTEP_MAX_CHUNK or is_last):
                 self._poll()
 
     def _step_steel_single(self, dt: float, hooks: StepHooks, *, use_obs: bool, check_resize: bool) -> None:
-        k_cfl = max(1, int(self.steel_cfl_substeps))
-        dt_sub = float(dt) / float(k_cfl)
-        dev = hooks.device_forcing is not None
-        for sub_i in range(k_cfl):
-            is_last_sub = sub_i == k_cfl - 1
-            self.state_0.clear_forces()
-            self._apply_forcing(self.state_0, dt_sub, hooks)
-            if self.pipe is not None and self.contacts is not None:
-                self._collide(self.state_0)
-                if check_resize and is_last_sub:
-                    self._maybe_resize_rigid_contacts(recollide_if_overflow=True)
-            # Fetch observables AFTER any resize so the handle is never stale
-            obs_cur = self.steel_observables if (use_obs and is_last_sub) else None
-            try:
-                self._solver_step(self.state_0, self.state_1, dt_sub, observables=obs_cur)
-            except Exception as exc:
-                self._record_crash(exc)
-                raise
-            self._swap()
-        if dev and hooks.device_post is not None:
-            hooks.device_post()
-        self.step_index += 1
-        self.sim_time += dt
-        if self.metadata.kinematic_bodies and hooks.host_kinematics is not None:
-            hooks.host_kinematics(self.sim_time)
+        self._steel_substep(dt, hooks, capture=False, use_obs=use_obs, check_resize=check_resize)
 
     # ------------------------------------------------------------------
     # Pure-timing CUDA graphs
@@ -819,28 +1038,21 @@ class WillSimEngine:
         dev = hooks.device_forcing is not None
         dt = self.dt
         if self.backend == "steel":
-            k_cfl = max(1, int(self.steel_cfl_substeps))
-            dt_sub = float(dt) / float(k_cfl)
-            graph_pairs = LC.TIMING_GRAPH_PAIRS if k_cfl == 1 else 1
+            # One call per substep: the usual ping-pong pairs; sub-cycled substeps: one pair (fixed CFL level)
+            graph_pairs = LC.TIMING_GRAPH_PAIRS if len(self._steel_calls(dt)) == 1 else 1
             graph_substeps = 2 * graph_pairs
+            s0, s1, idx, t = self.state_0, self.state_1, self.step_index, self.sim_time
             try:
                 with wp.ScopedCapture() as capture:
-                    for _ in range(graph_pairs):
-                        for _half in range(2):
-                            for _sub in range(k_cfl):
-                                self.state_0.clear_forces()
-                                if dev:
-                                    hooks.device_forcing(self.state_0, dt_sub)
-                                if self.pipe is not None and self.contacts is not None:
-                                    self.pipe.collide(self.state_0, self.contacts)
-                                self.solver.step(self.state_0, self.state_1, self.control, self.contacts, dt_sub)
-                                self._swap()
-                            if dev and hooks.device_post is not None:
-                                hooks.device_post()
-                return capture.graph, graph_substeps
+                    for _ in range(graph_substeps):
+                        self._steel_substep(dt, hooks, capture=True)
+                graph = capture.graph
             except Exception as exc:
                 self.extra["cuda_graph_capture_error"] = str(exc)[:220]
-                return None, graph_substeps
+                graph = None
+            # The capture records an even number of ping-pong calls; keep the host-side bookkeeping unchanged
+            self.state_0, self.state_1, self.step_index, self.sim_time = s0, s1, idx, t
+            return graph, graph_substeps
 
         graph_pairs = 1 if coupled_probe else LC.TIMING_GRAPH_PAIRS
         graph_substeps = 2 * graph_pairs
@@ -899,8 +1111,22 @@ class WillSimEngine:
                     qacc_ws.zero_()
                 except Exception:
                     pass
-        if self.solver is not None and hasattr(self.solver, "reset"):
-            self.solver.reset()
+        for solver in (self.solver, self.solver_fast):
+            if solver is not None and hasattr(solver, "reset"):
+                solver.reset()
+        if self.rigid_rt is not None:
+            self.rigid_rt.reset()
+        if self.cfl_bound is not None:
+            self.cfl_K = int(self.cfl_bound["k0"])
+            self.cfl_any_slow = (
+                rigid_builder.initial_any_slow(self.cfl_bound, int(self.metadata.num_worlds))
+                if self.rigid_rt is not None
+                else False
+            )
+            self.steel_cfl_substeps = self.cfl_K
+            self._cfl_frame_step = -1
+            self._cfl_k_hist = {}
+            self._cfl_eta_seen = None
         self._step_graph = None
         self._step_graph_s0_id = 0
         self._step_graph_steps = 0

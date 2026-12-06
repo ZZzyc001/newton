@@ -160,6 +160,8 @@ class SceneDescriptor:
     num_dynamic_bodies: int = 0
     num_articulations: int = 0
     max_joint_tree_depth: int = 0
+    max_support_chain: int = 0  # bodies in the longest support chain (stack, pile layers or articulated path)
+    chain_mass_ratio: float = 1.0  # heaviest / lightest body along that chain
     num_particles: int = 0
     num_elements: int = 0
     interface_dofs: int = 0
@@ -208,6 +210,8 @@ class SceneIntrospector:
         has_nonsmooth_contact_or_plasticity: bool = False,
         barrier_stiffness_n_m: float = 0.0,
         support_stiffness_n_m: float = 0.0,
+        max_support_chain: int = 0,
+        chain_mass_ratio: float = 1.0,
     ) -> SceneDescriptor:
         aspect, char_len = (
             estimate_pca_aspect_ratio(deformable_verts)
@@ -304,6 +308,8 @@ class SceneIntrospector:
             num_dynamic_bodies=n_dyn,
             num_articulations=max(0, int(num_articulations)),
             max_joint_tree_depth=max(0, int(max_joint_tree_depth)),
+            max_support_chain=max(0, int(max_support_chain)),
+            chain_mass_ratio=round(max(1.0, float(chain_mass_ratio)), 4),
             num_particles=max(0, int(num_particles)),
             num_elements=max(0, int(num_elements)),
             interface_dofs=max(0, n_iface),
@@ -328,7 +334,7 @@ class SceneIntrospector:
             if model is None:
                 raise ValueError("SceneIntrospector.inspect requires metadata or a model")
             return cls.inspect_model(model)
-        from .builders import mpm_builder, rigid_builder, routing, seal_builder  # noqa: PLC0415
+        from .builders import mpm_builder, rigid_builder, rigid_conditioning, routing, seal_builder  # noqa: PLC0415
         from .policy import UserPreference  # noqa: PLC0415
 
         md = metadata
@@ -393,7 +399,8 @@ class SceneIntrospector:
 
         n_worlds = max(1, int(md.num_worlds))
         n_joints = len(md.joints)
-        rigid_gap_m = rigid_builder.rigid_contact_gap_m(md) if domains == ["rigid"] else None
+        rigid_gap_m = rigid_builder.contact_gap_m(md, pref) if domains == ["rigid"] else None
+        chain = rigid_conditioning.support_chain(md) if "rigid" in domains else None
 
         return cls.inspect_arrays(
             domains_present=tuple(domains),
@@ -414,12 +421,14 @@ class SceneIntrospector:
             fast_dt_s=float(pref.substep_dt_s),
             num_worlds=n_worlds,
             num_articulations=1 if n_joints > 0 else 0,
-            max_joint_tree_depth=min(n_joints, LC.INTROSPECT_MAX_JOINT_TREE_DEPTH),
+            max_joint_tree_depth=rigid_conditioning.joint_tree_depth(md),
             num_particles=n_fluid_particles,
             interface_dofs=iface_dofs,
             has_nonsmooth_contact_or_plasticity=has_nonsmooth,
             barrier_stiffness_n_m=barrier_k_n_m,
             support_stiffness_n_m=support_k,
+            max_support_chain=int(chain["length"]) if chain is not None else 0,
+            chain_mass_ratio=float(chain["mass_ratio"]) if chain is not None else 1.0,
         )
 
     @classmethod

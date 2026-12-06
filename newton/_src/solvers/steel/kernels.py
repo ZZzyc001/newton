@@ -5425,6 +5425,72 @@ def contact_restitution_fires(
 
 
 @wp.func
+def joint_limit_rebound(
+    restitution: float,
+    incident: float,
+    start_rate: float,
+    phi: float,
+    dt: float,
+    velocity_threshold: float,
+    carry: float,
+):
+    """Rebound floor of a restitutive position-limit row (``J v - target >= w``).
+
+    Returns ``(applies, w, rebound)``. A velocity jump carried from the previous step's impact (``carry > 0``) is
+    added to this step's unconstrained rate: ``w = incident + carry``. Otherwise, with the step's unconstrained rate
+    ``u = incident`` and entering rate ``v0 = start_rate`` (``a dt = u - v0``): symplectic Euler moves the row by
+    its step rate, the velocity at the step's middle, so a row that touches its bound or reaches it this step
+    (:func:`contact_restitution_fires`) meets it at ``tau = phi / (|u| dt)`` with velocity
+    ``V_c = v0 + a dt (tau + 1/2)`` and rebounds only when ``V_c < -velocity_threshold``. It lands at the gap
+    ``(1 - tau) dt (-e V_c + a dt (1 - tau) / 2)`` (``w`` = that gap less ``max(phi, 0)``, over ``dt``) and returns
+    the post-impact velocity at the landing step's middle, ``-e V_c + a dt (1/2 - tau)``, whose unreached part
+    :func:`finish_joint_limit_rebound_carry` carries to the next step. Callers keep the speculative floor
+    (``max(w, -bias)``), so the rebound never crosses the bound and a violated row keeps its position correction.
+    Mirrored by ``rigid_conditioning.joint_limit_rebound``.
+    """
+    if carry > 0.0:
+        return wp.vec3(1.0, incident + carry, 0.0)
+    e = wp.clamp(restitution, 0.0, 1.0)
+    if e <= 0.0 or incident >= 0.0:
+        return wp.vec3(0.0, 0.0, 0.0)
+    if not contact_restitution_fires(phi, incident, dt):
+        return wp.vec3(0.0, 0.0, 0.0)
+    tau = float(0.0)
+    if phi > 0.0:
+        tau = wp.min(phi / (-incident * dt), 1.0)
+    a_dt = incident - start_rate
+    impact = start_rate + a_dt * (tau + 0.5)
+    if impact >= -velocity_threshold:
+        return wp.vec3(0.0, 0.0, 0.0)
+    rebound = -e * impact + a_dt * (0.5 - tau)
+    gap_end = wp.max((1.0 - tau) * dt * (-e * impact + 0.5 * a_dt * (1.0 - tau)), 0.0)
+    return wp.vec3(1.0, (gap_end - wp.max(phi, 0.0)) / dt, rebound)
+
+
+@wp.kernel
+def finish_joint_limit_rebound_carry(
+    velocity: wp.array[float],
+    # in/out
+    rebound_carry_next: wp.array[float],
+):
+    """Turn the rebounds recorded by this step's impacts into the velocity jump still owed to the next step.
+
+    Slot ``2 dof + side`` holds the post-impact rate recorded by :func:`joint_limit_rebound` for the DOF's lower
+    (``side 0``, rate ``v``) or upper (``side 1``, rate ``-v``) limit; after the solve it becomes
+    ``max(0, rebound - rate)`` (zero when the landing step already leaves at that rate).
+    """
+    slot = wp.tid()
+    rebound = rebound_carry_next[slot]
+    if rebound <= 0.0:
+        return
+    dof = slot // 2
+    rate = velocity[dof]
+    if slot - 2 * dof == 1:
+        rate = -rate
+    rebound_carry_next[slot] = wp.max(rebound - rate, 0.0)
+
+
+@wp.func
 def world_contact_row_dot(
     world_dof_count: wp.array[int],
     world_dof_indices: wp.array2d[int],
@@ -6170,6 +6236,77 @@ def apply_world_contact_restitution(
         world_rhs[world, i] = -target_vel - rebound_velocity
         if write_row_w != 0:
             world_row_w[world, i] = 1.0
+
+
+@wp.kernel
+def apply_world_joint_limit_restitution(
+    world_constraint_count: wp.array[int],
+    max_constraints: int,
+    world_dof_count: wp.array[int],
+    world_phi: wp.array2d[float],
+    world_row_type: wp.array2d[int],
+    world_target_velocity: wp.array2d[float],
+    world_incident_velocity: wp.array[float],
+    world_dof_indices: wp.array2d[int],
+    world_J: wp.array3d[float],
+    dof_restitution: wp.array[float],
+    velocity_threshold: float,
+    dt: float,
+    write_row_w: int,
+    start_velocity: wp.array[float],
+    rebound_carry: wp.array[float],
+    # in/out
+    world_rhs: wp.array2d[float],
+    world_row_w: wp.array2d[float],
+    rebound_carry_next: wp.array[float],
+):
+    """Apply the rebound rule of :func:`joint_limit_rebound` to the impacting joint-limit rows (opt-in restitution).
+
+    A position-limit row has a single unit Jacobian entry on its DOF (``+1`` at the lower, ``-1`` at the upper
+    bound), whose coefficient is ``e = clamp(steel:joint_limit_restitution, 0, 1)``. The row's bias (``rhs + target``,
+    the speculative ``phi / dt`` or the violation's ``beta phi / dt``) becomes ``min(bias, -w)``, solved rigidly
+    (weight 1), so the solve ends with ``J v - target >= max(w, -bias)``. Carried rebounds are indexed
+    ``2 dof + side`` (side 0 lower, 1 upper). Rows with any other Jacobian (distance limits) keep their bias.
+    """
+    tid = wp.tid()
+    world = tid // max_constraints
+    i = tid - world * max_constraints
+    if i >= world_constraint_count[world]:
+        return
+    if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+        return
+    dof = int(-1)
+    sign = float(0.0)
+    nonzero = int(0)
+    for d in range(world_dof_count[world]):
+        value = world_J[world, i, d]
+        if value != 0.0:
+            nonzero += 1
+            global_dof = world_dof_indices[world, d]
+            if global_dof >= 0 and (value == 1.0 or value == -1.0):
+                dof = global_dof
+                sign = value
+    if nonzero != 1 or dof < 0:
+        return
+    if dof_restitution[dof] <= 0.0:
+        return
+    slot = 2 * dof
+    if sign < 0.0:
+        slot += 1
+    target_vel = world_target_velocity[world, i]
+    incident = sign * world_incident_velocity[dof] - target_vel
+    start_rate = sign * start_velocity[dof] - target_vel
+    rule = joint_limit_rebound(
+        dof_restitution[dof], incident, start_rate, world_phi[world, i], dt, velocity_threshold, rebound_carry[slot]
+    )
+    if rule[0] == 0.0:
+        return
+    bias = world_rhs[world, i] + target_vel
+    world_rhs[world, i] = -target_vel + wp.min(bias, -rule[1])
+    if write_row_w != 0:
+        world_row_w[world, i] = 1.0
+    if rule[2] > 0.0:
+        rebound_carry_next[slot] = rule[2]
 
 
 @wp.kernel
@@ -10339,6 +10476,74 @@ def prepare_fused_diagonal_joint_limits(
 
 
 @wp.kernel
+def apply_fused_diagonal_joint_limit_restitution(
+    world_dof_indices: wp.array2d[int],
+    max_world_dofs: int,
+    fused_limit_dof_mask: wp.array[int],
+    limit_q_index: wp.array[int],
+    joint_limit_lower: wp.array[float],
+    joint_limit_upper: wp.array[float],
+    joint_q: wp.array[float],
+    incident_velocity: wp.array[float],
+    dof_restitution: wp.array[float],
+    velocity_threshold: float,
+    dt: float,
+    active_sides: wp.array2d[int],
+    start_velocity: wp.array[float],
+    rebound_carry: wp.array[float],
+    # in/out
+    lower_rhs: wp.array2d[float],
+    upper_rhs: wp.array2d[float],
+    rebound_carry_next: wp.array[float],
+):
+    """Rebound rule of the diagonal articulation's fused position limits (opt-in joint-limit restitution).
+
+    Runs after :func:`prepare_fused_diagonal_joint_limits`. The lower projection enforces ``v + rhs_lower >= 0`` and
+    the upper one ``-v + rhs_upper >= 0``; an active side with incident rate ``u`` (``v_hat`` at the lower,
+    ``-v_hat`` at the upper bound) gets ``rhs = min(rhs, -w)`` from :func:`joint_limit_rebound`, the rule of
+    :func:`apply_world_joint_limit_restitution`.
+    """
+    element = wp.tid()
+    world = element // max_world_dofs
+    local_dof = element - world * max_world_dofs
+    global_dof = world_dof_indices[world, local_dof]
+    if global_dof < 0:
+        return
+    if fused_limit_dof_mask[global_dof] == 0:
+        return
+    active = active_sides[world, local_dof]
+    if active == 0:
+        return
+    restitution = dof_restitution[global_dof]
+    if restitution <= 0.0:
+        return
+    q_index = limit_q_index[global_dof]
+    if q_index < 0:
+        return
+    q = joint_q[q_index]
+    v = incident_velocity[global_dof]
+    v0 = start_velocity[global_dof]
+    if (active & 1) != 0:
+        slot = 2 * global_dof
+        rule = joint_limit_rebound(
+            restitution, v, v0, q - joint_limit_lower[global_dof], dt, velocity_threshold, rebound_carry[slot]
+        )
+        if rule[0] != 0.0:
+            lower_rhs[world, local_dof] = wp.min(lower_rhs[world, local_dof], -rule[1])
+            if rule[2] > 0.0:
+                rebound_carry_next[slot] = rule[2]
+    if (active & 2) != 0:
+        slot = 2 * global_dof + 1
+        rule = joint_limit_rebound(
+            restitution, -v, -v0, joint_limit_upper[global_dof] - q, dt, velocity_threshold, rebound_carry[slot]
+        )
+        if rule[0] != 0.0:
+            upper_rhs[world, local_dof] = wp.min(upper_rhs[world, local_dof], -rule[1])
+            if rule[2] > 0.0:
+                rebound_carry_next[slot] = rule[2]
+
+
+@wp.kernel
 def snapshot_dense_contact_row_start(
     world_slot_counter: wp.array[int],
     max_constraints: int,
@@ -10552,6 +10757,96 @@ def apply_sparse_diagonal_contact_restitution(
     relative_incident -= target_vel
     if contact_restitution_fires(world_phi[world, row], relative_incident, dt):
         world_rhs[world, row] = -target_vel - rebound_velocity
+
+
+@wp.kernel
+def apply_sparse_diagonal_joint_limit_restitution(
+    world_constraint_count: wp.array[int],
+    max_constraints: int,
+    world_phi: wp.array2d[float],
+    world_row_type: wp.array2d[int],
+    world_target_velocity: wp.array2d[float],
+    world_incident_velocity: wp.array[float],
+    world_dof_indices: wp.array2d[int],
+    dense_offsets: wp.array[int],
+    dense_groups: wp.array[int],
+    dense_dofs: int,
+    dense_J: wp.array3d[float],
+    dof_restitution: wp.array[float],
+    velocity_threshold: float,
+    dt: float,
+    start_velocity: wp.array[float],
+    rebound_carry: wp.array[float],
+    # in/out
+    world_rhs: wp.array2d[float],
+    rebound_carry_next: wp.array[float],
+):
+    """Rebound rule of the dense articulation's limit rows in sparse-diagonal worlds.
+
+    The counterpart of :func:`apply_world_joint_limit_restitution` reading the dense articulation's Jacobian.
+    """
+    tid = wp.tid()
+    world = tid // max_constraints
+    row = tid - world * max_constraints
+    if row >= world_constraint_count[world] or world_row_type[world, row] != PGS_CONSTRAINT_TYPE_JOINT_LIMIT:
+        return
+    dense_offset = dense_offsets[world]
+    dense_group = dense_groups[world]
+    if dense_offset < 0 or dense_group < 0:
+        return
+    dof = int(-1)
+    sign = float(0.0)
+    nonzero = int(0)
+    for local_dof in range(dense_dofs):
+        value = dense_J[dense_group, row, local_dof]
+        if value != 0.0:
+            nonzero += 1
+            global_dof = world_dof_indices[world, dense_offset + local_dof]
+            if global_dof >= 0 and (value == 1.0 or value == -1.0):
+                dof = global_dof
+                sign = value
+    if nonzero != 1 or dof < 0:
+        return
+    if dof_restitution[dof] <= 0.0:
+        return
+    slot = 2 * dof
+    if sign < 0.0:
+        slot += 1
+    target_vel = world_target_velocity[world, row]
+    incident = sign * world_incident_velocity[dof] - target_vel
+    start_rate = sign * start_velocity[dof] - target_vel
+    rule = joint_limit_rebound(
+        dof_restitution[dof], incident, start_rate, world_phi[world, row], dt, velocity_threshold, rebound_carry[slot]
+    )
+    if rule[0] == 0.0:
+        return
+    bias = world_rhs[world, row] + target_vel
+    world_rhs[world, row] = -target_vel + wp.min(bias, -rule[1])
+    if rule[2] > 0.0:
+        rebound_carry_next[slot] = rule[2]
+
+
+@wp.kernel
+def clear_joint_limit_rebound_carry(
+    world_mask: wp.array[wp.bool],
+    world_dof_indices: wp.array2d[int],
+    max_world_dofs: int,
+    # in/out
+    rebound_carry: wp.array[float],
+    rebound_carry_next: wp.array[float],
+):
+    """Drop the carried limit rebounds of the DOFs of the selected worlds (masked solver reset)."""
+    element = wp.tid()
+    world = element // max_world_dofs
+    local_dof = element - world * max_world_dofs
+    if not world_mask[world]:
+        return
+    dof = world_dof_indices[world, local_dof]
+    if dof < 0:
+        return
+    for side in range(2):
+        rebound_carry[2 * dof + side] = 0.0
+        rebound_carry_next[2 * dof + side] = 0.0
 
 
 @wp.kernel

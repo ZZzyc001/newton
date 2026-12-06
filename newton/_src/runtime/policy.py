@@ -81,6 +81,7 @@ class PreconditionerPlan:
     elastic_max_precond_reuse: int
     rigid_pgs_mode: str  # "smem_tiled" | "edge_colored_global_gs" | "none"
     rigid_deterministic_sort: bool
+    world_pruning_mode: str = "off"  # "off" | "world" | "world_island"
 
 
 @dataclass(frozen=True)
@@ -222,6 +223,21 @@ class PolicySynthesizer:
             rigid_pgs = "none"
             rigid_det = False
 
+        # World / island pruning: only batched rigid-only worlds under gravity without prescribed motion can come to
+        # rest; high fidelity freezes whole quiet worlds only, otherwise quiet free-body islands freeze too.
+        actuated = metadata is not None and (int(metadata.num_actuators) > 0 or bool(metadata.kinematic_bodies))
+        if domains != {"rigid"} or desc.gravity_mag <= 0.0 or actuated or desc.num_worlds <= 1:
+            pruning_mode = "off"
+        elif p.priority == "high_fidelity":
+            pruning_mode = "world"
+        else:
+            pruning_mode = "world_island"
+        if pruning_mode != "off":
+            rationale["preconditioner.pruning"] = (
+                f"{desc.num_worlds} rigid worlds under gravity without prescribed motion -> deterministic "
+                f"{'world' if pruning_mode == 'world' else 'world/island'} pruning of quiet bodies."
+            )
+
         # 3. 3-Tier asynchronous coupling selection
         if len(domains) > 1:
             tier, tier_reason = select_coupling_tier(
@@ -308,6 +324,7 @@ class PolicySynthesizer:
                 elastic_max_precond_reuse=reuse_steps,
                 rigid_pgs_mode=rigid_pgs,
                 rigid_deterministic_sort=rigid_det,
+                world_pruning_mode=pruning_mode,
             ),
             coupling=CouplingPlan(
                 tier=tier,

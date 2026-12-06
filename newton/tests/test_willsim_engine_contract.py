@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import importlib
+import math
 from pathlib import Path
 import re
 import sys
@@ -131,7 +132,12 @@ class TestWillSimEngineContract(unittest.TestCase):
         desc = rt.SceneIntrospector.inspect(pile)
         self.assertEqual(desc.domains_present, ("rigid",))
         self.assertEqual(desc.num_dynamic_bodies, 100)
-        self.assertLessEqual(desc.contact_gap_m, self.LC.RIGID_GAP_MAX_M)
+        # Free-fall sink of one substep plus the float32 resolution of the scene extent
+        gap = self.m["rigid_builder"].contact_gap_m(pile, rt.UserPreference())
+        self.assertAlmostEqual(desc.contact_gap_m, round(gap, 6))
+        self.assertGreater(gap, 9.81 * (1.0 / 240.0) ** 2)
+        self.assertLess(gap, 9.81 * (1.0 / 240.0) ** 2 * 1.001)
+        self.assertEqual(desc.max_support_chain, 4)
         self.assertGreater(desc.packing_fraction, 0.05)
 
         cup = _prim(rt, "open_box", (0, 0, 0), {"inner_size_m": [0.3, 0.3, 0.2], "wall_thickness_m": 0.02}, static=True)
@@ -224,7 +230,7 @@ class TestWillSimEngineContract(unittest.TestCase):
         whitelist = {
             "DiscretizationPlan": {"elastic_element", "mpm_p2g_mode", "use_analytic_subvoxel_seal"},
             "PreconditionerPlan": {"mpm_solver", "elastic_precond", "elastic_sa_omega", "elastic_max_precond_reuse",
-                                   "rigid_pgs_mode", "rigid_deterministic_sort"},
+                                   "rigid_pgs_mode", "rigid_deterministic_sort", "world_pruning_mode"},
             "CouplingPlan": {"tier", "initial_substeps_M", "mpm_stride", "extrap_beta", "robin_impedance_gain", "anderson_window"},
             "BufferPlan": {"rigid_contact_max", "free_body_constraint_max", "lazy_vdb_enabled", "lazy_vdb_halo",
                            "max_cfl_safe_skip", "allow_dynamic_resize"},
@@ -233,7 +239,7 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertEqual({f.name for f in dataclasses.fields(getattr(rt, cls_name))}, names, cls_name)
         flat = str(plan.to_dict())
         for forbidden in ("volume_recovery", "voxel_size", "soft_contact_ke", "particle_coupling_omega", "rayleigh",
-                          "contact_gap", "rigid_iterations", "newton_iters", "pcg_iters"):
+                          "contact_gap", "rigid_iterations", "newton_iters", "pcg_iters", "sleeping"):
             self.assertNotIn(forbidden, flat)
         self.assertIsInstance(plan.backend, str)
         with self.assertRaises(dataclasses.FrozenInstanceError):
@@ -254,23 +260,29 @@ class TestWillSimEngineContract(unittest.TestCase):
         for name, entry in reg.items():
             self.assertEqual(entry.name, name)
             self.assertRegex(entry.origin, origin_re)
-            self.assertIn(entry.retire_in, LC.RETIRE_STAGES)
+            self.assertIn(entry.retire_in, LC.CATEGORIES)
             self.assertEqual(getattr(LC, name), entry.value)
+            if entry.retire_in == LC.NON_RETIRING:
+                self.assertTrue(entry.justification, name)
         expected = {
             "MPM_LARGE_FSI_PARTICLE_THRESHOLD": 15000, "SEAL_VOLUME_RECOVERY_TARGET": 0.91,
             "LARGE_FSI_VOLUME_RECOVERY_TARGET": 0.96, "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
-            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "LEGACY_PADDING_BODY_MASKING": True, "OGC_HORIZONTAL_PLANE_MIN_NZ": 0.99,
-            "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8": 1, "STEEL_BASE_ITERATIONS": 12, "STEEL_DENSE_PILE_ITERATIONS": 16,
-            "STEEL_SLEEPING_MIN_WORLDS": 128, "STEEL_FB_MAX_MAX": 786432, "CFL_MAX_SUBSTEPS": 64,
-            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0, "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008,
-            "CLOTH_MPM_PROXY_ROUTE": True,
+            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_HORIZONTAL_PLANE_MIN_NZ": 0.99,
+            "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8": 1, "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0,
+            "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008, "CLOTH_MPM_PROXY_ROUTE": True,
         }
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
             self.assertIs(type(getattr(LC, name)), type(val), name)
         self.assertEqual(reg["MPM_LARGE_FSI_PARTICLE_THRESHOLD"].retire_in, "3.3")
         self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
-        self.assertEqual(reg["STEEL_SLEEPING_MIN_WORLDS"].retire_in, "3.1")
+        # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
+        self.assertNotIn("3.1", LC.CATEGORIES)
+        for retired in ("LEGACY_PADDING_BODY_MASKING", "STEEL_BASE_ITERATIONS", "STEEL_DENSE_PILE_ITERATIONS",
+                        "STEEL_SLEEPING_MIN_WORLDS", "STEEL_FB_MAX_MAX", "CFL_MAX_SUBSTEPS", "RIGID_GAP_MAX_M"):
+            self.assertFalse(hasattr(LC, retired), retired)
+            self.assertNotIn(retired, reg)
+        self.assertEqual(reg["MUJOCO_NCONMAX_CEIL"].retire_in, LC.NON_RETIRING)
 
     def test_builders_have_no_bare_tuning_literals(self):
         # Array shapes / indices, rounding digits, unit conversions and diagnostic-message truncation lengths only
@@ -306,23 +318,34 @@ class TestWillSimEngineContract(unittest.TestCase):
         ball = _prim(rt, "sphere", (0, 0, 0.5), {"radius_m": 0.01}, static=False, body=0, vel=(0.0, 0.0, -20.0))
         slab = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.2, 0.2, 0.002]}, static=True)
         md = self._md(primitives=[slab, ball])
-        self.assertEqual(rigid.rigid_cfl_substeps(md, 1.0 / 240.0), LC.CFL_MAX_SUBSTEPS)
-        self.assertAlmostEqual(rigid.rigid_contact_gap_m(md, 1.0 / 240.0), LC.RIGID_THIN_SLAB_GAP_MAX_M)
-        self.assertEqual(rigid.rigid_cfl_substeps(dataclasses.replace(md, num_worlds=2), 1.0 / 240.0), 1)
+        pref = rt.UserPreference()
+        cfl = rigid.cfl_recipe(md, pref)
+        self.assertEqual((cfl["k0"], cfl["k_max"]), (64, 64))
+        self.assertAlmostEqual(cfl["min_feature_thickness_m"], 0.004)
+        self.assertAlmostEqual(rigid.contact_gap_m(md, pref), 9.81 / 240.0**2 + float(np.finfo(np.float32).eps) * cfl["scene_extent_m"])
+        # Batched worlds keep the same per-world bound (sub-cycling is world-sliced on device)
+        self.assertEqual(rigid.cfl_recipe(dataclasses.replace(md, num_worlds=2), pref)["k0"], 64)
 
         plan = SimpleNamespace(
             buffers=SimpleNamespace(rigid_contact_max=4096, free_body_constraint_max=12288, allow_dynamic_resize=True),
-            preconditioner=SimpleNamespace(rigid_deterministic_sort=True, rigid_pgs_mode="smem_tiled"),
+            preconditioner=SimpleNamespace(rigid_deterministic_sort=True, rigid_pgs_mode="smem_tiled", world_pruning_mode="off"),
         )
-        dense = SimpleNamespace(packing_fraction=0.2, num_dynamic_bodies=100)
-        sparse = SimpleNamespace(packing_fraction=0.01, num_dynamic_bodies=100)
-        pref = rt.UserPreference()
-        self.assertEqual(rigid.steel_recipe(md, dense, plan, pref, masked_bodies=0, articulation_count=0)["iterations"], 16)
-        self.assertEqual(rigid.steel_recipe(md, sparse, plan, pref, masked_bodies=0, articulation_count=0)["iterations"], 12)
+        desc = SimpleNamespace(packing_fraction=0.01, num_dynamic_bodies=1, expected_max_contact_degree=8)
+        cfg = rigid.steel_recipe(md, desc, plan, pref)
+        self.assertEqual(cfg["iterations"], 12)
+        self.assertFalse(cfg["contact_warmstart"] or cfg["nesterov_momentum"] or cfg["joint_limit_restitution"])
+        # Rows are the scene's physical need (one sphere: a static support manifold and z / 2 shared ones), not the
+        # plan's contact-buffer share
+        self.assertEqual((cfg["contact_max"], cfg["fb_max"], cfg["art_max"]), (4096, 18, 1))
+        self.assertAlmostEqual(cfg["restitution_velocity_threshold"], cfl["gap_m"] * 240.0)
         scaled = dataclasses.replace(pref, iteration_scale=2.0, capacity_override={"max_contacts": 100})
-        cfg = rigid.steel_recipe(md, sparse, plan, scaled, masked_bodies=0, articulation_count=0)
-        self.assertEqual((cfg["iterations"], cfg["contact_max"], cfg["fb_max"]), (24, 100, 300))
-        self.assertEqual(rigid.resized_free_body_constraint_max(10**9, 1), LC.STEEL_FB_MAX_MAX)
+        cfg = rigid.steel_recipe(md, desc, plan, scaled, rows_cap=1000)
+        # A capacity request sizes the contact buffer only
+        self.assertEqual((cfg["iterations"], cfg["contact_max"], cfg["fb_max"]), (24, 100, 18))
+        self.assertEqual(rigid.steel_recipe(md, desc, plan, scaled)["fb_max"], 18)
+        self.assertEqual(
+            rigid.grown_free_body_constraint_max(900, 600), int(math.ceil(900 * LC.CONTACT_GROWTH_FACTOR))
+        )
         self.assertEqual(rigid.contact_growth_target(None, 100, 1000), 2000)
 
         boxes = self._md(primitives=[dataclasses.replace(ball, body_index=i) for i in range(10)])

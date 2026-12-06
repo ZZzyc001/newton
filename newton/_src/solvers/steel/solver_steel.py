@@ -107,10 +107,13 @@ from .kernels import (
     apply_free_root_damping,
     apply_free_root_transport_to_predictor,
     apply_free_root_velocity_corrections,
+    apply_fused_diagonal_joint_limit_restitution,
     apply_mf_warmstart_impulses,
     apply_sparse_diagonal_contact_restitution,
+    apply_sparse_diagonal_joint_limit_restitution,
     apply_world_contact_restitution,
     apply_world_impulses_to_velocity,
+    apply_world_joint_limit_restitution,
     assign_world_contact_slots,
     build_distance_limit_rows,
     build_joint_limit_rows,
@@ -124,6 +127,7 @@ from .kernels import (
     check_fk_id_source,
     cholesky_loop,
     classify_local_solve_worlds,
+    clear_joint_limit_rebound_carry,
     clear_local_solve_diag,
     collect_propagation_units,
     collect_propagation_units_ordered,
@@ -169,6 +173,7 @@ from .kernels import (
     finalize_world_constraint_counts,
     finalize_world_diag_cfm,
     find_contact_family_segments,
+    finish_joint_limit_rebound_carry,
     flag_invalid_joint_friction,
     flatten_propagation_joint_S,
     flush_propagation_free_body_qd_to_vout,
@@ -1826,6 +1831,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_color_order = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
+    joint_limit_restitution = _ConstructionOption()
+    joint_limit_restitution_velocity_threshold = _StepOption(_finite_non_negative)
+    mf_gs_shared_budget_bytes = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -1873,6 +1881,13 @@ class SolverSteel(SolverBase, CouplingInterface):
 
               ``steel:joint_friction_load_coefficient``, its USD name ``newton:steel:jointFrictionLoadCoefficient``
               and its load law may change without the normal deprecation period.
+
+        One per-DOF attribute sets the rebound of position limits, see ``joint_limit_restitution``:
+
+        - ``steel:joint_limit_restitution`` [-] is the coefficient of restitution ``e`` of the DOF's position
+          limits (default 0, inelastic). It is read only by solvers constructed with
+          ``joint_limit_restitution=True``, which then reverse an impacting limit's velocity to ``-e`` times its
+          incident value; values are clamped to ``[0, 1]``.
 
         The solver reads them from the model at every step, for example
         ``model.steel.rigid_body_angular_damping``. Models built without these attributes use the defaults.
@@ -1973,6 +1988,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 usd_attribute_name="newton:steel:jointFrictionLoadCoefficient",
             )
         )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_limit_restitution",
+                update_flags=ModelFlags.JOINT_DOF_PROPERTIES,
+                namespace=_ATTRIBUTE_NAMESPACE,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+            )
+        )
 
     def __init__(
         self,
@@ -2036,6 +2062,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         nesterov_momentum: bool = False,
         use_edge_colored_pgs: bool = True,
         edge_colored_max_colors: int = 16,
+        joint_limit_restitution: bool = False,
+        joint_limit_restitution_velocity_threshold: float = 0.0,
+        mf_gs_shared_budget_bytes: int | None = None,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2620,10 +2649,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                 few iterations. The ``velocity_iterations`` post-pass runs the same sweep. Every world then
                 runs the general sweep, bypassing the specialized sparse, local and paired-factor solves,
                 and keeps ``8 * (articulation_constraint_max + free_body_constraint_max)`` bytes of sweep
-                history per world. Requires ``solve_mode="serial"``,
+                history per world. Free-body worlds whose rows exceed the shared-memory budget run the
+                edge-colored global-memory sweep instead; it then extrapolates the colored contact rows the
+                same way, projected onto the contact cone, and keeps a further
+                ``8 * free_body_constraint_max`` bytes per world. Requires ``solve_mode="serial"``,
                 ``articulated_contact_response="immediate"`` and ``row_schedule="interleaved"``; other
                 combinations raise :class:`ValueError`. CUDA only: on CPU it raises
                 :class:`NotImplementedError`. Construction-only.
+            joint_limit_restitution: Reverse impacting position limits with the per-DOF coefficient
+                ``steel:joint_limit_restitution`` (see :meth:`register_custom_attributes`): a limit row closing
+                faster than ``joint_limit_restitution_velocity_threshold`` that touches or reaches its bound in the
+                step is split at its time of impact. It lands at the exact post-impact gap ``e (|u| dt - phi)`` and
+                leaves the next step at ``-e`` times its incident (unconstrained) rate ``u``, solved rigidly; the row
+                never crosses its bound and a violated row keeps its position correction. Applies to dense limit rows
+                and to the fused limits of diagonal articulations; models that would select the sparse mass factors
+                keep the dense factors instead. Requires ``velocity_iterations=0`` and the default
+                ``joint_limit_activation_gap=inf``, else raises :class:`ValueError`. ``False`` (default) keeps
+                inelastic limits. Construction-only.
+            joint_limit_restitution_velocity_threshold: Smallest closing rate [m/s or rad/s] of a limit that
+                rebounds. Finite and non-negative; read at every step.
+            mf_gs_shared_budget_bytes: Static shared memory [B] the matrix-free Gauss-Seidel kernel may use before
+                the solve spills to the global-memory sweep. ``None`` (default) keeps the built-in staging bound.
+                Positive. Construction-only.
         """
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
         _validate_solve_mode(solve_mode, articulated_contact_response)
@@ -2824,6 +2871,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "nesterov_momentum requires solve_mode='serial', articulated_contact_response='immediate' "
                 "and row_schedule='interleaved'"
             )
+        self._joint_limit_restitution = bool(joint_limit_restitution)
+        self.joint_limit_restitution_velocity_threshold = joint_limit_restitution_velocity_threshold
+        if self._joint_limit_restitution and self._velocity_iterations > 0:
+            raise ValueError("joint_limit_restitution requires velocity_iterations=0")
+        if self._joint_limit_restitution and np.isfinite(self._joint_limit_activation_gap):
+            # An impact must find its row a step ahead, wherever the DOF comes from: every finite bound keeps its row.
+            raise ValueError("joint_limit_restitution requires joint_limit_activation_gap=inf")
+        self._joint_limit_restitution_coefficients = None
+        self._joint_limit_rebound_carry = None
+        self._joint_limit_rebound_carry_next = None
+        self._joint_limit_start_qd = None
+        if self._joint_limit_restitution and model.joint_dof_count:
+            coefficients = getattr(getattr(model, _ATTRIBUTE_NAMESPACE, None), "joint_limit_restitution", None)
+            if coefficients is None:
+                coefficients = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
+            self._joint_limit_restitution_coefficients = coefficients
+            # Rebound carried from an impact step to the next one, per DOF and side (2 dof + side)
+            self._joint_limit_rebound_carry = wp.zeros(2 * model.joint_dof_count, dtype=wp.float32, device=model.device)
+            self._joint_limit_rebound_carry_next = wp.zeros_like(self._joint_limit_rebound_carry)
+        if mf_gs_shared_budget_bytes is not None and int(mf_gs_shared_budget_bytes) <= 0:
+            raise ValueError("mf_gs_shared_budget_bytes must be positive or None")
+        self._mf_gs_shared_budget_bytes = None if mf_gs_shared_budget_bytes is None else int(mf_gs_shared_budget_bytes)
         if not model.device.is_cuda:
             # CPU fallback: portable twins of the native row kernels cover the core matrix-free solve;
             # features with only native CUDA rows are rejected.
@@ -3312,6 +3381,17 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _friction_gap(self) -> float:
         """Largest gap [m] of a contact with friction rows, as the kernels read it."""
         return float("inf") if self._contact_friction_gap_max is None else self._contact_friction_gap_max
+
+    @property
+    def _joint_limit_restitution_active(self) -> bool:
+        """Whether the opt-in joint-limit rebound kernels run (restitutive limits on a model with joint DOFs)."""
+        return bool(
+            self._joint_limit_restitution
+            and self._enable_joint_limits
+            and self._v_hat is not None
+            and self._joint_limit_restitution_coefficients is not None
+            and self._joint_limit_rebound_carry is not None
+        )
 
     @property
     def _contact_gap_limit(self) -> float:
@@ -3834,6 +3914,19 @@ class SolverSteel(SolverBase, CouplingInterface):
             # The torsion status is solver-wide; a cause that persists latches again on the next step.
             self._device_torsion.clear_status()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._joint_limit_rebound_carry is not None:
+            # Carried limit rebounds belong to the history of the selected worlds.
+            if world_mask is None:
+                self._joint_limit_rebound_carry.zero_()
+                self._joint_limit_rebound_carry_next.zero_()
+            elif self._world_count > 0 and self._max_world_dofs > 0:
+                wp.launch(
+                    clear_joint_limit_rebound_carry,
+                    dim=self._world_count * self._max_world_dofs,
+                    inputs=[world_mask, self._world_dof_indices, self._max_world_dofs],
+                    outputs=[self._joint_limit_rebound_carry, self._joint_limit_rebound_carry_next],
+                    device=self.model.device,
+                )
         if self._sleeping is not None:
             if world_mask is None:
                 self._sleeping.wake()
@@ -5946,6 +6039,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             not self._kernel_overrides.get("sparse_mass_matrix", True)
             or self._sparse_diagonal_contact_solve
             or self._nesterov_momentum
+            # The sparse limit rows carry no rebound targets, so restitutive limits keep the dense factors.
+            or self._joint_limit_restitution
         ):
             return
         if _model_has_bilateral_constraints(model) or self._distance_limit_count:
@@ -6827,9 +6922,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             # CUDA static __shared__ limit is 48 KiB (49152 B); fall back to global-memory portable kernel
             # above _COLORED_STAGING_BYTES (44 KiB) to prevent NVRTC error 6 on large scenes (N >= 500 bodies).
-            self._use_global_mf_gs_fallback = (not model.device.is_cuda) or (
-                _mfgs_static_bytes > _COLORED_STAGING_BYTES
+            spill_bytes = (
+                _COLORED_STAGING_BYTES if self._mf_gs_shared_budget_bytes is None else self._mf_gs_shared_budget_bytes
             )
+            self._use_global_mf_gs_fallback = (not model.device.is_cuda) or (_mfgs_static_bytes > spill_bytes)
             if self._use_global_mf_gs_fallback:
                 # Global-memory fallback: _launch_mf_gs_phase runs the portable twin without static __shared__.
                 self._pack_mf_meta_kernel = None
@@ -6853,6 +6949,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                         max_bodies=max(1, (self._max_world_dofs + 5) // 6),
                         max_colors=self._edge_colored_max_colors,
                         device=model.device,
+                        # nesterov_momentum carries over to the global-memory sweep (in-place color passes when
+                        # run-to-run deterministic)
+                        momentum=self._nesterov_momentum,
+                        deterministic=self._ordered_rows,
                     )
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
@@ -7771,12 +7871,27 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
+        if self._joint_limit_restitution_active:
+            # The rebounds carried by the previous step's impacts become this step's floors; impacts read the
+            # step's start velocity next to v_hat.
+            wp.copy(self._joint_limit_rebound_carry, self._joint_limit_rebound_carry_next)
+            self._joint_limit_rebound_carry_next.zero_()
+            self._joint_limit_start_qd = stage3_qd
         self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
         if self._contact_torsion_enabled:
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
         self._solve_matrix_free(state_in, state_aug, contacts, dt)
+        if self._joint_limit_restitution_active:
+            # The part of each impact's rebound the landing step did not reach is owed to the next step.
+            wp.launch(
+                finish_joint_limit_rebound_carry,
+                dim=self._joint_limit_rebound_carry_next.shape[0],
+                inputs=[self._v_out],
+                outputs=[self._joint_limit_rebound_carry_next],
+                device=model.device,
+            )
 
         # Stage 7: convert the solved velocity to accelerations, integrate and publish.
         self._profile_stage("integrate")
@@ -8599,6 +8714,31 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._rhs],
                 device=model.device,
             )
+            if self._joint_limit_restitution_active:
+                wp.launch(
+                    apply_sparse_diagonal_joint_limit_restitution,
+                    dim=self._world_count * self._articulation_constraint_max,
+                    inputs=[
+                        self._constraint_count,
+                        self._articulation_constraint_max,
+                        self._phi,
+                        self._row_type,
+                        self._target_velocity,
+                        self._v_hat,
+                        self._world_dof_indices,
+                        self._sparse_diagonal_dense_offsets,
+                        self._sparse_diagonal_dense_groups,
+                        self._sparse_diagonal_dense_size,
+                        self._J_by_size[self._sparse_diagonal_dense_size],
+                        self._joint_limit_restitution_coefficients,
+                        self.joint_limit_restitution_velocity_threshold,
+                        dt,
+                        self._joint_limit_start_qd,
+                        self._joint_limit_rebound_carry,
+                    ],
+                    outputs=[self._rhs, self._joint_limit_rebound_carry_next],
+                    device=model.device,
+                )
         else:
             wp.launch(
                 apply_world_contact_restitution,
@@ -8620,6 +8760,30 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._rhs, self._row_w],
                 device=model.device,
             )
+            if self._joint_limit_restitution_active:
+                wp.launch(
+                    apply_world_joint_limit_restitution,
+                    dim=self._world_count * self._articulation_constraint_max,
+                    inputs=[
+                        self._constraint_count,
+                        self._articulation_constraint_max,
+                        self._world_dof_count,
+                        self._phi,
+                        self._row_type,
+                        self._target_velocity,
+                        self._v_hat,
+                        self._world_dof_indices,
+                        self._J_world,
+                        self._joint_limit_restitution_coefficients,
+                        self.joint_limit_restitution_velocity_threshold,
+                        dt,
+                        int(self._regularization_enabled),
+                        self._joint_limit_start_qd,
+                        self._joint_limit_rebound_carry,
+                    ],
+                    outputs=[self._rhs, self._row_w, self._joint_limit_rebound_carry_next],
+                    device=model.device,
+                )
         wp.copy(self._v_out, self._v_hat)
         if self._contact_warmstart:
             # The solve updates the velocity from impulse deltas, so the seeded impulses'
@@ -10294,6 +10458,33 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
+            if self._joint_limit_restitution_active:
+                wp.launch(
+                    apply_fused_diagonal_joint_limit_restitution,
+                    dim=self._world_count * self._max_world_dofs,
+                    inputs=[
+                        self._world_dof_indices,
+                        self._max_world_dofs,
+                        self._fused_diagonal_limit_dof_mask,
+                        limit_q_index,
+                        model.joint_limit_lower,
+                        model.joint_limit_upper,
+                        state_in.joint_q,
+                        self._v_hat,
+                        self._joint_limit_restitution_coefficients,
+                        self.joint_limit_restitution_velocity_threshold,
+                        dt,
+                        self._fused_diagonal_limit_active,
+                        self._joint_limit_start_qd,
+                        self._joint_limit_rebound_carry,
+                    ],
+                    outputs=[
+                        self._fused_diagonal_limit_lower_rhs,
+                        self._fused_diagonal_limit_upper_rhs,
+                        self._joint_limit_rebound_carry_next,
+                    ],
+                    device=model.device,
+                )
 
         def launch_limits(mode):
             for size in limit_sizes:
@@ -12649,6 +12840,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=dev,
         )
         use_ec = self._use_edge_colored_pgs and self._edge_colored_pgs is not None
+        momentum = use_ec and self._edge_colored_pgs.momentum
         if use_ec:
             self._edge_colored_pgs.color_active_contacts(
                 self._mf_contact_rows_end,
@@ -12675,10 +12867,29 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=dev,
             )
 
+        if momentum:
+            self._edge_colored_pgs.momentum_begin(self._mf_impulses)
+
         for it in range(int(iterations)):
             global_iter = int(iteration_offset) + it
             active_fric = int(global_iter >= int(friction_start_iteration))
             if use_ec:
+                if momentum and it > 0:
+                    # 0. Nesterov start point of this sweep (restart when friction switches on, as the shared sweep)
+                    self._edge_colored_pgs.momentum_extrapolate(
+                        force_restart=global_iter == int(friction_start_iteration),
+                        mf_contact_rows_end=self._mf_contact_rows_end,
+                        mf_constraint_count=self._mf_constraint_count,
+                        mf_row_type=self._mf_row_type,
+                        mf_row_parent=self._mf_row_parent,
+                        mf_row_mu=self._mf_row_mu,
+                        mf_dof_a=self._mf_dof_a,
+                        mf_dof_b=self._mf_dof_b,
+                        mf_MiJt_a=self._mf_MiJt_a,
+                        mf_MiJt_b=self._mf_MiJt_b,
+                        v_scratch=self._cpu_mf_gs_v,
+                        mf_impulses=self._mf_impulses,
+                    )
                 # 1. Conflict-free omega=1.0 in-place parallel Gauss-Seidel on edge-colored contacts
                 self._edge_colored_pgs.sweep_colored(
                     mf_contact_rows_end=self._mf_contact_rows_end,

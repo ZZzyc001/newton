@@ -245,7 +245,6 @@ class ModelMetadata:
         gravity: Gravity vector [m/s^2].
         primitives, deformables, fluids, springs, joints: Entity descriptors (world 0).
         kinematic_bodies: World-0 body indices with prescribed kinematics.
-        legacy_padding_bodies: Phase-1-only global body indices of parked batch padding bodies (retired in 3.1).
         world_initial_overrides: Per-world initial pose/velocity overrides keyed by world then body index.
         aux_models: Auxiliary models built by the front-end, e.g. ``{"cloth_only_batched": (Model, ModelMetadata)}``.
         declared_media: Media tags declared by the scene author in addition to the entities present.
@@ -262,7 +261,6 @@ class ModelMetadata:
     springs: List[SpringMeta] = field(default_factory=list)
     joints: List[JointMeta] = field(default_factory=list)
     kinematic_bodies: List[int] = field(default_factory=list)
-    legacy_padding_bodies: List[int] = field(default_factory=list)
     world_initial_overrides: Dict[int, Dict[int, Dict[str, Any]]] = field(default_factory=dict)
     aux_models: Dict[str, Any] = field(default_factory=dict)
     declared_media: Tuple[str, ...] = ()

@@ -10,6 +10,9 @@ large rigid-body worlds:
   2. Zero-contact bodies are skipped completely (O(1) sparse overhead, zero scaling cliff).
   3. Per-world deterministic contact ordering guarantees cross-world isolation and bit-exact
      reproducibility independent of narrow-phase thread scheduling.
+  4. Optional (opt-in, off by default) projected Nesterov momentum with gradient restart on the colored
+     rows, the global-memory counterpart of ``SolverSteel(nesterov_momentum=True)``'s shared-memory sweep
+     (:func:`colored_pgs_reference` is its NumPy mirror).
 """
 
 from __future__ import annotations
@@ -17,11 +20,17 @@ from __future__ import annotations
 import numpy as np
 
 __all__ = [
+    "MOMENTUM_DOT_CHUNK_ROWS",
+    "colored_pgs_reference",
     "deterministic_contact_order_cpu",
     "edge_color_contacts_cpu",
-    "verify_edge_coloring_cpu",
     "get_edge_colored_pgs_kernels",
+    "verify_edge_coloring_cpu",
 ]
+
+# Rows one thread folds into a partial of a world's momentum-restart dot product (a fixed split keeps the sum
+# order, hence the restart decision, independent of thread scheduling).
+MOMENTUM_DOT_CHUNK_ROWS = 256
 
 
 def deterministic_contact_order_cpu(
@@ -122,6 +131,60 @@ def verify_edge_coloring_cpu(body_a: np.ndarray, body_b: np.ndarray, colors: np.
     return True
 
 
+def colored_pgs_reference(
+    delassus: np.ndarray,
+    rhs: np.ndarray,
+    colors: np.ndarray,
+    iterations: int,
+    *,
+    momentum: bool = False,
+    impulses: np.ndarray | None = None,
+    restart_iteration: int = -1,
+) -> np.ndarray:
+    """NumPy mirror of the edge-colored sweep of normal contact rows, with the opt-in Nesterov momentum.
+
+    Solves ``lam >= 0, w = A lam + rhs >= 0, lam w = 0`` by projected Gauss-Seidel over the color classes in
+    ascending order (rows of one class share no dynamic body, so ``A[i, j] = 0`` inside a class and the class is
+    updated at once, as the conflict-free parallel pass does); rows with color ``-1`` are not swept here.
+
+    With ``momentum``, every sweep after the first starts from the projected extrapolation
+    ``y = max(lam + beta_k (lam - lam_prev), 0)``, ``beta_k = (k - 1) / (k + 2)`` (0 for ``k <= 1``), where ``k``
+    counts the sweeps since the last restart: ``k`` returns to 0 when the previous sweep's correction opposed its
+    extrapolation (``(lam - y_prev) . (y_prev - lam_prev) < 0``, O'Donoghue-Candes gradient restart) and at
+    ``restart_iteration`` (the sweep friction switches on). Only colored rows are extrapolated.
+
+    Returns:
+        Impulses before the first sweep and after each sweep, shape ``(iterations + 1, n)``.
+    """
+    a = np.asarray(delassus, dtype=np.float64)
+    b = np.asarray(rhs, dtype=np.float64)
+    col = np.asarray(colors, dtype=np.int64)
+    n = len(b)
+    lam = np.zeros(n) if impulses is None else np.asarray(impulses, dtype=np.float64).copy()
+    diag = np.diag(a)
+    prev = lam.copy()
+    ext = np.zeros(n)
+    k = 0
+    colored = col >= 0
+    hist = [lam.copy()]
+    for it in range(int(iterations)):
+        if momentum and it > 0:
+            dot = float(np.sum((lam - prev - ext) * ext))
+            k = 0 if (dot < 0.0 or it == int(restart_iteration)) else k + 1
+            beta = (k - 1.0) / (k + 2.0) if k > 1 else 0.0
+            y = np.where(colored, np.maximum(lam + beta * (lam - prev), 0.0), lam)
+            prev = lam.copy()
+            ext = y - lam
+            lam = y
+        for c in sorted({int(x) for x in col[colored]}):
+            idx = np.flatnonzero(col == c)
+            with np.errstate(all="ignore"):
+                res = a[idx] @ lam + b[idx]
+            lam[idx] = np.maximum(lam[idx] - res / diag[idx], 0.0)
+        hist.append(lam.copy())
+    return np.asarray(hist)
+
+
 _EC_PGS_KERNELS = None
 
 
@@ -132,6 +195,9 @@ def get_edge_colored_pgs_kernels():
         return _EC_PGS_KERNELS
 
     import warp as wp
+
+    # Postponed annotations are resolved in module globals by Warp; expose the lazily imported module there.
+    globals()["wp"] = wp
 
     from .friction import friction_pair_candidate
     from .friction_patches import patch_normal_load
@@ -354,12 +420,225 @@ def get_edge_colored_pgs_kernels():
                         + mf_MiJt_b[world, sib, k] * d1_imp
                     )
 
+    @wp.func
+    def _momentum_friction_head(
+        m_end: int,
+        mf_row_type: wp.array2d[int],
+        mf_row_parent: wp.array2d[int],
+        row_color: wp.array2d[int],
+        world: int,
+        row: int,
+    ) -> int:
+        """Head row (``parent + 1``) of the colored friction pair the friction pass sweeps with ``row`` (-1: none)."""
+        if row < 0 or row >= m_end:
+            return -1
+        if mf_row_type[world, row] != PGS_CONSTRAINT_TYPE_FRICTION:
+            return -1
+        parent = mf_row_parent[world, row]
+        head = parent + 1
+        if parent < 0 or parent + 2 >= m_end:
+            return -1
+        if row != head and row != parent + 2:
+            return -1
+        if row_color[world, parent] < 0:
+            return -1
+        if mf_row_type[world, head] != PGS_CONSTRAINT_TYPE_FRICTION or mf_row_parent[world, head] != parent:
+            return -1
+        return head
+
+    @wp.kernel(enable_backward=False)
+    def momentum_init_kernel(
+        mf_impulses: wp.array2d[float],
+        mom_prev: wp.array2d[float],
+        mom_ext: wp.array2d[float],
+        mom_k: wp.array[int],
+    ):
+        """Momentum history at the start of a solve: no previous sweep, no extrapolation."""
+        world, cur = wp.tid()
+        mom_prev[world, cur] = mf_impulses[world, cur]
+        mom_ext[world, cur] = 0.0
+        if cur == 0:
+            mom_k[world] = 0
+
+    @wp.kernel(enable_backward=False)
+    def momentum_dot_partial_kernel(
+        mf_contact_rows_end: wp.array[int],
+        mf_constraint_count: wp.array[int],
+        mf_impulses: wp.array2d[float],
+        mom_prev: wp.array2d[float],
+        mom_ext: wp.array2d[float],
+        chunk_rows: int,
+        partial: wp.array2d[float],
+    ):
+        """Partial of (last sweep's correction) . (its extrapolation) over a fixed chunk of a world's rows."""
+        world, chunk = wp.tid()
+        m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
+        start = chunk * chunk_rows
+        end = wp.min(start + chunk_rows, m_end)
+        acc = float(0.0)
+        for row in range(start, end):
+            e = mom_ext[world, row]
+            acc += (mf_impulses[world, row] - mom_prev[world, row] - e) * e
+        partial[world, chunk] = acc
+
+    @wp.kernel(enable_backward=False)
+    def momentum_restart_kernel(
+        partial: wp.array2d[float],
+        chunk_count: int,
+        force_restart: int,
+        mom_k: wp.array[int],
+        mom_beta: wp.array[float],
+    ):
+        """Gradient restart and the momentum coefficient beta_k = (k - 1) / (k + 2) of a world's next sweep."""
+        world = wp.tid()
+        acc = float(0.0)
+        for chunk in range(chunk_count):
+            acc += partial[world, chunk]
+        k = mom_k[world] + 1
+        if acc < 0.0 or force_restart != 0:
+            k = 0
+        mom_k[world] = k
+        beta = float(0.0)
+        if k > 1:
+            beta = float(k - 1) / float(k + 2)
+        mom_beta[world] = beta
+
+    @wp.kernel(enable_backward=False)
+    def momentum_extrapolate_normal_kernel(
+        mf_contact_rows_end: wp.array[int],
+        mf_constraint_count: wp.array[int],
+        mf_row_type: wp.array2d[int],
+        mf_row_parent: wp.array2d[int],
+        row_color: wp.array2d[int],
+        mom_beta: wp.array[float],
+        mf_impulses: wp.array2d[float],
+        mom_prev: wp.array2d[float],
+        mom_ext: wp.array2d[float],
+    ):
+        """Extrapolate colored normal rows, projected onto lam >= 0; rows outside the momentum keep their impulse."""
+        world, cur = wp.tid()
+        m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
+        if cur >= m_end:
+            return
+        lam = mf_impulses[world, cur]
+        if mf_row_type[world, cur] == PGS_CONSTRAINT_TYPE_CONTACT and row_color[world, cur] >= 0:
+            y = wp.max(lam + mom_beta[world] * (lam - mom_prev[world, cur]), 0.0)
+            mom_prev[world, cur] = lam
+            mom_ext[world, cur] = y - lam
+            mf_impulses[world, cur] = y
+        elif _momentum_friction_head(m_end, mf_row_type, mf_row_parent, row_color, world, cur) < 0:
+            mom_prev[world, cur] = lam
+            mom_ext[world, cur] = 0.0
+
+    @wp.kernel(enable_backward=False)
+    def momentum_extrapolate_friction_kernel(
+        mf_contact_rows_end: wp.array[int],
+        mf_constraint_count: wp.array[int],
+        mf_row_type: wp.array2d[int],
+        mf_row_parent: wp.array2d[int],
+        mf_row_mu: wp.array2d[float],
+        row_color: wp.array2d[int],
+        mom_beta: wp.array[float],
+        mf_impulses: wp.array2d[float],
+        mom_prev: wp.array2d[float],
+        mom_ext: wp.array2d[float],
+    ):
+        """Extrapolate colored friction pairs, projected onto the cone of the extrapolated normal load."""
+        world, cur = wp.tid()
+        m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
+        if _momentum_friction_head(m_end, mf_row_type, mf_row_parent, row_color, world, cur) != cur:
+            return
+        parent = mf_row_parent[world, cur]
+        sib = parent + 2
+        beta = mom_beta[world]
+        lam0 = mf_impulses[world, cur]
+        lam1 = mf_impulses[world, sib]
+        y0 = lam0 + beta * (lam0 - mom_prev[world, cur])
+        y1 = lam1 + beta * (lam1 - mom_prev[world, sib])
+        radius = wp.max(mf_row_mu[world, cur] * patch_normal_load(mf_row_parent, mf_impulses, world, parent), 0.0)
+        mag = wp.sqrt(y0 * y0 + y1 * y1)
+        if mag > radius and mag > 1.0e-12:
+            scale = radius / mag
+            y0 = y0 * scale
+            y1 = y1 * scale
+        mom_prev[world, cur] = lam0
+        mom_prev[world, sib] = lam1
+        mom_ext[world, cur] = y0 - lam0
+        mom_ext[world, sib] = y1 - lam1
+        mf_impulses[world, cur] = y0
+        mf_impulses[world, sib] = y1
+
+    @wp.kernel(enable_backward=False)
+    def momentum_apply_kernel(
+        mf_contact_rows_end: wp.array[int],
+        mf_constraint_count: wp.array[int],
+        mf_row_type: wp.array2d[int],
+        mf_row_parent: wp.array2d[int],
+        row_color: wp.array2d[int],
+        target_color: int,
+        atomic: int,
+        mf_dof_a: wp.array2d[int],
+        mf_dof_b: wp.array2d[int],
+        mf_MiJt_a: wp.array3d[float],
+        mf_MiJt_b: wp.array3d[float],
+        mom_ext: wp.array2d[float],
+        v_scratch: wp.array2d[float],
+    ):
+        """Apply a contact's extrapolation (normal row and its friction pair) to the velocity through each row's
+        response. Per color class (``atomic == 0``) the update is in place and conflict-free (deterministic);
+        ``atomic != 0`` applies every class in one launch with atomic adds."""
+        world, cur = wp.tid()
+        m_end = wp.min(mf_contact_rows_end[world], mf_constraint_count[world])
+        if cur >= m_end or mf_row_type[world, cur] != PGS_CONSTRAINT_TYPE_CONTACT:
+            return
+        color = row_color[world, cur]
+        if color < 0:
+            return
+        if atomic == 0 and color != target_color:
+            return
+        head = int(-1)
+        if _momentum_friction_head(m_end, mf_row_type, mf_row_parent, row_color, world, cur + 1) == cur + 1:
+            if mf_row_parent[world, cur + 1] == cur:
+                head = cur + 1
+        e0 = mom_ext[world, cur]
+        e1 = float(0.0)
+        e2 = float(0.0)
+        if head >= 0:
+            e1 = mom_ext[world, head]
+            e2 = mom_ext[world, head + 1]
+        if e0 == 0.0 and e1 == 0.0 and e2 == 0.0:
+            return
+        da = mf_dof_a[world, cur]
+        db = mf_dof_b[world, cur]
+        for k in range(6):
+            dva = mf_MiJt_a[world, cur, k] * e0
+            dvb = mf_MiJt_b[world, cur, k] * e0
+            if head >= 0:
+                dva += mf_MiJt_a[world, head, k] * e1 + mf_MiJt_a[world, head + 1, k] * e2
+                dvb += mf_MiJt_b[world, head, k] * e1 + mf_MiJt_b[world, head + 1, k] * e2
+            if da >= 0:
+                if atomic != 0:
+                    wp.atomic_add(v_scratch, world, da + k, dva)
+                else:
+                    v_scratch[world, da + k] = v_scratch[world, da + k] + dva
+            if db >= 0:
+                if atomic != 0:
+                    wp.atomic_add(v_scratch, world, db + k, dvb)
+                else:
+                    v_scratch[world, db + k] = v_scratch[world, db + k] + dvb
+
     _EC_PGS_KERNELS = {
         "init_colors": init_edge_colors_kernel,
         "jp_claim": jp_claim_body_winner_kernel,
         "jp_commit": jp_commit_color_kernel,
         "contact_pass": pgs_mf_edge_colored_contact_pass_kernel,
         "friction_pass": pgs_mf_edge_colored_friction_pass_kernel,
+        "momentum_init": momentum_init_kernel,
+        "momentum_dot_partial": momentum_dot_partial_kernel,
+        "momentum_restart": momentum_restart_kernel,
+        "momentum_extrapolate_normal": momentum_extrapolate_normal_kernel,
+        "momentum_extrapolate_friction": momentum_extrapolate_friction_kernel,
+        "momentum_apply": momentum_apply_kernel,
     }
     return _EC_PGS_KERNELS
 
@@ -382,7 +661,18 @@ class EdgeColoredParallelPGS:
         *,
         max_colors: int = 8,
         device: object = "cuda:0",
+        momentum: bool = False,
+        deterministic: bool = True,
     ) -> None:
+        """Allocate the coloring workspace.
+
+        Args:
+            momentum: Opt in to projected Nesterov momentum with gradient restart on the colored rows
+                (:meth:`momentum_begin` / :meth:`momentum_extrapolate`); allocates the per-world sweep history.
+                ``False`` (default) keeps the plain sweep.
+            deterministic: Apply the momentum's velocity change one color class at a time in place (reproducible
+                run to run); ``False`` applies it in one launch with atomic adds.
+        """
         import warp as wp
 
         self.world_count = int(world_count)
@@ -395,6 +685,136 @@ class EdgeColoredParallelPGS:
         self.row_color = wp.full((self.world_count, self.max_mf_rows), -1, dtype=int, device=device)
         self.body_winner = wp.zeros((self.world_count, self.max_bodies), dtype=int, device=device)
         self.colored_count = wp.zeros(1, dtype=int, device=device)
+
+        self.momentum = bool(momentum)
+        self.deterministic = bool(deterministic)
+        if self.momentum:
+            shape = (self.world_count, self.max_mf_rows)
+            self.mom_prev = wp.zeros(shape, dtype=float, device=device)
+            self.mom_ext = wp.zeros(shape, dtype=float, device=device)
+            self.mom_k = wp.zeros(self.world_count, dtype=int, device=device)
+            self.mom_beta = wp.zeros(self.world_count, dtype=float, device=device)
+            self.mom_chunks = max(1, -(-self.max_mf_rows // MOMENTUM_DOT_CHUNK_ROWS))
+            self.mom_partial = wp.zeros((self.world_count, self.mom_chunks), dtype=float, device=device)
+
+    def momentum_begin(self, mf_impulses: object) -> None:
+        """Start a solve's momentum history from the current impulses (no-op without ``momentum``)."""
+        if not self.momentum:
+            return
+        import warp as wp
+
+        wp.launch(
+            self.k["momentum_init"],
+            dim=(self.world_count, self.max_mf_rows),
+            inputs=[mf_impulses, self.mom_prev, self.mom_ext, self.mom_k],
+            device=self.device,
+        )
+
+    def momentum_extrapolate(
+        self,
+        *,
+        force_restart: bool,
+        mf_contact_rows_end: object,
+        mf_constraint_count: object,
+        mf_row_type: object,
+        mf_row_parent: object,
+        mf_row_mu: object,
+        mf_dof_a: object,
+        mf_dof_b: object,
+        mf_MiJt_a: object,
+        mf_MiJt_b: object,
+        v_scratch: object,
+        mf_impulses: object,
+    ) -> None:
+        """Move the impulses (and ``v_scratch``) to the next sweep's projected Nesterov start point.
+
+        Call before every sweep after the first of a solve (after :meth:`color_active_contacts` and
+        :meth:`momentum_begin`). Per world: restart (``k = 0``) when the last sweep's correction opposed its
+        extrapolation or ``force_restart`` (friction switching on), else ``k += 1``; colored normal rows move to
+        ``max(lam + beta_k (lam - lam_prev), 0)`` and their friction pairs to the extrapolation clamped to the cone of
+        the extrapolated normal load, ``beta_k = (k - 1) / (k + 2)``. Overflow rows (no color) keep their impulses.
+        No-op without ``momentum``.
+        """
+        if not self.momentum:
+            return
+        import warp as wp
+
+        rows = (self.world_count, self.max_mf_rows)
+        wp.launch(
+            self.k["momentum_dot_partial"],
+            dim=(self.world_count, self.mom_chunks),
+            inputs=[
+                mf_contact_rows_end,
+                mf_constraint_count,
+                mf_impulses,
+                self.mom_prev,
+                self.mom_ext,
+                MOMENTUM_DOT_CHUNK_ROWS,
+                self.mom_partial,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            self.k["momentum_restart"],
+            dim=self.world_count,
+            inputs=[self.mom_partial, self.mom_chunks, int(bool(force_restart)), self.mom_k, self.mom_beta],
+            device=self.device,
+        )
+        wp.launch(
+            self.k["momentum_extrapolate_normal"],
+            dim=rows,
+            inputs=[
+                mf_contact_rows_end,
+                mf_constraint_count,
+                mf_row_type,
+                mf_row_parent,
+                self.row_color,
+                self.mom_beta,
+                mf_impulses,
+                self.mom_prev,
+                self.mom_ext,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            self.k["momentum_extrapolate_friction"],
+            dim=rows,
+            inputs=[
+                mf_contact_rows_end,
+                mf_constraint_count,
+                mf_row_type,
+                mf_row_parent,
+                mf_row_mu,
+                self.row_color,
+                self.mom_beta,
+                mf_impulses,
+                self.mom_prev,
+                self.mom_ext,
+            ],
+            device=self.device,
+        )
+        passes = range(self.max_colors) if self.deterministic else (-1,)
+        for color in passes:
+            wp.launch(
+                self.k["momentum_apply"],
+                dim=rows,
+                inputs=[
+                    mf_contact_rows_end,
+                    mf_constraint_count,
+                    mf_row_type,
+                    mf_row_parent,
+                    self.row_color,
+                    int(color),
+                    int(not self.deterministic),
+                    mf_dof_a,
+                    mf_dof_b,
+                    mf_MiJt_a,
+                    mf_MiJt_b,
+                    self.mom_ext,
+                    v_scratch,
+                ],
+                device=self.device,
+            )
 
     def color_active_contacts(
         self,

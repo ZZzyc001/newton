@@ -2603,12 +2603,15 @@ class SolverElasticOGC(SolverBase):
                 self._step_graphs[key] = graph
             wp.capture_launch(graph)
             return
-        # Eager (first / ungraphed) steps: host-evaluated control flow; measures the PCG length
+        # Eager (first / ungraphed) steps: host-evaluated control flow; measures the PCG length. A step without
+        # any linear solve (state already in equilibrium, nothing loaded yet) carries no information about it:
+        # stepping stays eager until a step has solved.
         self._record_step(h, graphed=False)
         if self.config.pcg_iters <= 0:
             used = int(self._stats.numpy()[STAT_PCG_MAX])
-            self._pcg_cap = max(int(self._pcg_cap), pow2_ceil(max(1, used)))
-            self._measured = True
+            if used > 0:
+                self._pcg_cap = max(int(self._pcg_cap), pow2_ceil(used))
+                self._measured = True
 
     # ------------------------------------------------------------------
     # Stepping

@@ -482,9 +482,11 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
                      "MPM_BAFFLE_VOXEL_FLOOR_M", "RIGID_MPM_MAX_ITERATIONS", "SEAL_RIGID_GAP_MAX_M"):
             self.assertNotIn(name, reg)
         self.assertFalse([k for k, v in reg.items() if v.retire_in == "3.3"])
+        self.assertEqual(LC.NON_RETIRING, "keep")
         for k, v in reg.items():
-            if v.retire_in == "keep":
-                self.assertIn("[keep: ", v.note, k)
+            self.assertIn(v.retire_in, LC.CATEGORIES, k)
+            if v.retire_in == LC.NON_RETIRING:
+                self.assertTrue(v.justification, k)
         pattern = re.compile(r"\bM[0-6]-\d\d\b|\bG-\d\d\b")
         for rel in ("solvers/implicit_mpm/analytic_sdf_seal.py", "solvers/implicit_mpm/seal_kernels.py",
                     "solvers/implicit_mpm/density_measurement.py", "runtime/builders/seal_builder.py"):

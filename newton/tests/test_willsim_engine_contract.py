@@ -254,7 +254,7 @@ class TestWillSimEngineContract(unittest.TestCase):
         for name, entry in reg.items():
             self.assertEqual(entry.name, name)
             self.assertRegex(entry.origin, origin_re)
-            self.assertIn(entry.retire_in, (*LC.RETIRE_STAGES, "keep"))
+            self.assertIn(entry.retire_in, LC.CATEGORIES)
             self.assertEqual(getattr(LC, name), entry.value)
         expected = {
             "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,

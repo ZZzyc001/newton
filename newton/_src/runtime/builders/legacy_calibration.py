@@ -21,9 +21,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict
 
-__all__ = ["LegacyConstant", "RETIRE_STAGES", "registry"]
+__all__ = ["CATEGORIES", "NON_RETIRING", "LegacyConstant", "RETIRE_STAGES", "registry"]
 
 RETIRE_STAGES = ("3.1", "3.2", "3.3", "3.4")
+NON_RETIRING = "keep"
+CATEGORIES = (*RETIRE_STAGES, NON_RETIRING)
 
 
 @dataclass(frozen=True)
@@ -35,17 +37,22 @@ class LegacyConstant:
     origin: str
     retire_in: str
     note: str = ""
+    justification: str = ""
 
 
 _REGISTRY: Dict[str, LegacyConstant] = {}
 
 
-def _c(name: str, value: Any, origin: str, retire_in: str, note: str = "") -> Any:
-    if retire_in not in RETIRE_STAGES:
-        raise ValueError(f"{name}: unknown retire stage {retire_in!r}")
+def _c(name: str, value: Any, origin: str, retire_in: str, note: str = "", justification: str = "") -> Any:
+    if retire_in not in CATEGORIES:
+        raise ValueError(f"{name}: unknown category {retire_in!r}")
+    if retire_in == NON_RETIRING and not justification:
+        raise ValueError(f"{name}: a non-retiring constant needs a justification")
     if name in _REGISTRY:
         raise ValueError(f"{name}: duplicate legacy constant")
-    _REGISTRY[name] = LegacyConstant(name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=retire_in, note=note)
+    _REGISTRY[name] = LegacyConstant(
+        name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=retire_in, note=note, justification=justification
+    )
     return value
 
 
@@ -222,7 +229,6 @@ VBD_SELF_CONTACT_MARGIN_FACTOR = _c("VBD_SELF_CONTACT_MARGIN_FACTOR", 2.0, "newt
 # grid sizing, capacity and guards kept as non-retiring)
 # ---------------------------------------------------------------------------
 
-_NON_RETIRING_33 = "keep"
 _J_GUARD_33 = "numeric guard against degenerate inputs (no effect on well-posed scenes)"
 _J_DEFAULT_33 = "authoring default or sanitization of an omitted / out-of-range scene input (not solver tuning)"
 _J_CAPACITY_33 = "grid capacity / padding / coordinate-range allocation (memory layout; solutions unchanged when not exceeded)"
@@ -230,55 +236,45 @@ _J_CONVENTION_33 = "MPM sampling convention: two particles per cell per axis (8 
 _J_ENVELOPE_33 = "grid-resolution envelope of the target hardware (memory floor / coarsest admissible cell); clamps the authored spacing request only"
 _J_LAYOUT_33 = "selection between the fixed and sparse storage of the same grid cells (performance; solutions unchanged)"
 
-
-def _keep(name: str, value: Any, origin: str, note: str, justification: str) -> Any:
-    """Register a non-retiring Stage-3.3 constant (category ``"keep"``; the justification follows the note)."""
-    if name in _REGISTRY:
-        raise ValueError(f"{name}: duplicate legacy constant")
-    _REGISTRY[name] = LegacyConstant(
-        name=name, value=value, origin=f"{origin} @cef0c17c", retire_in=_NON_RETIRING_33, note=f"{note} [keep: {justification}]"
-    )
-    return value
-
-
-SEAL_RESOLUTION_VOXELS = _keep(
+SEAL_RESOLUTION_VOXELS = _c(
     "SEAL_RESOLUTION_VOXELS",
     1.0,
     "willsim_adapter.py:481",
+    NON_RETIRING,
     "seal resolution r_s [cells]: a feature thinner than r_s * dx needs the analytic seal (replaces the 0.5 sub-voxel fraction)",
-    "sampling bound of the rasterized collider: solids are resolved down to one cell; thinner walls and gaps fall between samples",
+    justification="sampling bound of the rasterized collider: solids are resolved down to one cell; thinner walls and gaps fall between samples",
 )
 
-QUAT_NORM_EPS = _keep("QUAT_NORM_EPS", 1.0e-12, "newton_adapter.py:111", "degenerate quaternion guard", _J_GUARD_33)
-AXIS_NORM_EPS = _keep("AXIS_NORM_EPS", 1.0e-9, "willsim_adapter.py:456", "degenerate joint axis guard", _J_GUARD_33)
+QUAT_NORM_EPS = _c("QUAT_NORM_EPS", 1.0e-12, "newton_adapter.py:111", NON_RETIRING, "degenerate quaternion guard", justification=_J_GUARD_33)
+AXIS_NORM_EPS = _c("AXIS_NORM_EPS", 1.0e-9, "willsim_adapter.py:456", NON_RETIRING, "degenerate joint axis guard", justification=_J_GUARD_33)
 VERTICAL_AXIS_MIN_FRACTION = _c("VERTICAL_AXIS_MIN_FRACTION", 0.90, "willsim_adapter.py:456", "3.4", "|axis_z| / |axis| above which a joint axis counts as vertical (seal discovery retired it in 3.3; left: Tier C spring and suspended-container spring detection)")
-INTROSPECT_SPACING_FLOOR_M = _keep("INTROSPECT_SPACING_FLOOR_M", 1.0e-4, "willsim_adapter.py:1047", "particle spacing floor", _J_GUARD_33)
-INTROSPECT_VOXEL_PER_SPACING = _keep("INTROSPECT_VOXEL_PER_SPACING", 2.0, "willsim_adapter.py:1048", "voxel size per particle spacing before grid sizing", _J_CONVENTION_33)
-INTROSPECT_PARTICLE_VOLUME_FLOOR_M3 = _keep("INTROSPECT_PARTICLE_VOLUME_FLOOR_M3", 1.0e-12, "willsim_adapter.py:1053", "particle volume floor", _J_GUARD_33)
-MPM_LAZY_VDB_HALO_DEFAULT = _keep("MPM_LAZY_VDB_HALO_DEFAULT", 2, "willsim_adapter.py:1374", "lazy VDB halo without a plan", _J_CAPACITY_33)
-MPM_DOMAIN_MAX_COORD_M = _keep("MPM_DOMAIN_MAX_COORD_M", 20.0, "willsim_adapter.py:1375", "MPM domain coordinate bound", _J_CAPACITY_33)
-MPM_FIXED_GRID_PADDING_MAX = _keep("MPM_FIXED_GRID_PADDING_MAX", 2, "willsim_adapter.py:1387", "fixed-grid padding cap [voxels]", _J_CAPACITY_33)
-MPM_SPARSE_GRID_PADDING_MAX = _keep("MPM_SPARSE_GRID_PADDING_MAX", 4, "willsim_adapter.py:1389", "sparse-grid padding cap [voxels]", _J_CAPACITY_33)
-MPM_DEFAULT_PARTICLE_SPACING_M = _keep("MPM_DEFAULT_PARTICLE_SPACING_M", 0.005, "newton_adapter.py:1671", "particle spacing without continua", _J_DEFAULT_33)
-MPM_PARTICLES_PER_CELL = _keep("MPM_PARTICLES_PER_CELL", 2, "newton_adapter.py:1672", "particles per cell per axis", _J_CONVENTION_33)
-MPM_VOXEL_MIN_M = _keep("MPM_VOXEL_MIN_M", 0.004, "newton_adapter.py:1673", "voxel size floor", _J_ENVELOPE_33)
-MPM_VOXEL_MAX_M = _keep("MPM_VOXEL_MAX_M", 0.02, "newton_adapter.py:1673", "voxel size cap", _J_ENVELOPE_33)
-MPM_RESOLUTION_SCALE_MIN = _keep("MPM_RESOLUTION_SCALE_MIN", 0.25, "newton_adapter.py:1587", "resolution request floor", _J_DEFAULT_33)
-MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M = _keep("MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M", (0.3, 0.3, 0.25), "newton_adapter.py:1689", "open container inner size default (grid sizing)", _J_DEFAULT_33)
-MPM_SPAN_PAD_XY_M = _keep("MPM_SPAN_PAD_XY_M", 0.15, "newton_adapter.py:1721", "horizontal grid span pad", _J_CAPACITY_33)
-MPM_SPAN_PAD_Z_M = _keep("MPM_SPAN_PAD_Z_M", 0.20, "newton_adapter.py:1723", "vertical grid span pad", _J_CAPACITY_33)
-MPM_DEFAULT_SPAN_M = _keep("MPM_DEFAULT_SPAN_M", 0.4, "newton_adapter.py:1721", "grid span without geometry", _J_CAPACITY_33)
-MPM_ACTIVE_CELL_PAD_CELLS = _keep("MPM_ACTIVE_CELL_PAD_CELLS", 16.0, "newton_adapter.py:1724", "active cell pad per axis [cells]", _J_CAPACITY_33)
-MPM_ACTIVE_CELLS_POW2_MIN = _keep("MPM_ACTIVE_CELLS_POW2_MIN", 12, "newton_adapter.py:1725", "active cell exponent floor", _J_CAPACITY_33)
-MPM_ACTIVE_CELLS_POW2_MAX = _keep("MPM_ACTIVE_CELLS_POW2_MAX", 22, "newton_adapter.py:1725", "active cell exponent cap", _J_CAPACITY_33)
-MPM_CELL_COUNT_FLOOR = _keep("MPM_CELL_COUNT_FLOOR", 64.0, "newton_adapter.py:1725", "cell count floor in log2", _J_CAPACITY_33)
-MPM_FIXED_GRID_ENCLOSURE_TOL_M = _keep("MPM_FIXED_GRID_ENCLOSURE_TOL_M", 0.02, "newton_adapter.py:1749", "fill-inside-container tolerance", _J_LAYOUT_33)
-MPM_SPAN_EPS_M = _keep("MPM_SPAN_EPS_M", 1e-6, "newton_adapter.py:1751", "container span guard", _J_GUARD_33)
-MPM_FIXED_GRID_FILL_FRACTION = _keep("MPM_FIXED_GRID_FILL_FRACTION", 0.70, "newton_adapter.py:1753", "fill footprint fraction for a fixed grid", _J_LAYOUT_33)
-MPM_ACTIVE_CELLS_POW2_CAP = _keep("MPM_ACTIVE_CELLS_POW2_CAP", 23, "newton_adapter.py:1765", "scaled active cell exponent cap", _J_CAPACITY_33)
-MPM_MIN_CELLS_FROM_PARTICLES = _keep("MPM_MIN_CELLS_FROM_PARTICLES", 4096, "newton_adapter.py:1771", "cell floor from particle overrides", _J_CAPACITY_33)
-MPM_CELLS_PER_PARTICLE_BLOCK = _keep("MPM_CELLS_PER_PARTICLE_BLOCK", 4, "newton_adapter.py:1771", "cells per ppc^3 particle block", _J_CAPACITY_33)
-MPM_GRID_PADDING = _keep("MPM_GRID_PADDING", 8, "newton_adapter.py:1781", "grid padding before fixed/sparse caps", _J_CAPACITY_33)
+INTROSPECT_SPACING_FLOOR_M = _c("INTROSPECT_SPACING_FLOOR_M", 1.0e-4, "willsim_adapter.py:1047", NON_RETIRING, "particle spacing floor", justification=_J_GUARD_33)
+INTROSPECT_VOXEL_PER_SPACING = _c("INTROSPECT_VOXEL_PER_SPACING", 2.0, "willsim_adapter.py:1048", NON_RETIRING, "voxel size per particle spacing before grid sizing", justification=_J_CONVENTION_33)
+INTROSPECT_PARTICLE_VOLUME_FLOOR_M3 = _c("INTROSPECT_PARTICLE_VOLUME_FLOOR_M3", 1.0e-12, "willsim_adapter.py:1053", NON_RETIRING, "particle volume floor", justification=_J_GUARD_33)
+MPM_LAZY_VDB_HALO_DEFAULT = _c("MPM_LAZY_VDB_HALO_DEFAULT", 2, "willsim_adapter.py:1374", NON_RETIRING, "lazy VDB halo without a plan", justification=_J_CAPACITY_33)
+MPM_DOMAIN_MAX_COORD_M = _c("MPM_DOMAIN_MAX_COORD_M", 20.0, "willsim_adapter.py:1375", NON_RETIRING, "MPM domain coordinate bound", justification=_J_CAPACITY_33)
+MPM_FIXED_GRID_PADDING_MAX = _c("MPM_FIXED_GRID_PADDING_MAX", 2, "willsim_adapter.py:1387", NON_RETIRING, "fixed-grid padding cap [voxels]", justification=_J_CAPACITY_33)
+MPM_SPARSE_GRID_PADDING_MAX = _c("MPM_SPARSE_GRID_PADDING_MAX", 4, "willsim_adapter.py:1389", NON_RETIRING, "sparse-grid padding cap [voxels]", justification=_J_CAPACITY_33)
+MPM_DEFAULT_PARTICLE_SPACING_M = _c("MPM_DEFAULT_PARTICLE_SPACING_M", 0.005, "newton_adapter.py:1671", NON_RETIRING, "particle spacing without continua", justification=_J_DEFAULT_33)
+MPM_PARTICLES_PER_CELL = _c("MPM_PARTICLES_PER_CELL", 2, "newton_adapter.py:1672", NON_RETIRING, "particles per cell per axis", justification=_J_CONVENTION_33)
+MPM_VOXEL_MIN_M = _c("MPM_VOXEL_MIN_M", 0.004, "newton_adapter.py:1673", NON_RETIRING, "voxel size floor", justification=_J_ENVELOPE_33)
+MPM_VOXEL_MAX_M = _c("MPM_VOXEL_MAX_M", 0.02, "newton_adapter.py:1673", NON_RETIRING, "voxel size cap", justification=_J_ENVELOPE_33)
+MPM_RESOLUTION_SCALE_MIN = _c("MPM_RESOLUTION_SCALE_MIN", 0.25, "newton_adapter.py:1587", NON_RETIRING, "resolution request floor", justification=_J_DEFAULT_33)
+MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M = _c("MPM_DEFAULT_OPEN_BOX_INNER_SIZE_M", (0.3, 0.3, 0.25), "newton_adapter.py:1689", NON_RETIRING, "open container inner size default (grid sizing)", justification=_J_DEFAULT_33)
+MPM_SPAN_PAD_XY_M = _c("MPM_SPAN_PAD_XY_M", 0.15, "newton_adapter.py:1721", NON_RETIRING, "horizontal grid span pad", justification=_J_CAPACITY_33)
+MPM_SPAN_PAD_Z_M = _c("MPM_SPAN_PAD_Z_M", 0.20, "newton_adapter.py:1723", NON_RETIRING, "vertical grid span pad", justification=_J_CAPACITY_33)
+MPM_DEFAULT_SPAN_M = _c("MPM_DEFAULT_SPAN_M", 0.4, "newton_adapter.py:1721", NON_RETIRING, "grid span without geometry", justification=_J_CAPACITY_33)
+MPM_ACTIVE_CELL_PAD_CELLS = _c("MPM_ACTIVE_CELL_PAD_CELLS", 16.0, "newton_adapter.py:1724", NON_RETIRING, "active cell pad per axis [cells]", justification=_J_CAPACITY_33)
+MPM_ACTIVE_CELLS_POW2_MIN = _c("MPM_ACTIVE_CELLS_POW2_MIN", 12, "newton_adapter.py:1725", NON_RETIRING, "active cell exponent floor", justification=_J_CAPACITY_33)
+MPM_ACTIVE_CELLS_POW2_MAX = _c("MPM_ACTIVE_CELLS_POW2_MAX", 22, "newton_adapter.py:1725", NON_RETIRING, "active cell exponent cap", justification=_J_CAPACITY_33)
+MPM_CELL_COUNT_FLOOR = _c("MPM_CELL_COUNT_FLOOR", 64.0, "newton_adapter.py:1725", NON_RETIRING, "cell count floor in log2", justification=_J_CAPACITY_33)
+MPM_FIXED_GRID_ENCLOSURE_TOL_M = _c("MPM_FIXED_GRID_ENCLOSURE_TOL_M", 0.02, "newton_adapter.py:1749", NON_RETIRING, "fill-inside-container tolerance", justification=_J_LAYOUT_33)
+MPM_SPAN_EPS_M = _c("MPM_SPAN_EPS_M", 1e-6, "newton_adapter.py:1751", NON_RETIRING, "container span guard", justification=_J_GUARD_33)
+MPM_FIXED_GRID_FILL_FRACTION = _c("MPM_FIXED_GRID_FILL_FRACTION", 0.70, "newton_adapter.py:1753", NON_RETIRING, "fill footprint fraction for a fixed grid", justification=_J_LAYOUT_33)
+MPM_ACTIVE_CELLS_POW2_CAP = _c("MPM_ACTIVE_CELLS_POW2_CAP", 23, "newton_adapter.py:1765", NON_RETIRING, "scaled active cell exponent cap", justification=_J_CAPACITY_33)
+MPM_MIN_CELLS_FROM_PARTICLES = _c("MPM_MIN_CELLS_FROM_PARTICLES", 4096, "newton_adapter.py:1771", NON_RETIRING, "cell floor from particle overrides", justification=_J_CAPACITY_33)
+MPM_CELLS_PER_PARTICLE_BLOCK = _c("MPM_CELLS_PER_PARTICLE_BLOCK", 4, "newton_adapter.py:1771", NON_RETIRING, "cells per ppc^3 particle block", justification=_J_CAPACITY_33)
+MPM_GRID_PADDING = _c("MPM_GRID_PADDING", 8, "newton_adapter.py:1781", NON_RETIRING, "grid padding before fixed/sparse caps", justification=_J_CAPACITY_33)
 
 # ---------------------------------------------------------------------------
 # Multi-rate / tri-media / legacy proxy route (retire 3.4)

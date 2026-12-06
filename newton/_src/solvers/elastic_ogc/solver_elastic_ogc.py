@@ -2264,7 +2264,7 @@ class SolverElasticOGC(SolverBase):
         # 3. Inertia + external forces (resets contact blocks, safety radii and inversion fractions)
         wp.launch(ok["init_inertia"], dim=nv, device=dev,
                   inputs=[self.x_wp, self.x_tilde_wp, self.mass_wp, self.pinned_wp, self.f_ext_wp, float(c_m),
-                          float(np.finfo(np.float32).max), self._grad, self._nodal_diag, self._contact_diag,
+                          float(self._free_bubble()), self._grad, self._nodal_diag, self._contact_diag,
                           self._safety_r, self._alpha_v])
         # 4. Rigid block: generalized mass, joints, gravity / body_f (before the atomic contact terms)
         rb = self.rigid_block
@@ -2340,7 +2340,7 @@ class SolverElasticOGC(SolverBase):
         self._sc_count.zero_()
         d_hat = float(oc.self_contact_d_hat)
         off = float(oc.self_contact_offset)
-        r_broad = off + float(oc.self_contact_broadphase) * d_hat
+        r_broad = self._self_broadphase_radius()
         gam = float(oc.two_sided_gamma)
         r_min = float(oc.min_clearance)
         wp.launch(ok["build_vf_self"], dim=(self.num_verts, self.num_tris), device=dev,
@@ -2545,25 +2545,37 @@ class SolverElasticOGC(SolverBase):
                       inputs=[self.x_wp, self._dx, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_rmin_wp,
                               obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g1), float(g2), self._alpha_v])
         s_det = float(self.config.inversion_guard)
-        if s_det > 0.0:
-            if self.num_tets > 0:
-                wp.launch(self.ek["tet_guard"], dim=self.num_tets, device=dev,
-                          inputs=[self.x_wp, self._dx, self.tets_wp, self.Dm_inv_wp, s_det, self._alpha_v])
-            if self.num_hexes > 0:
-                wp.launch(self.hk["inversion_guard"], dim=self.num_hexes, device=dev,
-                          inputs=[self.x_wp, self.x0_wp, self._dx, self.hexes_wp, self.B_center_wp, s_det, self._alpha_v])
+        if s_det > 0.0 and (self.num_tets > 0 or self.num_hexes > 0):
+            self._inversion_guard(s_det)
         if rb is not None and rb.n_q > 0:
-            if obs is not None and self.num_boundary > 0:
-                wp.launch(ok["rb_soft_step_limit"], dim=self.num_boundary, device=dev,
-                          inputs=[self.x_wp, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_rmin_wp,
-                                  obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g2), *rb.jacobian_args(),
-                                  rb.dq_wp, rb.alpha_wp])
-            rb.static_step_limit(obs, g1)
+            self._rigid_step_fraction()
             rb.update(self._nl_active)
             rb.fk(obs, 1.0 / float(h))
         wp.launch(ok["clamped_update"], dim=nv, device=dev,
                   inputs=[self.x_wp, self._dx, self.pinned_wp, self._safety_r, self._alpha_v, self._nl_active,
                           self._hotspot_buf])
+
+    def _inversion_guard(self, s_det: float) -> None:
+        """Inversion guard on the actual per-vertex step ``alpha_i dx_i`` (bubble clamp folded in): a per-element
+        pass scales each element's vertices, then a global pass returns the largest common fraction that keeps
+        every element above ``s_det det F`` (the per-vertex minima of the first pass can scale an element's
+        vertices unequally; the common fraction is exact). It is 1 unless the first pass left an element unsafe."""
+        import warp as wp
+
+        ek, dev, nv = self.ek, self.device, self.num_verts
+        wp.launch(ek["fold_clamp"], dim=nv, inputs=[self._dx, self._safety_r, self.pinned_wp, self._alpha_v], device=dev)
+        for mode in (0, 1):
+            self._guard_beta.fill_(1.0)
+            self._guard_g.fill_(1.0)
+            if self.num_tets > 0:
+                wp.launch(ek["tet_guard"], dim=self.num_tets, device=dev,
+                          inputs=[self.x_wp, self._dx, self._alpha_v, self.tets_wp, self.Dm_inv_wp, s_det, mode,
+                                  self._guard_beta, self._guard_g])
+            if self.num_hexes > 0:
+                wp.launch(self.hk["inversion_guard"], dim=self.num_hexes, device=dev,
+                          inputs=[self.x_wp, self.x0_wp, self._dx, self._alpha_v, self.hexes_wp, self.B_center_wp, s_det,
+                                  mode, self._guard_beta, self._guard_g])
+            wp.launch(ek["scale_fraction"], dim=nv, inputs=[self._alpha_v, self._guard_beta, self._guard_g], device=dev)
 
     def _predictor_step(self, h: float) -> None:
         """Move the iterate toward the inertial target ``x_hat`` (and ``q_hat``) within the same step bounds as a
@@ -2571,7 +2583,7 @@ class SolverElasticOGC(SolverBase):
         import warp as wp
 
         wp.launch(self.ek["predictor_step"], dim=self.num_verts, device=self.device,
-                  inputs=[self.x_wp, self.x_tilde_wp, self.pinned_wp, float(np.finfo(np.float32).max), self._dx,
+                  inputs=[self.x_wp, self.x_tilde_wp, self.pinned_wp, float(self._free_bubble()), self._dx,
                           self._alpha_v, self._safety_r])
         if self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None:
             self._self_contact_build()

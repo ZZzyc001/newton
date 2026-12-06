@@ -16,6 +16,7 @@ from warp.fem import cache
 import newton
 
 from .rasterized_collisions import Collider, collision_sdf, make_cell_locator, quadratic_bspline
+from .seal_kernels import SealPrim, seal_solid_sdf
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 0})
 
@@ -428,6 +429,112 @@ def feedback_offset_values(
     if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or measured[p] <= 0.0:
         return
     values[p] = fraction * wp.min(target * available[p] / measured[p] - 1.0, 0.0)
+
+
+@wp.kernel
+def feedback_offset_values_masked(
+    measured: wp.array[float],
+    available: wp.array[float],
+    flags: wp.array[int],
+    fraction: float,
+    target: float,
+    biased: wp.array[int],
+    values: wp.array[float],
+):
+    """:func:`feedback_offset_values` without correction for particles whose measurement stencil is biased."""
+    p = wp.tid()
+    values[p] = 0.0
+    if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or measured[p] <= 0.0 or biased[p] != 0:
+        return
+    values[p] = fraction * wp.min(target * available[p] / measured[p] - 1.0, 0.0)
+
+
+_HALF_CELL_DIAGONAL = wp.constant(0.8660254037844386)
+"""Half diagonal of a unit cell: a surface closer than this to a cell center crosses the cell."""
+
+
+def make_boundary_bias_cell_kernel(grid):
+    """Seal-aware free half-cell masks and the boundary-bias flag of every cell.
+
+    Half-cell boxes whose centers lie inside analytic seal solids (walls thinner than the half-cell sampling
+    that the collider cannot see) are cleared from the collider masks. A cell is biased when it is partly
+    solid (``0 < popcount < 8``) or a seal surface crosses it (``|sdf_seal(center)| < (sqrt 3 / 2) h``): there the
+    measured and available fractions of the volume-recovery measurement do not match.
+    """
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def boundary_bias_cells(
+        geo: grid.CellArg,
+        masks: wp.array[wp.uint32],
+        prims: wp.array(dtype=SealPrim),
+        n_prims: int,
+        body_q: wp.array[wp.transform],
+        h: float,
+        biased: wp.array[int],
+    ):
+        cell = wp.tid()
+        if wp.static(isinstance(grid, fem.Nanogrid)):
+            if cell >= wp.volume_voxel_count(geo.cell_grid):
+                biased[cell] = 0
+                return
+        sample = fem.make_free_sample(cell, wp.vec3(0.5))
+        center = grid.cell_position(geo, sample)
+        mask = masks[cell]
+        near_seal = False
+        if n_prims > 0:
+            for k in range(8):
+                if mask & (wp.uint32(1) << wp.uint32(k)):
+                    q = wp.vec3(float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5)
+                    if seal_solid_sdf(center + 0.5 * h * q, prims, n_prims, body_q) < 0.0:
+                        mask = mask ^ (wp.uint32(1) << wp.uint32(k))
+            masks[cell] = mask
+            near_seal = wp.abs(seal_solid_sdf(center, prims, n_prims, body_q)) < _HALF_CELL_DIAGONAL * h
+        count = int(0)
+        for k in range(8):
+            if mask & (wp.uint32(1) << wp.uint32(k)):
+                count += 1
+        biased[cell] = wp.where((count > 0 and count < 8) or near_seal, 1, 0)
+
+    return boundary_bias_cells
+
+
+def make_particle_bias_kernel(grid):
+    """Flag particles whose linear readback stencil (the eight nearest cell centers) touches a biased cell."""
+    containing_cell, neighbor_cell = make_cell_locator(grid)
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def particle_bias(
+        geo: grid.CellArg,
+        positions: wp.array[wp.vec3],
+        flags: wp.array[int],
+        environments: wp.array[int],
+        cell_biased: wp.array[int],
+        h: float,
+        biased: wp.array[int],
+    ):
+        p = wp.tid()
+        biased[p] = 0
+        if (flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+            return
+        environment = int(0)
+        if environments:
+            environment = environments[p]
+        x = positions[p]
+        local_cell, containing_center, found = containing_cell(geo, x, environment, h)
+        if not found:
+            return
+        t = (x - containing_center) / h
+        base = wp.vec3i(int(wp.floor(t[0])), int(wp.floor(t[1])), int(wp.floor(t[2])))
+        flag = int(0)
+        for k in range(8):
+            offset = base + wp.vec3i(k // 4, (k // 2) % 2, k % 2)
+            cell = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
+            if cell >= 0 and cell < cell_biased.shape[0]:
+                if cell_biased[cell] != 0:
+                    flag = 1
+        biased[p] = flag
+
+    return particle_bias
 
 
 @wp.kernel

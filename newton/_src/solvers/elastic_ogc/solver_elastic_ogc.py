@@ -509,21 +509,50 @@ def _get_elastic_kernels():
     def tet_inversion_guard_kernel(
         x: wp.array[wp.vec3],
         dx: wp.array[wp.vec3],
+        alpha_in: wp.array[float],
         tets: wp.array[wp.vec4i],
         Dm_inv: wp.array[wp.mat33],
         s_det: float,
-        alpha_v: wp.array[float],
+        mode: int,
+        beta_out: wp.array[float],
+        g_out: wp.array[float],
     ):
-        """Per-tet step fraction keeping ``det F(x + alpha dx) >= s det F(x)`` (min into its vertices)."""
+        """Per-tet fraction of the actual (per-vertex limited) step ``alpha_a dx_a`` keeping
+        ``det F(x + beta s) >= s_det det F(x)``: min into the tet's vertices (``mode 0``) or into one global
+        fraction (``mode 1``, exact for every tet since all vertices then share it)."""
         e = wp.tid()
         t = tets[e]
         Dinv = Dm_inv[e]
         F = _tet_F(x, t, Dinv)
-        G = _tet_F(dx, t, Dinv)
-        alpha = inversion_step_fraction_func(F, G, s_det)
-        if alpha < 1.0:
-            for a in range(4):
-                wp.atomic_min(alpha_v, t[a], alpha)
+        s0 = alpha_in[t[0]] * dx[t[0]]
+        d1 = alpha_in[t[1]] * dx[t[1]] - s0
+        d2 = alpha_in[t[2]] * dx[t[2]] - s0
+        d3 = alpha_in[t[3]] * dx[t[3]] - s0
+        G = wp.mat33(d1[0], d2[0], d3[0], d1[1], d2[1], d3[1], d1[2], d2[2], d3[2]) * Dinv
+        beta = inversion_step_fraction_func(F, G, s_det)
+        if beta < 1.0:
+            if mode == 0:
+                for a in range(4):
+                    wp.atomic_min(beta_out, t[a], beta)
+            else:
+                wp.atomic_min(g_out, 0, beta)
+
+    @wp.kernel
+    def fold_step_clamp_kernel(dx: wp.array[wp.vec3], safety_r: wp.array[float], pinned: wp.array[int],
+                               alpha_v: wp.array[float]):
+        """Fold the isotropic safety-bubble clamp into the per-vertex step fraction."""
+        i = wp.tid()
+        if pinned[i] != 0:
+            return
+        n = alpha_v[i] * wp.length(dx[i])
+        r = safety_r[i]
+        if n > r:
+            alpha_v[i] = alpha_v[i] * (r / n)
+
+    @wp.kernel
+    def scale_step_fraction_kernel(alpha_v: wp.array[float], beta: wp.array[float], g: wp.array[float]):
+        i = wp.tid()
+        alpha_v[i] = alpha_v[i] * beta[i] * g[0]
 
     # --- 2D Continuum Plane-Stress St. Venant-Kirchhoff Triangle Membrane Kernels ---
 
@@ -1181,6 +1210,8 @@ def _get_elastic_kernels():
         "tet_mas": assemble_tet_mas_level_kernel,
         "tet_matvec": matvec_tet_kernel,
         "tet_guard": tet_inversion_guard_kernel,
+        "fold_clamp": fold_step_clamp_kernel,
+        "scale_fraction": scale_step_fraction_kernel,
         "tri_svk_grad": assemble_tri_svk_grad_kernel,
         "tri_svk_mas": assemble_tri_svk_mas_level_kernel,
         "tri_svk_matvec": matvec_tri_svk_kernel,
@@ -1555,6 +1586,8 @@ class SolverElasticOGC(SolverBase):
         self._contact_diag = wp.zeros(nv, dtype=wp.mat33, device=device)
         self._safety_r = wp.zeros(nv, dtype=float, device=device)
         self._alpha_v = wp.zeros(nv, dtype=float, device=device)
+        self._guard_beta = wp.zeros(nv, dtype=float, device=device)
+        self._guard_g = wp.zeros(1, dtype=float, device=device)
         self._dx = wp.zeros(nv, dtype=wp.vec3, device=device)
         self._dx0 = wp.zeros(nv, dtype=wp.vec3, device=device)
         self._rhs = wp.zeros(nv, dtype=wp.vec3, device=device)

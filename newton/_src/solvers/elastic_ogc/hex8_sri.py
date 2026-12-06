@@ -735,12 +735,16 @@ def get_hex8_sri_kernels():
         x: wp.array[wp.vec3],
         x0: wp.array[wp.vec3],
         dx: wp.array[wp.vec3],
+        alpha_in: wp.array[float],
         hexes: wp.array2d[int],
         B_center: wp.array3d[float],
         s_det: float,
-        alpha_v: wp.array[float],
+        mode: int,
+        beta_out: wp.array[float],
+        g_out: wp.array[float],
     ):
-        """Per-element step fraction keeping ``det F_c(x + alpha dx) >= s det F_c(x)`` (min into vertices)."""
+        """Per-element fraction of the actual (per-vertex limited) step ``alpha_a dx_a`` keeping
+        ``det F_c(x + beta s) >= s det F_c(x)``: min into the vertices (``mode 0``) or one global fraction."""
         e = wp.tid()
         F = wp.identity(n=3, dtype=float)
         G = wp.mat33(0.0)
@@ -748,11 +752,14 @@ def get_hex8_sri_kernels():
             va = hexes[e, a]
             b = wp.vec3(B_center[e, a, 0], B_center[e, a, 1], B_center[e, a, 2])
             F = F + wp.outer(x[va] - x0[va], b)
-            G = G + wp.outer(dx[va], b)
-        alpha = inversion_step_fraction_func(F, G, s_det)
-        if alpha < 1.0:
-            for a in range(8):
-                wp.atomic_min(alpha_v, hexes[e, a], alpha)
+            G = G + wp.outer(alpha_in[va] * dx[va], b)
+        beta = inversion_step_fraction_func(F, G, s_det)
+        if beta < 1.0:
+            if mode == 0:
+                for a in range(8):
+                    wp.atomic_min(beta_out, hexes[e, a], beta)
+            else:
+                wp.atomic_min(g_out, 0, beta)
 
     _HEX8_KERNELS = {
         "grad": assemble_hex8_sri_grad_kernel,

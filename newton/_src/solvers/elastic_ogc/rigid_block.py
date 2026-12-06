@@ -557,7 +557,11 @@ def _get_rb_kernels():
         A: wp.array[float],
         g: wp.array[float],
     ):
-        """Rigid sample point (box corner / sphere / capsule end) vs non-block obstacle barrier + friction."""
+        """Rigid sample point (box corner / sphere / capsule end) vs non-block obstacle barrier + friction.
+
+        Forces act at the contact point ``c = p - r n`` on the body surface (the sample point itself for box
+        corners): the friction slip is the material displacement of ``c`` (incl. the body rotation), and its
+        lever arm lets friction torque a rounded body into rolling."""
         t, o = wp.tid()
         if obs_rb[o] >= 0:
             return
@@ -566,6 +570,7 @@ def _get_rb_kernels():
         res = obstacle_sdf(obs_kind[o], obs_X[o], obs_dims[o], p)
         n = wp.vec3(res[0], res[1], res[2])
         d = res[3] - pt_radius[t]
+        c = p - pt_radius[t] * n
         d_hat = pt_dhat[t]
         if d >= d_hat:
             return
@@ -578,8 +583,9 @@ def _get_rb_kernels():
         Hc = hn * nn
         mu = wp.sqrt(wp.max(pt_mu[t], 0.0) * wp.max(obs_mu[o], 0.0))
         if mu > 0.0:
-            u_p = p - wp.transform_point(pose_n[b], pt_local[t])
-            u_rel = u_p - (obs_v[o] + wp.cross(obs_w[o], p - obs_c[o])) * h
+            c_local = wp.transform_point(wp.transform_inverse(pose[b]), c)
+            u_p = c - wp.transform_point(pose_n[b], c_local)
+            u_rel = u_p - (obs_v[o] + wp.cross(obs_w[o], c - obs_c[o])) * h
             v_t = (u_rel - wp.dot(u_rel, n) * n) / h
             eps_v = pt_epsv[t]
             vn = wp.sqrt(wp.dot(v_t, v_t) + eps_v * eps_v)
@@ -587,12 +593,12 @@ def _get_rb_kernels():
             gc = gc + coeff * v_t
             Hc = Hc + (coeff / h) * (wp.identity(n=3, dtype=float) - nn)
         for j in range(n_q):
-            Jj = jcol(j, b, n_q, p, dof_type, dof_axis, dof_anchor, affects)
+            Jj = jcol(j, b, n_q, c, dof_type, dof_axis, dof_anchor, affects)
             if wp.dot(Jj, Jj) > 0.0:
                 wp.atomic_add(g, j, wp.dot(Jj, gc))
                 HJ = Hc * Jj
                 for k in range(n_q):
-                    wp.atomic_add(A, j * n_q + k, wp.dot(jcol(k, b, n_q, p, dof_type, dof_axis, dof_anchor, affects), HJ))
+                    wp.atomic_add(A, j * n_q + k, wp.dot(jcol(k, b, n_q, c, dof_type, dof_axis, dof_anchor, affects), HJ))
 
     @wp.kernel
     def rb_static_step_limit_kernel(

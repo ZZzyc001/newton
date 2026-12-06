@@ -154,7 +154,7 @@ class SceneDescriptor:
     domains_present: tuple[str, ...] = ("rigid",)
     # Geometry invariants
     max_aspect_ratio: float = 1.0
-    min_clearance_to_voxel_ratio: float = 1.0  # < 0.5 signals sub-voxel thin gap
+    min_clearance_to_voxel_ratio: float = 0.0  # min_feature / (r_s dx); 0 < ratio <= 1 needs a seal (0: none)
     char_length_m: float = 0.1
     # Material & coupling invariants
     stiffness_contrast: float = 1.0  # E_max / E_min
@@ -242,11 +242,11 @@ class SceneIntrospector:
 
         max_nu = max((float(nu) for nu in (poissons_ratios or [0.30])), default=0.30)
 
-        # Sub-voxel clearance ratio delta / dx
+        # Seal feature ratio min_feature / (r_s dx) (0 without a feature)
         if min_gap_m is not None and voxel_size_m > 0.0:
             clearance_ratio = float(min_gap_m) / float(voxel_size_m)
         else:
-            clearance_ratio = 1.0
+            clearance_ratio = 0.0
 
         masses = np.asarray(body_masses, dtype=np.float64) if body_masses is not None else np.zeros(0)
         dyn_masses = masses[masses > 0.0]
@@ -399,7 +399,7 @@ class SceneIntrospector:
         if routing.uses_mpm_grid(md):
             voxel_size = float(mpm_builder.voxel_size_m(md, pref))
 
-        min_gap = seal_builder.estimate_subvoxel_clearance_m(md)
+        min_gap = seal_builder.estimate_subvoxel_clearance_m(md, voxel_size)
 
         # Deformable invariants (authored geometry + material constants)
         def_verts = deformable_geometry_points(md)
@@ -435,7 +435,7 @@ class SceneIntrospector:
             contact_gap_m=rigid_gap_m,
             fluid_density_kg_m3=f_rho,
             fluid_volume_m3=f_vol,
-            voxel_size_m=voxel_size,
+            voxel_size_m=voxel_size * LC.SEAL_RESOLUTION_VOXELS,
             min_gap_m=min_gap,
             slow_dt_s=float(pref.substep_dt_s),
             fast_dt_s=float(pref.substep_dt_s),

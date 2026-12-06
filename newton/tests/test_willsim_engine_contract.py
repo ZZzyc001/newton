@@ -266,8 +266,9 @@ class TestWillSimEngineContract(unittest.TestCase):
     def test_legacy_calibration_registry_shape(self):
         LC = self.LC
         reg = LC.registry()
-        # 275 constants ported; Stages 3.1 (46) and 3.2 (55) retired theirs, 3.2 added 4 non-retiring policy entries
-        self.assertGreater(len(reg), 150)
+        # 275 constants ported; Stages 3.1 (46), 3.2 (55) and 3.3 (36) retired theirs, 3.2 added 4 non-retiring policy
+        # entries and 3.3 one (seal resolution)
+        self.assertGreater(len(reg), 140)
         origin_re = re.compile(r"^(willsim|newton)_adapter\.py:\d+ @cef0c17c$")
         permanent_origin_re = re.compile(r"^[a-z_]+\.py:\d+ @cef0c17c$")
         for name, entry in reg.items():
@@ -284,16 +285,17 @@ class TestWillSimEngineContract(unittest.TestCase):
         # Stages 3.1 and 3.2 retired every rigid / elastic / OGC / Tier C calibration constant
         self.assertEqual([n for n, e in reg.items() if e.retire_in in ("3.1", "3.2")], [])
         expected = {
-            "MPM_LARGE_FSI_PARTICLE_THRESHOLD": 15000, "SEAL_VOLUME_RECOVERY_TARGET": 0.91,
-            "LARGE_FSI_VOLUME_RECOVERY_TARGET": 0.96, "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
+            "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
             "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_NEWTON_TEMPLATES": (2, 4, 6),
-            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0, "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008,
+            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0,
             "CLOTH_MPM_PROXY_ROUTE": True,
         }
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
             self.assertIs(type(getattr(LC, name)), type(val), name)
-        self.assertEqual(reg["MPM_LARGE_FSI_PARTICLE_THRESHOLD"].retire_in, "3.3")
+        for retired in ("MPM_LARGE_FSI_PARTICLE_THRESHOLD", "SEAL_VOLUME_RECOVERY_TARGET", "LARGE_FSI_VOLUME_RECOVERY_TARGET"):
+            self.assertNotIn(retired, reg)
+        self.assertEqual(reg["SEAL_RESOLUTION_VOXELS"].retire_in, "keep")
         self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
         # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
         self.assertNotIn("3.1", LC.CATEGORIES)
@@ -412,7 +414,9 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference()), 0.01)
         self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference(resolution_scale=0.1)), LC.MPM_VOXEL_MAX_M)
         rec = mpm.mpm_recipe(tank, rt.UserPreference(max_iters=10), 0.05)
-        self.assertEqual((rec["grid_type"], rec["max_iterations"], rec["volume_recovery_time"]), ("sparse", 50, 0.05))
+        budget = mpm.pressure_iteration_budget(tank, rt.UserPreference(), 0.01, 1.0 / 240.0)
+        self.assertEqual((rec["grid_type"], rec["max_iterations"], rec["volume_recovery_time"]), ("sparse", budget["max_iterations"], 0.05))
+        self.assertAlmostEqual(rec["tolerance"], rt.UserPreference().conservation_tol)
 
     def test_seal_and_suspended_container_geometry(self):
         rt, m = self.rt, self.m
@@ -426,7 +430,7 @@ class TestWillSimEngineContract(unittest.TestCase):
         kw = seal.analytic_seal_kwargs(md, 0.01)
         self.assertIsNotNone(kw)
         self.assertEqual((kw["piston_body_idx"], kw["piston_side"], kw["seal_bottom"]), (0, "top", True))
-        self.assertAlmostEqual(kw["margin"], self.LC.SEAL_MARGIN_MIN_M)
+        self.assertAlmostEqual(kw["margin"], seal.seal_margin_m())
         self.assertIsNone(seal.analytic_seal_kwargs(dataclasses.replace(md, fluids=[]), 0.01))
 
         cup = _prim(rt, "open_box", (0, 0, 0.1), {"inner_size_m": [0.3, 0.3, 0.1], "wall_thickness_m": 0.005},

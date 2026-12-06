@@ -32,6 +32,9 @@ from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from .density_measurement import (
+    feedback_offset_values_masked,
+    make_boundary_bias_cell_kernel,
+    make_particle_bias_kernel,
     critical_offset_values,
     deformed_particle_volumes,
     drop_shielded_contacts,
@@ -1206,6 +1209,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density measurements may change without prior notice.
         """
+        volume_recovery_boundary_mask: bool = dataclass_field(default=False, kw_only=True)
+        """Skip the volume-recovery correction of particles whose measurement touches a biased cell.
+
+        A cell is biased when it is partly solid or an analytic seal surface (:meth:`set_analytic_seal`) crosses
+        it; seal solids are also removed from the free space of the measurement. With the bias removed, the
+        target is the rest packing fraction of the particles (one for lattice-consistent seeding).
+
+        .. experimental::
+
+            Density-based divergence feedback may change without prior notice.
+        """
         critical_fraction_measurement: Literal["grid", "particle"] = dataclass_field(default="particle", kw_only=True)
         """Measurement of the packing fractions for :attr:`critical_fraction`.
 
@@ -1863,6 +1877,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             if getattr(config, name) not in ("grid", "particle"):
                 raise ValueError(f"{name} must be 'grid' or 'particle', got {getattr(config, name)!r}")
         self._volume_recovery_measurement = config.volume_recovery_measurement
+        self._volume_recovery_boundary_mask = bool(config.volume_recovery_boundary_mask)
+        self._no_seal_prims: Any | None = None
         self._critical_fraction_measurement = config.critical_fraction_measurement
 
         self.velocity_basis = "Q1"
@@ -2887,7 +2903,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         finally:
             collider.query_max_dist = prev_gap
         if self._analytic_seal is not None:
-            self._analytic_seal.project(state_in, state_out, self.model, dt)
+            self._analytic_seal.project(state_in, state_out, self.model, dt, accumulate=False, extrapolate_bodies=False)
 
     def update_particle_frames(
         self,
@@ -4398,6 +4414,27 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 inputs=[grid.cell_arg_value(device), *collider_inputs, model.voxel_size, masks],
                 device=device,
             )
+            cell_biased = None
+            if self._volume_recovery_boundary_mask and self._volume_recovery_time is not None:
+                # Seal solids leave the free space; partly solid and seal-crossed cells are flagged as biased
+                seal = self._analytic_seal
+                if seal is not None:
+                    prims, n_prims, seal_body_q = seal.prims, seal.n_prims, seal.body_q_or_fallback(state_in)
+                else:
+                    if self._no_seal_prims is None:
+                        from .analytic_sdf_seal import AnalyticSDFSealGPU, OrientedSealConfig  # noqa: PLC0415
+
+                        self._no_seal_prims = AnalyticSDFSealGPU(OrientedSealConfig(prims=[]), device=device)
+                    prims, n_prims = self._no_seal_prims.prims, 0
+                    seal_body_q = self._no_seal_prims.body_q_or_fallback(state_in)
+                cell_biased = fem.borrow_temporary(self.temporary_store, shape=grid.cell_count(), dtype=int, device=device)
+                wp.launch(
+                    make_boundary_bias_cell_kernel(grid),
+                    dim=grid.cell_count(),
+                    inputs=[grid.cell_arg_value(device), masks, prims, int(n_prims), seal_body_q, model.voxel_size],
+                    outputs=[cell_biased],
+                    device=device,
+                )
 
             fractions = {}
             for measurement in self._density_measurements():
@@ -4498,14 +4535,42 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 )
             )
         if self._volume_recovery_time is not None:
-            laws.append(
-                (
-                    feedback_offset_values,
-                    self._volume_recovery_measurement,
-                    (_recovery_fraction(self._volume_recovery_time, dt), self._volume_recovery_target),
-                    scratch.unilateral_strain_offset,
+            recovery = (_recovery_fraction(self._volume_recovery_time, dt), self._volume_recovery_target)
+            if cell_biased is not None:
+                particle_biased = fem.borrow_temporary(
+                    self.temporary_store, shape=particle_count, dtype=int, device=device
                 )
-            )
+                wp.launch(
+                    make_particle_bias_kernel(grid),
+                    dim=particle_count,
+                    inputs=[
+                        grid.cell_arg_value(device),
+                        state_in.particle_q,
+                        model.material_particle_flags,
+                        environments,
+                        cell_biased,
+                        model.voxel_size,
+                    ],
+                    outputs=[particle_biased],
+                    device=device,
+                )
+                laws.append(
+                    (
+                        feedback_offset_values_masked,
+                        self._volume_recovery_measurement,
+                        (*recovery, particle_biased),
+                        scratch.unilateral_strain_offset,
+                    )
+                )
+            else:
+                laws.append(
+                    (
+                        feedback_offset_values,
+                        self._volume_recovery_measurement,
+                        recovery,
+                        scratch.unilateral_strain_offset,
+                    )
+                )
         for law, measurement, parameters, output in laws:
             measured, available = fractions[measurement]
             wp.launch(

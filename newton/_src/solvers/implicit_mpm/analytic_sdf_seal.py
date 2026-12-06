@@ -12,15 +12,28 @@ reaction impulse accounting for both top-pushing and bottom-supporting pistons.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import numpy as np
 
 __all__ = [
-    "AnalyticVesselSealConfig",
+    "ALL_FACES",
+    "SEAL_CAVITY_BOX",
+    "SEAL_CAVITY_CYL",
+    "SEAL_PISTON",
+    "SEAL_SLAB",
     "AnalyticSDFSealGPU",
+    "AnalyticVesselSealConfig",
+    "OrientedSealConfig",
+    "SealPrimitive",
+    "boundary_bias_mask_cpu",
+    "face_bit",
+    "legacy_equivalent_config",
     "piston_side_to_mode",
     "project_particles_analytic_seal_cpu",
+    "project_particles_oriented_seal_cpu",
+    "seal_solid_sdf_cpu",
 ]
 
 
@@ -277,6 +290,434 @@ def project_particles_analytic_seal_cpu(
     return q, v, reaction_fz
 
 
+# ---------------------------------------------------------------------------
+# Oriented seal primitives (cavity box / cylinder, slab, piston at any orientation)
+# ---------------------------------------------------------------------------
+
+SEAL_CAVITY_BOX = 0
+SEAL_CAVITY_CYL = 1
+SEAL_SLAB = 2
+SEAL_PISTON = 3
+
+
+def face_bit(axis: int, side: int) -> int:
+    """Bit of the face ``side * e_axis`` (``side`` = -1 or +1) in a primitive's closed-face mask."""
+    return 1 << (2 * int(axis) + (1 if side > 0 else 0))
+
+
+ALL_FACES = (1 << 6) - 1
+
+
+@dataclass
+class SealPrimitive:
+    """One oriented seal primitive (host description of :class:`seal_kernels.SealPrim`).
+
+    Attributes:
+        kind: ``SEAL_CAVITY_BOX``, ``SEAL_CAVITY_CYL``, ``SEAL_SLAB`` or ``SEAL_PISTON``.
+        body: Rigid body carrying the primitive (``-1``: static, frame in world coordinates).
+        pos, quat_xyzw: Primitive frame in the body frame (world frame when static).
+        h: Half extents; cylinders use ``(R_in, R_in, H / 2)`` around the local z axis.
+        closed: Closed-face bit mask of cavities (:func:`face_bit`).
+        foot_lo, foot_hi: Piston footprint (bore cross-section) along the two lateral axes
+            ``(axis + 1) % 3`` and ``(axis + 2) % 3`` of the primitive frame.
+        axis: Slab normal / piston axis in the primitive frame.
+        fluid_side: Piston side holding fluid along ``+axis`` (``+1``), ``-axis`` (``-1``) or both (``0``).
+        margin: Distance kept from the solid surface [m].
+        shell: Wall thickness of cavities [m] (start-of-step region governed by the cavity).
+        slot: Reaction slot of a dynamic body (``-1``: no reaction).
+    """
+
+    kind: int
+    body: int = -1
+    pos: tuple = (0.0, 0.0, 0.0)
+    quat_xyzw: tuple = (0.0, 0.0, 0.0, 1.0)
+    h: tuple = (0.0, 0.0, 0.0)
+    closed: int = ALL_FACES
+    foot_lo: tuple = (0.0, 0.0)
+    foot_hi: tuple = (0.0, 0.0)
+    axis: int = 2
+    fluid_side: int = 0
+    margin: float = 0.0
+    shell: float = 0.0
+    slot: int = -1
+
+
+@dataclass
+class OrientedSealConfig:
+    """Seal primitives of one solver, reaction slot count and the legacy-kernel equivalent when one exists.
+
+    ``legacy`` holds the :class:`AnalyticVesselSealConfig` that the axis-aligned kernel projects identically;
+    the oriented kernel runs only when it is ``None``. ``slot_body`` maps reaction slots to body indices.
+    """
+
+    prims: list
+    n_slots: int = 0
+    slot_body: tuple = ()
+    legacy: AnalyticVesselSealConfig | None = None
+
+
+def _qrot(q_xyzw, v) -> np.ndarray:
+    x, y, z, w = (float(c) for c in q_xyzw)
+    u = np.array([x, y, z])
+    v = np.asarray(v, dtype=np.float64)
+    return v + 2.0 * np.cross(u, np.cross(u, v) + w * v)
+
+
+def _qmul(a, b) -> np.ndarray:
+    ax, ay, az, aw = (float(c) for c in a)
+    bx, by, bz, bw = (float(c) for c in b)
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    )
+
+
+def _qinv(q) -> np.ndarray:
+    x, y, z, w = (float(c) for c in q)
+    return np.array([-x, -y, -z, w])
+
+
+def _tf_mul(a, b) -> tuple[np.ndarray, np.ndarray]:
+    """Compose transforms ``(p, q_xyzw)``: ``a * b``."""
+    return np.asarray(a[0], dtype=np.float64) + _qrot(a[1], b[0]), _qmul(a[1], b[1])
+
+
+def _tf_inv_point(tf, x) -> np.ndarray:
+    return _qrot(_qinv(tf[1]), np.asarray(x, dtype=np.float64) - np.asarray(tf[0], dtype=np.float64))
+
+
+def _tf_point(tf, x) -> np.ndarray:
+    return np.asarray(tf[0], dtype=np.float64) + _qrot(tf[1], x)
+
+
+def _quat_integrate(q, w, dt: float) -> np.ndarray:
+    dq = _qmul((float(w[0]), float(w[1]), float(w[2]), 0.0), q)
+    q1 = np.asarray(q, dtype=np.float64) + 0.5 * float(dt) * dq
+    return q1 / np.linalg.norm(q1)
+
+
+def _prim_frames(prim: SealPrimitive, body_q, body_qd, body_com, dt: float):
+    X_bl = (np.asarray(prim.pos, dtype=np.float64), np.asarray(prim.quat_xyzw, dtype=np.float64))
+    zero = np.zeros(3)
+    if prim.body < 0:
+        return X_bl, X_bl, zero, zero, zero, zero
+    bq = np.asarray(body_q[prim.body], dtype=np.float64)
+    X_b = (bq[:3], bq[3:7])
+    qd = np.asarray(body_qd[prim.body], dtype=np.float64)
+    v_c, w = qd[:3], qd[3:6]
+    com = np.asarray(body_com[prim.body], dtype=np.float64)
+    x_c0 = _tf_point(X_b, com)
+    x_c1 = x_c0 + v_c * dt
+    q1 = _quat_integrate(X_b[1], w, dt)
+    X_b1 = (x_c1 - _qrot(q1, com), q1)
+    return _tf_mul(X_b, X_bl), _tf_mul(X_b1, X_bl), x_c0, x_c1, v_c, w
+
+
+def _remove_normal_cpu(v, v_s, n, outward: float) -> np.ndarray:
+    vn = float(np.dot(v - v_s, n))
+    return v - vn * n if vn * outward > 0.0 else v
+
+
+def _project_one_cpu(prim: SealPrimitive, p, q0, v, X_s, X_e, x_c, v_c, w):
+    p_l = _tf_inv_point(X_e, p)
+    q_l = _tf_inv_point(X_s, q0)
+    h = np.asarray(prim.h, dtype=np.float64)
+    R = X_e[1]
+
+    def v_surf(x):
+        return v_c + np.cross(w, x - x_c)
+
+    if prim.kind in (SEAL_CAVITY_BOX, SEAL_CAVITY_CYL):
+        is_cyl = prim.kind == SEAL_CAVITY_CYL
+        sh = float(prim.shell)
+        gov = True
+        for a in range(3):
+            if is_cyl and a < 2:
+                continue
+            for s in (-1.0, 1.0):
+                if prim.closed & face_bit(a, int(s)):
+                    gov = gov and not (s * q_l[a] > h[a] + sh)
+                else:
+                    gov = gov and not (s * q_l[a] > h[a] or s * p_l[a] > h[a])
+        if is_cyl and math.hypot(q_l[0], q_l[1]) > h[0] + sh:
+            gov = False
+        if not gov:
+            return p, v
+        moved = False
+        if is_cyl:
+            r = math.hypot(p_l[0], p_l[1])
+            r_lim = h[0] - prim.margin
+            if r > r_lim and r > 0.0:
+                n_l = np.array([p_l[0] / r, p_l[1] / r, 0.0])
+                p_l = np.array([p_l[0] * r_lim / r, p_l[1] * r_lim / r, p_l[2]])
+                v = _remove_normal_cpu(v, v_surf(_tf_point(X_e, p_l)), _qrot(R, n_l), 1.0)
+                moved = True
+        for a in range(3):
+            if is_cyl and a < 2:
+                continue
+            for s in (-1.0, 1.0):
+                lim = h[a] - prim.margin
+                if (prim.closed & face_bit(a, int(s))) and s * p_l[a] > lim:
+                    p_l = p_l.copy()
+                    p_l[a] = s * lim
+                    e = np.zeros(3)
+                    e[a] = s
+                    v = _remove_normal_cpu(v, v_surf(_tf_point(X_e, p_l)), _qrot(R, e), 1.0)
+                    moved = True
+        if moved:
+            p = _tf_point(X_e, p_l)
+        return p, v
+
+    if prim.kind == SEAL_SLAB:
+        hp = h + prim.margin
+        inside_end = bool(np.all(np.abs(p_l) < hp))
+        inside_start = bool(np.all(np.abs(q_l) < hp))
+        d = p_l - q_l
+        t_near, t_far, a_near, miss = -math.inf, math.inf, -1, False
+        for a in range(3):
+            if d[a] == 0.0:
+                miss = miss or abs(q_l[a]) > hp[a]
+            else:
+                t1 = (-hp[a] - q_l[a]) / d[a]
+                t2 = (hp[a] - q_l[a]) / d[a]
+                if min(t1, t2) > t_near:
+                    t_near, a_near = min(t1, t2), a
+                t_far = min(t_far, max(t1, t2))
+        swept = (not miss) and a_near >= 0 and t_near <= t_far and 0.0 <= t_near <= 1.0
+        s_start = -1.0 if q_l[prim.axis] < 0.0 else 1.0
+        if inside_start and (inside_end or s_start * p_l[prim.axis] <= -hp[prim.axis]):
+            # Started in the inflated wall: back to the start side unless it left the wall on that side
+            face, s = prim.axis, s_start
+        elif inside_start:
+            return p, v
+        elif swept:
+            face, s = a_near, (-1.0 if q_l[a_near] < 0.0 else 1.0)
+        elif inside_end:
+            face, s = prim.axis, (-1.0 if p_l[prim.axis] < 0.0 else 1.0)
+        else:
+            return p, v
+        p_l = p_l.copy()
+        p_l[face] = s * hp[face]
+        p = _tf_point(X_e, p_l)
+        e = np.zeros(3)
+        e[face] = s
+        return p, _remove_normal_cpu(v, v_surf(p), _qrot(R, e), -1.0)
+
+    ax = int(prim.axis)
+    b, c = (ax + 1) % 3, (ax + 2) % 3
+    if not (prim.foot_lo[0] <= p_l[b] <= prim.foot_hi[0] and prim.foot_lo[1] <= p_l[c] <= prim.foot_hi[1]):
+        return p, v
+    hax = h[ax] + prim.margin
+    s = 0.0
+    if prim.fluid_side != 0:
+        sf = float(prim.fluid_side)
+        if sf * q_l[ax] >= -hax and sf * p_l[ax] < hax:
+            s = sf
+    else:
+        crossed = q_l[ax] * p_l[ax] < 0.0 and abs(q_l[ax]) >= hax
+        if abs(p_l[ax]) < hax or crossed:
+            ref = q_l[ax] if abs(q_l[ax]) >= hax else p_l[ax]
+            s = -1.0 if ref < 0.0 else 1.0
+    if s == 0.0:
+        return p, v
+    p_l = p_l.copy()
+    p_l[ax] = s * hax
+    p = _tf_point(X_e, p_l)
+    e = np.zeros(3)
+    e[ax] = s
+    return p, _remove_normal_cpu(v, v_surf(p), _qrot(R, e), -1.0)
+
+
+def project_particles_oriented_seal_cpu(
+    particle_q: np.ndarray,
+    particle_qd: np.ndarray,
+    particle_mass: np.ndarray,
+    body_q: np.ndarray | None,
+    body_qd: np.ndarray | None,
+    body_com: np.ndarray | None,
+    config: OrientedSealConfig,
+    dt: float,
+    prev_particle_q: np.ndarray | None = None,
+    accumulate: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Float64 reference of ``project_particles_oriented_seal_kernel``.
+
+    ``body_q`` rows are ``(p, q_xyzw)``, ``body_qd`` rows ``(v_com, omega)`` and ``body_com`` the body-frame centers
+    of mass. Returns ``(new_q, new_qd, reaction)`` with one ``(force, torque about the COM)`` row per reaction slot.
+    """
+    q = np.asarray(particle_q, dtype=np.float64).copy()
+    q_prev = np.asarray(prev_particle_q, dtype=np.float64) if prev_particle_q is not None else q.copy()
+    v = np.asarray(particle_qd, dtype=np.float64).copy()
+    m = np.asarray(particle_mass, dtype=np.float64)
+    dt_f = float(dt)
+    reaction = np.zeros((max(1, int(config.n_slots)), 6))
+    frames = [_prim_frames(pr, body_q, body_qd, body_com, dt_f) for pr in config.prims]
+    for i in range(q.shape[0]):
+        p_i, v_i = q[i].copy(), v[i].copy()
+        for pr, (X_s, X_e, x_c0, x_c1, v_c, w) in zip(config.prims, frames):
+            v_old = v_i.copy()
+            p_i, v_i = _project_one_cpu(pr, p_i, q_prev[i], v_i, X_s, X_e, x_c1, v_c, w)
+            if accumulate and pr.slot >= 0 and m[i] > 0.0:
+                force = m[i] * (v_old - v_i) / dt_f
+                reaction[pr.slot, :3] += force
+                reaction[pr.slot, 3:] += np.cross(p_i - x_c0, force)
+        q[i], v[i] = p_i, v_i
+    return q, v, reaction
+
+
+def _sdf_box_cpu(p, lo, hi) -> float:
+    c = 0.5 * (np.asarray(lo) + np.asarray(hi))
+    e = 0.5 * (np.asarray(hi) - np.asarray(lo))
+    d = np.abs(np.asarray(p) - c) - e
+    return float(np.linalg.norm(np.maximum(d, 0.0)) + min(float(np.max(d)), 0.0))
+
+
+def _sdf_cyl_cpu(p, radius: float, z_lo: float, z_hi: float) -> float:
+    dr = math.hypot(p[0], p[1]) - radius
+    dz = abs(p[2] - 0.5 * (z_lo + z_hi)) - 0.5 * (z_hi - z_lo)
+    return float(math.hypot(max(dr, 0.0), max(dz, 0.0)) + min(max(dr, dz), 0.0))
+
+
+def seal_solid_sdf_cpu(
+    x: np.ndarray, prims: list, body_q: np.ndarray | None = None, reach: float = 0.0, *, thin_below: float | None = None
+) -> float:
+    """Float64 reference of ``seal_kernels.seal_solid_sdf`` (start-of-step frames; positive outside).
+
+    Cavities are solid behind closed faces up to ``shell + reach``; with ``thin_below`` only slabs thinner than it
+    count (``seal_kernels.thin_wall_sdf``).
+    """
+    d = math.inf
+    for pr in prims:
+        if thin_below is not None and not (pr.kind == SEAL_SLAB and 2.0 * pr.h[pr.axis] < thin_below):
+            continue
+        X = (np.asarray(pr.pos, dtype=np.float64), np.asarray(pr.quat_xyzw, dtype=np.float64))
+        if pr.body >= 0 and body_q is not None:
+            bq = np.asarray(body_q[pr.body], dtype=np.float64)
+            X = _tf_mul((bq[:3], bq[3:7]), X)
+        p = _tf_inv_point(X, x)
+        h = np.asarray(pr.h, dtype=np.float64)
+        if pr.kind == SEAL_SLAB:
+            d = min(d, _sdf_box_cpu(p, -h, h))
+            continue
+        if pr.kind == SEAL_PISTON:
+            ax = int(pr.axis)
+            lo, hi = np.zeros(3), np.zeros(3)
+            lo[ax], hi[ax] = -h[ax], h[ax]
+            lo[(ax + 1) % 3], hi[(ax + 1) % 3] = pr.foot_lo[0], pr.foot_hi[0]
+            lo[(ax + 2) % 3], hi[(ax + 2) % 3] = pr.foot_lo[1], pr.foot_hi[1]
+            d = min(d, _sdf_box_cpu(p, lo, hi))
+            continue
+        sh = float(pr.shell) + float(reach)
+        lo_o, hi_o, lo_i, hi_i = np.zeros(3), np.zeros(3), np.zeros(3), np.zeros(3)
+        for a in range(3):
+            through = 2.0 * (h[a] + sh)
+            c_lo = bool(pr.closed & face_bit(a, -1))
+            c_hi = bool(pr.closed & face_bit(a, 1))
+            lo_o[a] = -h[a] - (sh if c_lo else 0.0)
+            hi_o[a] = h[a] + (sh if c_hi else 0.0)
+            lo_i[a] = -h[a] - (0.0 if c_lo else through)
+            hi_i[a] = h[a] + (0.0 if c_hi else through)
+        if pr.kind == SEAL_CAVITY_CYL:
+            d = min(d, max(_sdf_cyl_cpu(p, h[0] + sh, lo_o[2], hi_o[2]), -_sdf_cyl_cpu(p, h[0], lo_i[2], hi_i[2])))
+        else:
+            d = min(d, max(_sdf_box_cpu(p, lo_o, hi_o), -_sdf_box_cpu(p, lo_i, hi_i)))
+    return d
+
+
+HALF_CELL_DIAGONAL = 0.5 * math.sqrt(3.0)
+"""Half diagonal of a unit cell: a surface closer than this to a cell center crosses the cell."""
+
+
+def boundary_bias_mask_cpu(
+    centers: np.ndarray, free_masks: np.ndarray, h: float, prims: list, body_q: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Float64 reference of the cell boundary-bias mask of the volume-recovery measurement.
+
+    ``free_masks`` are the collider free half-cell bits of each cell (8 bits). Half-cell boxes whose centers lie in a
+    seal solid (thin walls; behind closed cavity faces within two cells) are cleared; a cell is biased when a seal
+    wall thinner than a cell crosses it (``|sdf_thin(center)| < (sqrt 3 / 2) h``). Returns ``(seal-aware masks,
+    biased)``.
+    """
+    centers = np.asarray(centers, dtype=np.float64)
+    masks = np.asarray(free_masks, dtype=np.int64).copy()
+    biased = np.zeros(len(centers), dtype=bool)
+    if not prims:
+        return masks, biased
+    for ci, c in enumerate(centers):
+        mask = int(masks[ci])
+        for k in range(8):
+            off = np.array([float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5])
+            if (mask >> k) & 1 and seal_solid_sdf_cpu(c + 0.5 * h * off, prims, body_q, 2.0 * h) < 0.0:
+                mask &= ~(1 << k)
+        masks[ci] = mask
+        biased[ci] = abs(seal_solid_sdf_cpu(c, prims, body_q, thin_below=h)) < HALF_CELL_DIAGONAL * h
+    return masks, biased
+
+
+def legacy_equivalent_config(
+    prims: list, margin: float, body_q0: np.ndarray | None = None
+) -> AnalyticVesselSealConfig | None:
+    """Axis-aligned kernel configuration projecting ``prims`` identically, or ``None``.
+
+    Expressible: one static, unrotated box cavity with closed lateral faces, at most one static unrotated slab and
+    at most one vertical piston whose frame is its unrotated body frame (the shapes of the axis-aligned
+    discovery). ``body_q0`` (rows ``(p, q_xyzw)``) places the piston footprint in world coordinates.
+    """
+    cav = [p for p in prims if p.kind in (SEAL_CAVITY_BOX, SEAL_CAVITY_CYL)]
+    slabs = [p for p in prims if p.kind == SEAL_SLAB]
+    pistons = [p for p in prims if p.kind == SEAL_PISTON]
+    identity = (0.0, 0.0, 0.0, 1.0)
+
+    def unrotated(p: SealPrimitive) -> bool:
+        return tuple(float(c) for c in p.quat_xyzw) == identity
+
+    if len(cav) != 1 or len(slabs) > 1 or len(pistons) > 1:
+        return None
+    c = cav[0]
+    lateral = face_bit(0, -1) | face_bit(0, 1) | face_bit(1, -1) | face_bit(1, 1)
+    if c.kind != SEAL_CAVITY_BOX or c.body >= 0 or not unrotated(c) or (c.closed & lateral) != lateral:
+        return None
+    ctr, h = np.asarray(c.pos, dtype=np.float64), np.asarray(c.h, dtype=np.float64)
+    kw: dict[str, Any] = {
+        "box_min": tuple(float(x) for x in ctr - h),
+        "box_max": tuple(float(x) for x in ctr + h),
+        "seal_bottom": bool(c.closed & face_bit(2, -1)),
+        "seal_top": bool(c.closed & face_bit(2, 1)),
+        "margin": float(margin),
+        "piston_reaction_enabled": False,
+    }
+    if slabs:
+        s = slabs[0]
+        if s.body >= 0 or not unrotated(s) or s.axis == 2:
+            return None
+        sc, sh = np.asarray(s.pos, dtype=np.float64), np.asarray(s.h, dtype=np.float64)
+        kw["baffle_min"] = tuple(float(x) for x in sc - sh)
+        kw["baffle_max"] = tuple(float(x) for x in sc + sh)
+    if pistons:
+        pr = pistons[0]
+        if pr.body < 0 or body_q0 is None or not unrotated(pr) or pr.axis != 2:
+            return None
+        bq = np.asarray(body_q0[pr.body], dtype=np.float64)
+        if tuple(float(x) for x in pr.pos) != (0.0, 0.0, 0.0) or tuple(float(x) for x in bq[3:7]) != identity:
+            return None
+        kw.update(
+            {
+                "piston_body_idx": int(pr.body),
+                "piston_xy_min": (float(bq[0] + pr.foot_lo[0]), float(bq[1] + pr.foot_lo[1])),
+                "piston_xy_max": (float(bq[0] + pr.foot_hi[0]), float(bq[1] + pr.foot_hi[1])),
+                "piston_local_z_bottom": -float(pr.h[2]),
+                "piston_local_z_top": float(pr.h[2]),
+                "piston_side": {1: "bottom", -1: "top", 0: "both"}[int(pr.fluid_side)],
+                "piston_reaction_enabled": True,
+            }
+        )
+    return AnalyticVesselSealConfig(**kw)
+
+
 _SEAL_KERNEL = None
 
 
@@ -495,19 +936,75 @@ def _get_seal_kernel():
 
 
 class AnalyticSDFSealGPU:
-    """Zero-sync GPU analytic vessel + bidirectional moving-piston seal attached to SolverImplicitMPM."""
+    """Zero-sync GPU analytic seal attached to SolverImplicitMPM.
 
-    def __init__(self, config: AnalyticVesselSealConfig, device: Any = None) -> None:
+    Accepts an :class:`AnalyticVesselSealConfig` (axis-aligned kernel) or an :class:`OrientedSealConfig`; the
+    latter runs the axis-aligned kernel when it carries a legacy equivalent and the oriented kernel otherwise.
+    All buffers (fallback body arrays, reaction slots, primitive array) are allocated here, so :meth:`project`
+    allocates nothing and can be captured.
+    """
+
+    def __init__(self, config: Any, device: Any = None) -> None:
         import warp as wp
 
-        self.config = config
+        from .seal_kernels import SealPrim  # noqa: PLC0415
+
         self.device = device
-        self.kernel = _get_seal_kernel()
+        self.oriented: OrientedSealConfig | None = config if isinstance(config, OrientedSealConfig) else None
+        legacy = config.legacy if self.oriented is not None else config
+        # ``config`` stays the axis-aligned configuration whenever that kernel runs (coupling reads its piston)
+        self.config = legacy if legacy is not None else config
+        self.uses_legacy_kernel = legacy is not None
+        self.kernel = _get_seal_kernel() if self.uses_legacy_kernel else None
         self.piston_reaction_fz = wp.zeros(1, dtype=float, device=device)
+        self._scratch_fz = wp.zeros(1, dtype=float, device=device)
+        self._zero_body_q = wp.zeros(1, dtype=wp.transform, device=device)
+        self._zero_body_qd = wp.zeros(1, dtype=wp.spatial_vector, device=device)
+        self._zero_body_com = wp.zeros(1, dtype=wp.vec3, device=device)
+        self._unit_mass: Any | None = None
+        prims = list(self.oriented.prims) if self.oriented is not None else []
+        structs = []
+        for pr in prims:
+            s = SealPrim()
+            s.kind = int(pr.kind)
+            s.body = int(pr.body)
+            s.X_bl = wp.transform(wp.vec3(*[float(c) for c in pr.pos]), wp.quat(*[float(c) for c in pr.quat_xyzw]))
+            s.h = wp.vec3(*[float(c) for c in pr.h])
+            s.closed = int(pr.closed)
+            s.foot_lo = wp.vec2(*[float(c) for c in pr.foot_lo])
+            s.foot_hi = wp.vec2(*[float(c) for c in pr.foot_hi])
+            s.axis = int(pr.axis)
+            s.fluid_side = int(pr.fluid_side)
+            s.margin = float(pr.margin)
+            s.shell = float(pr.shell)
+            s.slot = int(pr.slot)
+            structs.append(s)
+        self.n_prims = len(structs)
+        self.prims = wp.array(structs if structs else [SealPrim()], dtype=SealPrim, device=device)
+        # Reaction slots of the oriented kernel (the axis-aligned kernel keeps its Fz-only piston reaction)
+        self.n_slots = 0 if self.uses_legacy_kernel else int(self.oriented.n_slots if self.oriented is not None else 0)
+        slot_body = list(self.oriented.slot_body) if (self.oriented is not None and self.n_slots > 0) else [-1]
+        self.slot_body = wp.array([int(b) for b in slot_body], dtype=int, device=device)
+        self.reaction = wp.zeros(max(1, self.n_slots), dtype=wp.spatial_vector, device=device)
         # Optional zero-copy override for un-rewound body_qd supplied by SolverCoupledN
         self.body_qd_override: Any | None = None
 
-    def project(self, state_in: Any, state_out: Any, model: Any, dt: float) -> None:
+    def body_q_or_fallback(self, state: Any) -> Any:
+        """Start-of-step body transforms of ``state`` (a preallocated identity when the model has no bodies)."""
+        bq = getattr(state, "body_q", None)
+        return bq if bq is not None else self._zero_body_q
+
+    def project(
+        self, state_in: Any, state_out: Any, model: Any, dt: float, accumulate: bool = True, extrapolate_bodies: bool = True
+    ) -> None:
+        """Project ``state_out`` particles; ``state_in`` holds the start-of-step particles and bodies.
+
+        Args:
+            accumulate: Record the reaction of this projection (the solver step); post-step projections pass
+                ``False`` so the harvested reaction is the step's own.
+            extrapolate_bodies: Sweep moving primitives over ``dt`` (oriented kernel); post-step projections
+                that already see end-of-step bodies pass ``False``.
+        """
         import warp as wp
 
         if state_out.particle_q is None or state_out.particle_qd is None:
@@ -515,28 +1012,61 @@ class AnalyticSDFSealGPU:
         n = int(state_out.particle_q.shape[0])
         if n <= 0:
             return
-        cfg = self.config
-        self.piston_reaction_fz.zero_()
-        body_q = (
-            state_in.body_q
-            if state_in.body_q is not None
-            else wp.zeros(1, dtype=wp.transform, device=self.device)
-        )
-        src_qd = self.body_qd_override if self.body_qd_override is not None else state_in.body_qd
-        body_qd = (
-            src_qd
-            if src_qd is not None
-            else wp.zeros(1, dtype=wp.spatial_vector, device=self.device)
-        )
-        pmass = (
-            model.particle_mass
-            if getattr(model, "particle_mass", None) is not None
-            else wp.ones(n, dtype=float, device=self.device)
-        )
+        body_q = self.body_q_or_fallback(state_in)
+        src_qd = self.body_qd_override if self.body_qd_override is not None else getattr(state_in, "body_qd", None)
+        body_qd = src_qd if src_qd is not None else self._zero_body_qd
+        pmass = getattr(model, "particle_mass", None)
+        if pmass is None:
+            if self._unit_mass is None or int(self._unit_mass.shape[0]) != n:
+                self._unit_mass = wp.ones(n, dtype=float, device=self.device)
+            pmass = self._unit_mass
         dt_f = max(float(dt), 1.0e-8)
         prev_q = state_in.particle_q if getattr(state_in, "particle_q", None) is not None else state_out.particle_q
+        if self.uses_legacy_kernel:
+            cfg = self.config
+            out_fz = self.piston_reaction_fz if accumulate else self._scratch_fz
+            out_fz.zero_()
+            wp.launch(
+                self.kernel,
+                dim=n,
+                inputs=[
+                    state_out.particle_q,
+                    prev_q,
+                    state_out.particle_qd,
+                    pmass,
+                    body_q,
+                    body_qd,
+                    wp.vec3(*cfg.box_min),
+                    wp.vec3(*cfg.box_max),
+                    1 if cfg.seal_bottom else 0,
+                    1 if cfg.seal_top else 0,
+                    wp.vec3(*cfg.baffle_min),
+                    wp.vec3(*cfg.baffle_max),
+                    int(cfg.piston_body_idx),
+                    piston_side_to_mode(cfg.piston_side),
+                    float(cfg.piston_xy_min[0]),
+                    float(cfg.piston_xy_max[0]),
+                    float(cfg.piston_xy_min[1]),
+                    float(cfg.piston_xy_max[1]),
+                    float(cfg.piston_local_z_bottom),
+                    float(cfg.piston_local_z_top),
+                    float(cfg.margin),
+                    dt_f,
+                    1.0 / dt_f,
+                    out_fz,
+                ],
+                device=self.device,
+            )
+            return
+        from .seal_kernels import project_particles_oriented_seal_kernel  # noqa: PLC0415
+
+        if self.n_prims <= 0:
+            return
+        if accumulate:
+            self.reaction.zero_()
+        body_com = getattr(model, "body_com", None)
         wp.launch(
-            self.kernel,
+            project_particles_oriented_seal_kernel,
             dim=n,
             inputs=[
                 state_out.particle_q,
@@ -545,24 +1075,13 @@ class AnalyticSDFSealGPU:
                 pmass,
                 body_q,
                 body_qd,
-                wp.vec3(*cfg.box_min),
-                wp.vec3(*cfg.box_max),
-                1 if cfg.seal_bottom else 0,
-                1 if cfg.seal_top else 0,
-                wp.vec3(*cfg.baffle_min),
-                wp.vec3(*cfg.baffle_max),
-                int(cfg.piston_body_idx),
-                piston_side_to_mode(cfg.piston_side),
-                float(cfg.piston_xy_min[0]),
-                float(cfg.piston_xy_max[0]),
-                float(cfg.piston_xy_min[1]),
-                float(cfg.piston_xy_max[1]),
-                float(cfg.piston_local_z_bottom),
-                float(cfg.piston_local_z_top),
-                float(cfg.margin),
-                dt_f,
+                body_com if body_com is not None and int(body_com.shape[0]) > 0 else self._zero_body_com,
+                self.prims,
+                int(self.n_prims),
+                dt_f if extrapolate_bodies else 0.0,
                 1.0 / dt_f,
-                self.piston_reaction_fz,
+                1 if accumulate else 0,
+                self.reaction,
             ],
             device=self.device,
         )

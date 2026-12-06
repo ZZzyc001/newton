@@ -82,17 +82,31 @@ def suspended_container_min_equilibrium_bottom_z(md: Any) -> Optional[float]:
     return min_eq_bot
 
 
-def rigid_mpm_recipe(desc: Any, plan: Any) -> Dict[str, Any]:
-    """Grid conditioning and multi-rate coupling configuration for rigid (MuJoCo) + MPM coupling."""
+def cfl_stride_bound(md: Any, dx: float, dt: float) -> Optional[int]:
+    """Largest MPM stride keeping the fluid within one cell per slow step, ``floor(dx / (v_ref dt))`` (>= 1).
+
+    ``None`` when the fluid has no reference speed (no bound).
+    """
+    _l_f, v_ref = mpm_builder.fluid_reference_scales(md, dx)
+    if v_ref <= 0.0 or dt <= 0.0:
+        return None
+    return max(1, int(math.floor(float(dx) / (v_ref * float(dt)))))
+
+
+def rigid_mpm_recipe(
+    desc: Any, plan: Any, *, md: Any = None, pref: Any = None, dx: Optional[float] = None, disc: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Multi-rate coupling configuration for rigid (MuJoCo) + MPM coupling.
+
+    A dynamic piston confining an incompressible column (unbounded added mass) steps the MPM every rigid step
+    with at least ``SEAL_COUPLING_MIN_SUBSTEPS`` substeps; other scenes take the plan stride bounded by the
+    cell CFL stride ``floor(dx / (v_ref dt))``.
+    """
     use_seal = bool(plan.discretization.use_analytic_subvoxel_seal)
-    is_unconstrained_large_fsi = (
-        (not use_seal)
-        and int(desc.num_articulations) == 0
-        and int(desc.num_particles) >= LC.MPM_LARGE_FSI_PARTICLE_THRESHOLD
-    )
+    piston = bool(disc is not None and disc.get("has_dynamic_piston"))
     cp = plan.coupling
     Z_val = float(desc.impedance_ratio_Z)
-    if use_seal:
+    if piston:
         coupling = {
             "initial_substeps": max(LC.SEAL_COUPLING_MIN_SUBSTEPS, int(cp.initial_substeps_M)),
             "mpm_stride": 1,
@@ -101,25 +115,20 @@ def rigid_mpm_recipe(desc: Any, plan: Any) -> Dict[str, Any]:
             "dynamic_multirate": False,
             "extrap_beta": float(cp.extrap_beta),
         }
-    elif is_unconstrained_large_fsi:
-        coupling = {
-            "initial_substeps": 1,
-            "mpm_stride": LC.LARGE_FSI_MPM_STRIDE,
-            "added_mass_omega": LC.RIGID_MPM_ADDED_MASS_OMEGA,
-            "max_coupling_accel": LC.RIGID_MPM_MAX_COUPLING_ACCEL,
-            "dynamic_multirate": False,
-            "extrap_beta": LC.LARGE_FSI_EXTRAP_BETA,
-        }
     else:
+        stride = max(1, int(cp.mpm_stride))
+        k_cfl = cfl_stride_bound(md, dx, float(pref.substep_dt_s)) if (md is not None and pref is not None and dx) else None
+        if k_cfl is not None:
+            stride = min(stride, k_cfl)
         coupling = {
             "initial_substeps": max(1, int(cp.initial_substeps_M)),
-            "mpm_stride": max(1, int(cp.mpm_stride)),
+            "mpm_stride": stride,
             "added_mass_omega": LC.RIGID_MPM_ADDED_MASS_OMEGA,
             "max_coupling_accel": LC.RIGID_MPM_MAX_COUPLING_ACCEL,
             "dynamic_multirate": True,
             "extrap_beta": float(cp.extrap_beta),
         }
-    return {"use_seal": use_seal, "large_fsi": is_unconstrained_large_fsi, "coupling": coupling}
+    return {"use_seal": use_seal, "piston": piston, "coupling": coupling}
 
 
 def trimedia_contact_stiffness(md: Any, pref: Any, *, n_cloth_w: int) -> Optional[float]:
@@ -213,28 +222,19 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
     m = engine.model
     md = engine.metadata
     desc = engine.descriptor
-    recipe = mpm_builder.mpm_recipe(md, engine.preference, engine.volume_recovery_time_s)
+    pref = engine.preference
+    dx = mpm_builder.voxel_size_m(md, pref)
+    disc = seal_builder.discover_seal_primitives(md, dx) if bool(engine.plan.discretization.use_analytic_subvoxel_seal) else None
+    rr = rigid_mpm_recipe(desc, engine.plan, md=md, pref=pref, dx=dx, disc=disc)
+    if disc is not None:
+        dx = mpm_builder.refined_voxel_size_m(md, dx, disc, piston_coupling=rr["piston"])
+    recipe = mpm_builder.mpm_recipe(
+        md, pref, engine.volume_recovery_time_s, desc=desc, plan=engine.plan,
+        mpm_stride=rr["coupling"]["mpm_stride"], voxel_size_override=dx, confined_piston=rr["piston"],
+    )
     engine.mpm_recipe = recipe
     mc = mpm_builder.make_config(engine, recipe)
-    rr = rigid_mpm_recipe(desc, engine.plan)
-    use_seal = rr["use_seal"]
-    if use_seal:
-        # Confined sub-voxel vessels: tighter pressure convergence and finer grid with grid-bias volume recovery
-        mc.voxel_size = min(float(mc.voxel_size), LC.SEAL_VOXEL_SIZE_MAX_M)
-        mc.max_iterations = max(int(mc.max_iterations), LC.SEAL_MPM_MIN_ITERATIONS)
-        mc.tolerance = min(float(mc.tolerance), LC.SEAL_MPM_TOLERANCE)
-        if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-            mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.SEAL_VOLUME_RECOVERY_TIME_MAX_S)
-        if hasattr(mc, "volume_recovery_target"):
-            mc.volume_recovery_target = LC.SEAL_VOLUME_RECOVERY_TARGET
-    elif rr["large_fsi"]:
-        mc.max_iterations = min(int(mc.max_iterations), LC.LARGE_FSI_MPM_MAX_ITERATIONS)
-        if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-            mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S)
-        if hasattr(mc, "volume_recovery_target"):
-            mc.volume_recovery_target = LC.LARGE_FSI_VOLUME_RECOVERY_TARGET
-    else:
-        mc.max_iterations = min(int(mc.max_iterations), LC.RIGID_MPM_MAX_ITERATIONS)
+    mpm_builder.apply_volume_recovery(engine, mc)
     mjc = rigid_builder.mujoco_recipe(md, engine.preference, use_mujoco_contacts=False)
     engine.mujoco_cfg = mjc
     rigid_s = rigid_builder.configure_mujoco_guards(
@@ -247,13 +247,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         )
     )
     mpm_s = newton.solvers.SolverImplicitMPM(model=m, config=mc)
-    if use_seal and hasattr(mpm_s, "set_analytic_seal"):
-        seal_kw = seal_builder.analytic_seal_kwargs(md, float(mc.voxel_size))
-        if seal_kw is not None:
-            seal_builder.instantiate_seal(mpm_s, seal_kw)
-            engine.extra["analytic_seal_active"] = True
-            engine.extra["analytic_seal_side"] = str(seal_kw["piston_side"])
-            engine.extra["analytic_seal_bottom"] = bool(seal_kw["seal_bottom"])
+    mpm_builder.attach_seal(engine, mpm_s, disc)
 
     pipe = newton.CollisionPipeline(m, soft_contact_max=0)
     from newton._src.solvers.coupled import MultiRateConfig, SolverCoupledN  # noqa: PLC0415
@@ -277,7 +271,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         extrap_beta=cc["extrap_beta"],
         robin_impedance_gain=float(cp.robin_impedance_gain),
         anderson_window=int(cp.anderson_window),
-        audit_conservation=bool(use_seal),
+        audit_conservation=bool(rr["piston"]),
     )
     coupled = SolverCoupledN(
         m,

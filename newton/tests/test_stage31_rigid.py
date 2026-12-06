@@ -944,7 +944,12 @@ class TestStage31Rigid(unittest.TestCase):
             self.assertFalse(hasattr(LC, name), name)
         keep = [e for e in reg.values() if e.retire_in == LC.NON_RETIRING]
         # 46 Stage-3.1 entries plus the Stage-3.2 algorithmic-policy / physical-convention ones (prefixed justification)
-        rigid_keep = [e for e in keep if not e.justification.startswith(("policy:", "physics:"))]
+        # and the Stage-3.3 continuum grid sizing / capacity / sampling-convention / guard entries
+        continuum = {"QUAT_NORM_EPS", "AXIS_NORM_EPS", "INTROSPECT_SPACING_FLOOR_M", "INTROSPECT_VOXEL_PER_SPACING",
+                     "INTROSPECT_PARTICLE_VOLUME_FLOOR_M3", "SEAL_RESOLUTION_VOXELS"}
+        continuum_keep = [e for e in keep if e.name.startswith("MPM_") or e.name in continuum]
+        self.assertEqual(len(continuum_keep), 30)
+        rigid_keep = [e for e in keep if not e.justification.startswith(("policy:", "physics:")) and e not in continuum_keep]
         self.assertEqual(len(rigid_keep), 46)
         self.assertTrue(all(e.justification for e in keep))
         self.assertNotIn("3.1", {e.retire_in for e in reg.values()})

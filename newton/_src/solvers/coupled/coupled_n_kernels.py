@@ -281,6 +281,29 @@ def inject_analytic_seal_reaction_kernel(
 
 
 @wp.kernel
+def inject_analytic_seal_wrench_kernel(
+    slot_body: wp.array[int],
+    reaction: wp.array[wp.spatial_vector],
+    body_inv_mass: wp.array[float],
+    out_raw_wrench: wp.array[wp.spatial_vector],
+):
+    """Fold each oriented-seal reaction slot (force, torque about the COM) into its dynamic body's raw wrench."""
+    s = wp.tid()
+    b = slot_body[s]
+    if b < 0 or b >= body_inv_mass.shape[0]:
+        return
+    if body_inv_mass[b] <= 0.0:
+        return
+    r = reaction[s]
+    finite = True
+    for k in range(6):
+        if not wp.isfinite(r[k]):
+            finite = False
+    if finite:
+        wp.atomic_add(out_raw_wrench, b, r)
+
+
+@wp.kernel
 def add_extrapolated_robin_wrench_kernel(
     curr_wrench: wp.array[wp.spatial_vector],
     prev_wrench: wp.array[wp.spatial_vector],

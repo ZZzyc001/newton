@@ -255,7 +255,7 @@ class ModelMetadata:
     num_worlds: int = 1
     bodies_per_world: int = 0
     particles_per_world: int = 0
-    gravity: Tuple[float, ...] = (0.0, 0.0, -LC.STANDARD_GRAVITY_M_S2)
+    gravity: Tuple[float, ...] = (0.0, 0.0, -LC.DEFAULT_GRAVITY_M_S2)
     primitives: List[PrimitiveMeta] = field(default_factory=list)
     deformables: List[DeformableEntityMeta] = field(default_factory=list)
     fluids: List[FluidEntityMeta] = field(default_factory=list)

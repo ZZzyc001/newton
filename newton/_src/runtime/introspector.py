@@ -101,25 +101,30 @@ def deformable_geometry_points(metadata: Any) -> np.ndarray | None:
         return None
     best_aspect = 0.0
     best_pts = None
-    eps = LC.INTROSPECT_DIM_EPS_M
     for df in metadata.deformables:
         p = df.params or {}
         if df.geometry == "box":
-            sz = p.get("size_m", [LC.DEFAULT_DEFORMABLE_BOX_SIZE_M] * 3)
+            sz = p.get("size_m")
+            if sz is None:
+                continue  # no authored size: geometry unknown at Layer 1
             lx, ly, lz = (
                 (float(sz), float(sz), float(sz))
                 if isinstance(sz, (int, float))
                 else (float(sz[0]), float(sz[1]), float(sz[2]))
             )
+            if min(lx, ly, lz) <= 0.0:
+                continue
             hx, hy, hz = 0.5 * lx, 0.5 * ly, 0.5 * lz
             pts = np.array(
                 [[sx * hx, sy * hy, sz_i * hz] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz_i in (-1.0, 1.0)],
                 dtype=np.float64,
             )
-            dims = sorted([max(lx, eps), max(ly, eps), max(lz, eps)])
+            dims = sorted([lx, ly, lz])
             aspect = dims[2] / dims[0]
         elif df.geometry == "sphere":
-            r = max(float(p.get("radius_m", LC.DEFAULT_DEFORMABLE_RADIUS_M)), LC.INTROSPECT_RADIUS_FLOOR_M)
+            r = float(p.get("radius_m", 0.0))
+            if r <= 0.0:
+                continue
             pts = np.array(
                 [[r, 0, 0], [-r, 0, 0], [0, r, 0], [0, -r, 0], [0, 0, r], [0, 0, -r]],
                 dtype=np.float64,
@@ -129,8 +134,10 @@ def deformable_geometry_points(metadata: Any) -> np.ndarray | None:
             sz = p.get("size_m", [LC.DEFAULT_CLOTH_SIZE_M, LC.DEFAULT_CLOTH_SIZE_M])
             lx, ly = (float(sz), float(sz)) if isinstance(sz, (int, float)) else (float(sz[0]), float(sz[1]))
             hx, hy = 0.5 * lx, 0.5 * ly
+            if min(lx, ly) <= 0.0:
+                continue
             pts = np.array([[-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, hy, 0.0], [-hx, hy, 0.0]], dtype=np.float64)
-            aspect = max(lx, ly) / max(min(lx, ly), eps)
+            aspect = max(lx, ly) / min(lx, ly)
         else:
             continue
         if best_pts is None or aspect > best_aspect:
@@ -168,6 +175,10 @@ class SceneDescriptor:
     packing_fraction: float = 0.25
     gravity_mag: float = 9.81
     contact_gap_m: float = 0.1
+    # Elastic / OGC invariants
+    rigid_block_dofs: int = 0  # generalized coordinates of a rigid joint forest coupled monolithically (exact Schur)
+    load_rotation_rad: float = 0.0  # largest load-induced rotation theta_L of the deformables
+    step_rotation_rad: float = 0.0  # per-step rotation increment Delta = theta_L min(1, omega_1 h)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -208,6 +219,9 @@ class SceneIntrospector:
         has_nonsmooth_contact_or_plasticity: bool = False,
         barrier_stiffness_n_m: float = 0.0,
         support_stiffness_n_m: float = 0.0,
+        rigid_block_dofs: int = 0,
+        load_rotation_rad: float = 0.0,
+        step_rotation_rad: float = 0.0,
     ) -> SceneDescriptor:
         aspect, char_len = (
             estimate_pca_aspect_ratio(deformable_verts)
@@ -312,6 +326,9 @@ class SceneIntrospector:
             packing_fraction=round(pf, 6),
             gravity_mag=round(g_mag, 4),
             contact_gap_m=round(gap_eff, 6),
+            rigid_block_dofs=max(0, int(rigid_block_dofs)),
+            load_rotation_rad=round(float(load_rotation_rad), 6),
+            step_rotation_rad=round(float(step_rotation_rad), 6),
         )
 
     @classmethod
@@ -328,7 +345,7 @@ class SceneIntrospector:
             if model is None:
                 raise ValueError("SceneIntrospector.inspect requires metadata or a model")
             return cls.inspect_model(model)
-        from .builders import mpm_builder, rigid_builder, routing, seal_builder  # noqa: PLC0415
+        from .builders import elastic_builder, mpm_builder, rigid_builder, routing, seal_builder  # noqa: PLC0415
         from .policy import UserPreference  # noqa: PLC0415
 
         md = metadata
@@ -384,12 +401,15 @@ class SceneIntrospector:
         nus = [float(df.poissons_ratio) for df in md.deformables]
         support_k = max((float(j.stiffness) for j in md.joints if float(j.stiffness) > 0.0), default=0.0)
 
-        tier_c_match = routing.detect_tier_c_spring_support(md)
-        barrier_k_n_m = (
-            (LC.TIER_C_BARRIER_FORCE_N / LC.TIER_C_BARRIER_DISTANCE_M) if tier_c_match is not None else 0.0
-        )
-        iface_dofs = LC.TIER_C_INTERFACE_DOFS if tier_c_match is not None else None
-        has_nonsmooth = False if tier_c_match is not None else ("mpm" in domains or len(md.joints) > 0)
+        # OGC route: rigid DOFs eliminated by the exact monolithic Schur complement (smooth interface)
+        ogc_ok, n_q = routing.ogc_capability(md)
+        rb_dofs = n_q if ogc_ok else 0
+        barrier_k_n_m = 0.0
+        if rb_dofs > 0 and support_k > 0.0:
+            barrier_k_n_m = support_k * elastic_builder.contact_impedance_ratio(md, pref, rb_dofs)
+        iface_dofs = rb_dofs if rb_dofs > 0 else None
+        has_nonsmooth = False if rb_dofs > 0 else ("mpm" in domains or len(md.joints) > 0)
+        theta_l, delta = elastic_builder.scene_rotation_estimate(md, pref) if (ogc_ok and md.deformables) else (0.0, 0.0)
 
         n_worlds = max(1, int(md.num_worlds))
         n_joints = len(md.joints)
@@ -420,6 +440,9 @@ class SceneIntrospector:
             has_nonsmooth_contact_or_plasticity=has_nonsmooth,
             barrier_stiffness_n_m=barrier_k_n_m,
             support_stiffness_n_m=support_k,
+            rigid_block_dofs=rb_dofs,
+            load_rotation_rad=theta_l,
+            step_rotation_rad=delta,
         )
 
     @classmethod

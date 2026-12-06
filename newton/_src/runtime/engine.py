@@ -258,7 +258,11 @@ class WillSimEngine:
             return
         self._started = True
         self._ensure_states()
-        self._device_springs = rigid_builder.pack_device_springs(self)
+        # Solvers integrating their rigid bodies (OGC rigid block) own the spring joints
+        owns_springs = bool(getattr(self.solver, "owns_body_springs", False))
+        self._device_springs = None if owns_springs else rigid_builder.pack_device_springs(self)
+        if self.backend in ("elastic_ogc", "coupled_rigid_elastic"):
+            elastic_builder.bind_initial_state(self)
         if self.backend == "steel":
             self._init_steel_observables()
             if self.pipe is not None and self.contacts is not None:
@@ -475,6 +479,8 @@ class WillSimEngine:
     def _poll(self) -> None:
         if self.backend == "steel":
             rigid_builder.steel_poll(self)
+        elif self.backend in ("elastic_ogc", "coupled_rigid_elastic"):
+            elastic_builder.ogc_poll(self)
         else:
             rigid_builder.mujoco_poll(self)
         self.report.polled = True
@@ -606,11 +612,13 @@ class WillSimEngine:
                             LC.GRAPH_PAIRS_MEDIUM if rem >= LC.GRAPH_PAIRS_MEDIUM_MIN_STEPS else 1
                         )
                         graph_steps = 2 * graph_pairs
+                        solver_key = self.solver.graph_key() if hasattr(self.solver, "graph_key") else None
                         if (
                             self._step_graph is None
                             or abs(self._step_graph_dt - dt) > LC.GRAPH_DT_MATCH_TOL_S
                             or self._step_graph_s0_id != id(self.state_0)
                             or self._step_graph_steps != graph_steps
+                            or getattr(self, "_step_graph_solver_key", None) != solver_key
                         ):
                             wp.synchronize()
                             with wp.ScopedCapture() as cap:
@@ -631,6 +639,7 @@ class WillSimEngine:
                             self._step_graph_dt = dt
                             self._step_graph_s0_id = id(self.state_0)
                             self._step_graph_steps = graph_steps
+                            self._step_graph_solver_key = solver_key
                         chunks = rem // graph_steps
                         for _ in range(chunks):
                             wp.capture_launch(self._step_graph)

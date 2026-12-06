@@ -992,6 +992,17 @@ def _get_elastic_kernels():
         i = wp.tid()
         dst[i] = -C[i * n_q + j]
 
+    @wp.kernel
+    def add_column_kernel(C: wp.array[wp.vec3], j: int, n_q: int, dst: wp.array[wp.vec3]):
+        i = wp.tid()
+        dst[i] = dst[i] + C[i * n_q + j]
+
+    @wp.kernel
+    def sub_from_kernel(a: wp.array[wp.vec3], b: wp.array[wp.vec3]):
+        """``b = a - b``."""
+        i = wp.tid()
+        b[i] = a[i] - b[i]
+
     # --- Device PCG with convergence masks (CUDA-graph safe; flags drive conditional nodes) ---
 
     @wp.kernel
@@ -1188,6 +1199,8 @@ def _get_elastic_kernels():
         "axpy": axpy_vec3_kernel,
         "neg_copy": neg_copy_kernel,
         "neg_column": neg_column_kernel,
+        "add_column": add_column_kernel,
+        "sub_from": sub_from_kernel,
         "pcg_init": pcg_init_kernel,
         "pcg_alpha": pcg_alpha_kernel,
         "pcg_beta": pcg_beta_kernel,
@@ -2263,7 +2276,7 @@ class SolverElasticOGC(SolverBase):
         if obs is not None and self.num_boundary > 0:
             g1, g2, _rm = self._contact_scalars()
             rb_args = rb.jacobian_args() if rb is not None else self._no_rb_args()
-            rb_out = [rb.g_wp, rb.A_wp, rb.C_wp] if rb is not None else self._no_rb_out()
+            rb_out = [rb.g_wp, rb.A_wp, rb.C_wp, rb.Jc_wp] if rb is not None else self._no_rb_out()
             wp.launch(ok["add_obstacle_contacts"], dim=self.num_boundary, device=dev,
                       inputs=[self.x_wp, self.x_prev_wp, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_mu_wp,
                               self._v_dhat_wp, self._v_k_wp, self._v_rmin_wp, self._v_epsv_wp, obs.count, obs.kind, obs.dims,
@@ -2304,7 +2317,20 @@ class SolverElasticOGC(SolverBase):
 
     def _no_rb_out(self) -> list:
         d = self._rb_dummy
-        return [d["f"], d["f"], d["v"]]
+        return [d["f"], d["f"], d["v"], d["v"]]
+
+    def _self_broadphase_radius(self) -> float:
+        oc = self.ogc_cfg
+        return float(oc.self_contact_offset) + float(oc.self_contact_broadphase) * float(oc.self_contact_d_hat)
+
+    def _free_bubble(self) -> float:
+        """Safety radius of a vertex with no self-contact candidate: with self contact, nothing lies within the
+        broadphase radius of it, so (two-sided) it may move ``gamma_two (r_broad - offset)`` per update without
+        crossing another sheet; without self contact the update is unbounded (obstacles bound it directionally)."""
+        oc = self.ogc_cfg
+        if oc.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None:
+            return float(oc.two_sided_gamma) * (self._self_broadphase_radius() - float(oc.self_contact_offset))
+        return float(np.finfo(np.float32).max)
 
     def _self_contact_build(self) -> None:
         """Active VF / EE stencils on offset surfaces and the isotropic two-sided safety radii they imply."""
@@ -2474,11 +2500,34 @@ class SolverElasticOGC(SolverBase):
             self._pcg(self._rhs, self._dx, graphed)
         else:
             self._pcg(self._rhs, self._dx0, graphed)
-            for j, w_j in enumerate(rb.column_views()):
-                wp.launch(ek["neg_column"], dim=nv, inputs=[rb.C_wp, j, rb.n_q, self._rhs], device=dev)
+            # Schur columns W_j = A_ss^-1 H_rb J_j = J_j - U_j with U_j = A_ss^-1 (A_ss J_j + C_j): a contact much
+            # stiffer than the soft body makes W_j ~ J_j, and solving for the small U_j keeps the Schur complement
+            # S = A_qq + C^T W free of the cancellation an inexact W_j would cause.
+            for j, (w_j, jc_j) in enumerate(zip(rb.column_views(), rb.jacobian_views())):
+                self._matvec(jc_j, self._rhs, 0.0)
+                wp.launch(ek["add_column"], dim=nv, inputs=[rb.C_wp, j, rb.n_q, self._rhs], device=dev)
                 self._pcg(self._rhs, w_j, graphed)
+                wp.launch(ek["sub_from"], dim=nv, inputs=[jc_j, w_j], device=dev)
             rb.schur_solve(self._dx0, self._dx, float(np.finfo(np.float32).eps))
+            # Limit the rigid step first and carry the coupled soft motion with the limited step
+            self._rigid_step_fraction()
+            rb.scale_step_and_combine(self._dx0, self._dx)
         self._limit_and_update(h)
+
+    def _rigid_step_fraction(self) -> None:
+        """Rigid-block step fraction: block obstacles approach each boundary vertex by at most ``gamma_two d`` and
+        block sample points approach static obstacles by at most ``gamma_one d`` (accumulated into the block's
+        step fraction)."""
+        import warp as wp
+
+        rb, obs = self.rigid_block, self._obs
+        g1, g2, _rm = self._contact_scalars()
+        if obs is not None and self.num_boundary > 0:
+            wp.launch(self.ok["rb_soft_step_limit"], dim=self.num_boundary, device=self.device,
+                      inputs=[self.x_wp, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_rmin_wp,
+                              obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g2), *rb.jacobian_args(),
+                              rb.dq_wp, rb.alpha_wp])
+        rb.static_step_limit(obs, g1)
 
     def _limit_and_update(self, h: float) -> None:
         """Bound and apply the coupled step (all limits in the pre-update frame): convex-obstacle approach of

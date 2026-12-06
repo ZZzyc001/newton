@@ -537,10 +537,15 @@ def get_ogc_kernels():
         rb_g: wp.array[float],
         rb_A: wp.array[float],
         rb_C: wp.array[wp.vec3],
+        rb_Jc: wp.array[wp.vec3],
     ):
         """Boundary vertex vs every obstacle: offset cubic barrier, lagged friction and the rigid-block coupling
-        terms (``g_q -= J^T g_c``, ``A_qq += J^T H_c J``, ``C = -H_c J``) of moving obstacles. The non-penetration step
-        bound is directional (:func:`obstacle_step_limit_kernel`), so the isotropic safety radius is untouched."""
+        terms (``g_q -= J^T g_c``, ``A_qq += J^T H_c J``, ``C = -H_rb J``) of moving obstacles. The non-penetration step
+        bound is directional (:func:`obstacle_step_limit_kernel`), so the isotropic safety radius is untouched.
+
+        ``rb_Jc`` (column-major, ``[j * n_verts + i]``) receives the point Jacobian ``J`` of the vertex on the rigid-block
+        body it presses hardest (``C = -H_rb J`` with ``H_rb`` the summed block-obstacle Hessian), so the Schur
+        columns can be formed from the small correction ``A_ss^-1 (A_ss J + C)`` instead of ``A_ss^-1 H_rb J``."""
         t = wp.tid()
         i = boundary[t]
         if pinned[i] != 0:
@@ -556,6 +561,9 @@ def get_ogc_kernels():
         g = grad[i]
         D = contact_diag[i]
         ND = nodal_diag[i]
+        H_rb = wp.mat33(0.0)
+        rb_best = int(-1)
+        fn_best = float(-1.0)
         for o in range(n_obs):
             res = _obstacle_sdf(obs_kind[o], obs_X[o], obs_dims[o], xi)
             n = wp.vec3(res[0], res[1], res[2])
@@ -581,15 +589,24 @@ def get_ogc_kernels():
                 D = D + Hc
                 ND = ND + Hc
                 if rb >= 0 and n_q > 0:
+                    H_rb = H_rb + Hc
+                    if fn > fn_best:
+                        fn_best = fn
+                        rb_best = rb
                     for j in range(n_q):
                         Jj = rb_jacobian_column(j, rb, n_q, xi, dof_type, dof_axis, dof_anchor, affects)
                         if wp.dot(Jj, Jj) > 0.0:
                             wp.atomic_add(rb_g, j, -wp.dot(Jj, gc))
                             HJ = Hc * Jj
-                            rb_C[i * n_q + j] = rb_C[i * n_q + j] - HJ
                             for k2 in range(n_q):
                                 Jk = rb_jacobian_column(k2, rb, n_q, xi, dof_type, dof_axis, dof_anchor, affects)
                                 wp.atomic_add(rb_A, j * n_q + k2, wp.dot(Jk, HJ))
+        if rb_best >= 0:
+            n_v = rb_Jc.shape[0] // n_q
+            for j in range(n_q):
+                Jj = rb_jacobian_column(j, rb_best, n_q, xi, dof_type, dof_axis, dof_anchor, affects)
+                rb_C[i * n_q + j] = -(H_rb * Jj)
+                rb_Jc[j * n_v + i] = Jj
         grad[i] = g
         contact_diag[i] = D
         nodal_diag[i] = ND

@@ -710,6 +710,16 @@ def _get_rb_kernels():
         dx[i] = acc
 
     @wp.kernel
+    def rb_scale_step_kernel(n_q: int, rb_alpha: wp.array[float], dq: wp.array[float]):
+        """Fold the rigid step fraction into ``dq`` (the soft step is then recombined from the same ``dq``)."""
+        if wp.tid() != 0:
+            return
+        a = wp.min(rb_alpha[0], 1.0)
+        for j in range(n_q):
+            dq[j] = a * dq[j]
+        rb_alpha[0] = 1.0
+
+    @wp.kernel
     def rb_update_kernel(n_q: int, active: wp.array[int], rb_alpha: wp.array[float], dq: wp.array[float],
                          q: wp.array[float]):
         if wp.tid() != 0 or active[0] == 0:
@@ -808,6 +818,7 @@ def _get_rb_kernels():
         "cholesky_solve": rb_cholesky_solve_kernel,
         "dx_combine": rb_dx_combine_kernel,
         "update": rb_update_kernel,
+        "scale_step": rb_scale_step_kernel,
         "norm": rb_norm_kernel,
         "end_step": rb_end_step_kernel,
         "write_back": rb_write_back_kernel,
@@ -936,6 +947,7 @@ class RigidBlockGPU:
         self.alpha_wp = wp.ones(1, dtype=float, device=dev)
         self.C_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
         self.W_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
+        self.Jc_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
         npts = max(1, self.n_pts)
         self.pts_body_wp = wp.array(np.resize(self.pts_body_np, npts), dtype=wp.int32, device=dev)
         self.pts_local_wp = wp.array(np.resize(self.pts_local_np, (npts, 3)), dtype=wp.vec3, device=dev)
@@ -975,6 +987,7 @@ class RigidBlockGPU:
         import warp as wp
 
         self.C_wp.zero_()
+        self.Jc_wp.zero_()
         use_f = 1 if body_f is not None else 0
         wp.launch(self.kernels["assemble"], dim=1, device=self.device,
                   inputs=[self.n_q, self.n_b, self.body_index_wp, self.mass_wp, self.inertia_wp, self.pose_wp,
@@ -1068,6 +1081,22 @@ class RigidBlockGPU:
             n = self.num_verts
             self._w_views = [self.W_wp[j * n: (j + 1) * n] for j in range(self.n_q)]
         return self._w_views
+
+    def jacobian_views(self) -> list:
+        """Stable per-DOF views of the contact-vertex Jacobian columns ``J_j`` (zero off the block contacts)."""
+        if getattr(self, "_jc_views", None) is None:
+            n = self.num_verts
+            self._jc_views = [self.Jc_wp[j * n: (j + 1) * n] for j in range(self.n_q)]
+        return self._jc_views
+
+    def scale_step_and_combine(self, dx0: Any, dx: Any) -> None:
+        """Apply the rigid step fraction to ``dq`` and rebuild the coupled soft step ``dx = dx0 + W dq`` with it,
+        so the vertices carried by the block move with the block's actual (limited) step."""
+        import warp as wp
+
+        wp.launch(self.kernels["scale_step"], dim=1, device=self.device, inputs=[self.n_q, self.alpha_wp, self.dq_wp])
+        wp.launch(self.kernels["dx_combine"], dim=self.num_verts, device=self.device,
+                  inputs=[self.n_q, self.num_verts, self.W_wp, self.dq_wp, dx0, dx])
 
 
 def _quat_xyzw_to_matrix(q: Sequence[float]) -> np.ndarray:

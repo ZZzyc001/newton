@@ -499,6 +499,36 @@ class TestRigidBlockSchur(unittest.TestCase):
             np.testing.assert_allclose(np.concatenate([dx, dq]), dense, rtol=1e-10, atol=1e-12)
             self.assertGreater(np.linalg.eigvalsh(S).min(), 0.0)
 
+    def test_schur_columns_from_small_correction(self):
+        # Contact much stiffer than the soft body: W = A_ss^-1 H J is ~J, so an inexact solve for W ruins
+        # S = A_qq + C^T W by cancellation, while W = J - U with U = A_ss^-1 (A_ss J + C) keeps it accurate.
+        rng = np.random.default_rng(1)
+        n_s, n_q, n_c = 30, 3, 6
+        B = rng.standard_normal((n_s, n_s))
+        K_s = B @ B.T / n_s + np.eye(n_s)
+        H = np.zeros((n_s, n_s))
+        J = np.zeros((n_s, n_q))
+        for i in range(n_c):
+            H[i, i] = 1.0e7
+            J[i] = rng.standard_normal(n_q)
+        A_ss = K_s + H
+        C = -H @ J
+        A_qq = np.eye(n_q) + J.T @ H @ J
+        W_exact = np.linalg.solve(A_ss, H @ J)
+        U = np.linalg.solve(A_ss, A_ss @ J + C)
+        np.testing.assert_allclose(J - U, W_exact, rtol=1e-8, atol=1e-10)
+        S_exact = A_qq + C.T @ W_exact
+        eta = 1.0e-3  # relative residual of an inexact (PCG) column solve
+
+        def inexact_solve(b):
+            r = rng.standard_normal(b.shape)
+            return np.linalg.solve(A_ss, b + eta * np.linalg.norm(b) * r / np.linalg.norm(r))
+
+        err_w = np.linalg.norm(A_qq + C.T @ inexact_solve(H @ J) - S_exact)
+        err_u = np.linalg.norm(A_qq + C.T @ (J - inexact_solve(A_ss @ J + C)) - S_exact)
+        self.assertLess(err_u, 1.0e-2 * err_w)
+        self.assertLess(err_u, 0.1 * np.linalg.norm(S_exact))
+
     def test_one_dof_matches_legacy_carrier(self):
         M_s, m_p, h, k, c, h_ogc = 0.25, 0.5, 1.0 / 240.0, 400.0, 2.0, 3.0e5
         g_soft, g_pan = -0.7, 1.3

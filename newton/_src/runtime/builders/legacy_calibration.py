@@ -27,8 +27,10 @@ cells masked), but could not retire the legacy constants without regressions on 
 drift on large tanks, newly sealed 0.5-1-voxel walls, piston-passage refinement). Stage 3.3-lite keeps the oriented
 seal primitives for geometry the axis-aligned finder cannot express and restores the legacy finder, activation
 threshold, volume-recovery targets (0.91 / 0.96, recovery-time caps, the large-FSI particle-count branch) and MPM
-iteration / tolerance / voxel recipes: those entries stay in category ``"3.3"`` (note suffix ``_KEPT_33``). Grid
-sizing, capacity, sampling conventions and guards became non-retiring in Stage 3.3.
+iteration / tolerance / voxel recipes: those entries stay in category ``"3.3"`` (note suffix ``_KEPT_33``). Scenes using
+the oriented primitives (no legacy seal configuration exists for them) take the derived Stage 3.3 recipe
+(``SEAL_RESOLUTION_VOXELS``, non-retiring). Grid sizing, capacity, sampling conventions and guards became
+non-retiring in Stage 3.3.
 
 Builders reference these names (``LC.<NAME>``) instead of bare literals. Values keep the exact Python
 type of the original literal (``int`` vs ``float``) so solver constructor arguments stay identical.
@@ -185,6 +187,12 @@ SEAL_CHAMBER_TOL_M = _c("SEAL_CHAMBER_TOL_M", 0.02, "willsim_adapter.py:342", "3
 SEAL_FLUID_ENCLOSURE_TOL_M = _c("SEAL_FLUID_ENCLOSURE_TOL_M", 0.01, "willsim_adapter.py:371", "3.3", "fluid-inside-vessel lateral/bottom tolerance" + _KEPT_33)
 SEAL_FLUID_ENCLOSURE_TOP_TOL_M = _c("SEAL_FLUID_ENCLOSURE_TOP_TOL_M", 0.05, "willsim_adapter.py:376", "3.3", "fluid-inside-vessel top tolerance" + _KEPT_33)
 SEAL_SUBVOXEL_FRACTION = _c("SEAL_SUBVOXEL_FRACTION", 0.5, "willsim_adapter.py:481", "3.3", "clearance / voxel ratio below which a seal is needed" + _KEPT_33)
+SEAL_RESOLUTION_VOXELS = _c(
+    "SEAL_RESOLUTION_VOXELS", 1.0, "willsim_adapter.py:481", NON_RETIRING,
+    "seal resolution r_s [cells] of the derived recipe of oriented-seal scenes (grid refinement dx <= s / r_s and "
+    "dx <= w_min / (2 r_s + 2), cavity reach r_s dx of the pressure budget); activation keeps SEAL_SUBVOXEL_FRACTION",
+    justification="sampling bound of the rasterized collider: solids are resolved down to one cell; thinner walls and gaps fall between samples",
+)
 SEAL_PISTON_SIDE_TOL_M = _c("SEAL_PISTON_SIDE_TOL_M", 0.005, "willsim_adapter.py:495", "3.3", "fluid-above/below-piston classification tolerance" + _KEPT_33)
 SEAL_MARGIN_MAX_M = _c("SEAL_MARGIN_MAX_M", 0.001, "willsim_adapter.py:517", "3.3", "analytic seal margin upper bound" + _KEPT_33)
 SEAL_MARGIN_MIN_M = _c("SEAL_MARGIN_MIN_M", 0.0005, "willsim_adapter.py:517", "3.3", "analytic seal margin lower bound" + _KEPT_33)

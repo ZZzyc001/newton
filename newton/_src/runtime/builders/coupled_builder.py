@@ -215,26 +215,39 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
     desc = engine.descriptor
     recipe = mpm_builder.mpm_recipe(md, engine.preference, engine.volume_recovery_time_s)
     engine.mpm_recipe = recipe
-    mc = mpm_builder.make_config(engine, recipe)
     rr = rigid_mpm_recipe(desc, engine.plan)
     use_seal = rr["use_seal"]
-    if use_seal:
-        # Confined sub-voxel vessels: tighter pressure convergence and finer grid with grid-bias volume recovery
-        mc.voxel_size = min(float(mc.voxel_size), LC.SEAL_VOXEL_SIZE_MAX_M)
-        mc.max_iterations = max(int(mc.max_iterations), LC.SEAL_MPM_MIN_ITERATIONS)
-        mc.tolerance = min(float(mc.tolerance), LC.SEAL_MPM_TOLERANCE)
-        if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-            mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.SEAL_VOLUME_RECOVERY_TIME_MAX_S)
-        if hasattr(mc, "volume_recovery_target"):
-            mc.volume_recovery_target = LC.SEAL_VOLUME_RECOVERY_TARGET
-    elif rr["large_fsi"]:
-        mc.max_iterations = min(int(mc.max_iterations), LC.LARGE_FSI_MPM_MAX_ITERATIONS)
-        if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-            mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S)
-        if hasattr(mc, "volume_recovery_target"):
-            mc.volume_recovery_target = LC.LARGE_FSI_VOLUME_RECOVERY_TARGET
+    # Seal geometry only the general discovery expresses (rotated / cylindrical bores, pistons on any axis): oriented
+    # primitives with force + torque reactions and the Stage 3.3 derived MPM recipe (no legacy seal configuration
+    # exists for it); everything else keeps the axis-aligned configuration and the legacy MPM recipes below
+    disc = seal_builder.oriented_seal_discovery(md, float(recipe["voxel_size"])) if use_seal else None
+    if disc is not None:
+        recipe = mpm_builder.oriented_seal_mpm_recipe(
+            md, engine.preference, engine.volume_recovery_time_s, disc, desc=desc,
+            mpm_stride=rr["coupling"]["mpm_stride"], piston_coupling=bool(disc.get("has_dynamic_piston")),
+        )
+        engine.mpm_recipe = recipe
+        mc = mpm_builder.make_config(engine, recipe)
+        mpm_builder.apply_masked_volume_recovery(engine, mc)
     else:
-        mc.max_iterations = min(int(mc.max_iterations), LC.RIGID_MPM_MAX_ITERATIONS)
+        mc = mpm_builder.make_config(engine, recipe)
+        if use_seal:
+            # Confined sub-voxel vessels: tighter pressure convergence and finer grid with grid-bias volume recovery
+            mc.voxel_size = min(float(mc.voxel_size), LC.SEAL_VOXEL_SIZE_MAX_M)
+            mc.max_iterations = max(int(mc.max_iterations), LC.SEAL_MPM_MIN_ITERATIONS)
+            mc.tolerance = min(float(mc.tolerance), LC.SEAL_MPM_TOLERANCE)
+            if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
+                mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.SEAL_VOLUME_RECOVERY_TIME_MAX_S)
+            if hasattr(mc, "volume_recovery_target"):
+                mc.volume_recovery_target = LC.SEAL_VOLUME_RECOVERY_TARGET
+        elif rr["large_fsi"]:
+            mc.max_iterations = min(int(mc.max_iterations), LC.LARGE_FSI_MPM_MAX_ITERATIONS)
+            if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
+                mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S)
+            if hasattr(mc, "volume_recovery_target"):
+                mc.volume_recovery_target = LC.LARGE_FSI_VOLUME_RECOVERY_TARGET
+        else:
+            mc.max_iterations = min(int(mc.max_iterations), LC.RIGID_MPM_MAX_ITERATIONS)
     mjc = rigid_builder.mujoco_recipe(md, engine.preference, use_mujoco_contacts=False)
     engine.mujoco_cfg = mjc
     rigid_s = rigid_builder.configure_mujoco_guards(
@@ -247,9 +260,6 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         )
     )
     mpm_s = newton.solvers.SolverImplicitMPM(model=m, config=mc)
-    # Seal geometry only the general discovery expresses (rotated / cylindrical bores, pistons on any axis): oriented
-    # primitives with force + torque reactions; everything else keeps the axis-aligned configuration
-    disc = seal_builder.oriented_seal_discovery(md, float(recipe["voxel_size"])) if use_seal else None
     if disc is not None and hasattr(mpm_s, "set_analytic_seal"):
         mpm_builder.attach_oriented_seal(engine, mpm_s, disc)
     elif use_seal and hasattr(mpm_s, "set_analytic_seal"):

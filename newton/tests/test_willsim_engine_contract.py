@@ -301,7 +301,8 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertTrue(reg[kept].note.endswith(LC._KEPT_33), kept)
         for permanent in ("MPM_VOXEL_MAX_M", "MPM_PARTICLES_PER_CELL", "MPM_GRID_PADDING", "QUAT_NORM_EPS"):
             self.assertEqual(reg[permanent].retire_in, LC.NON_RETIRING, permanent)
-        self.assertNotIn("SEAL_RESOLUTION_VOXELS", reg)
+        # Seal resolution of the derived recipe used by oriented-seal scenes only
+        self.assertEqual(reg["SEAL_RESOLUTION_VOXELS"].retire_in, LC.NON_RETIRING)
         self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
         # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
         self.assertNotIn("3.1", LC.CATEGORIES)

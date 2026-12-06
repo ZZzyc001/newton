@@ -369,6 +369,8 @@ class TestSealDiscovery(unittest.TestCase):
         np.testing.assert_allclose(pis["foot_lo"], (-0.07, -0.07), atol=1.0e-12)
         np.testing.assert_allclose(pis["foot_hi"], (0.07, 0.07), atol=1.0e-12)
         self.assertAlmostEqual(disc["narrowest_passage"], 0.07, places=12)
+        # Passage refinement of the derived recipe (used only if the scene took the oriented seal)
+        self.assertAlmostEqual(MB.refined_voxel_size_m(md, 0.02, disc, piston_coupling=True), 0.07 / 4.0, places=12)
         # Axis-aligned compound vessel + vertical piston: the axis-aligned finder handles it (Phase-1 configuration),
         # and the general discovery reproduces its geometry (margins differ: legacy clamp vs float32 guard)
         self.assertEqual(SB.novel_seal_primitives(disc), [])
@@ -512,6 +514,34 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
         self.assertEqual((sealed["coupling"]["mpm_stride"], sealed["coupling"]["initial_substeps"]), (1, LC.SEAL_COUPLING_MIN_SUBSTEPS))
         self.assertEqual(sealed["coupling"]["added_mass_omega"], LC.SEAL_ADDED_MASS_OMEGA_HIGH_Z)
 
+    def test_oriented_seal_derived_recipe(self):
+        tank = RT.ModelMetadata(fluids=[_fluid([((-0.1, -0.1, 0.0), (0.1, 0.1, 0.2))], spacing=0.01)])
+        pref = RT.UserPreference()
+        dt = 1.0 / 240.0
+        desc = SimpleNamespace(impedance_ratio_Z=20.0)
+        gs = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc)
+        self.assertAlmostEqual(gs["tolerance"], pref.conservation_tol / 20.0)
+        v_ref = math.sqrt(2.0 * 9.81 * 0.2)
+        r0 = min(1.0, v_ref * dt / 0.02)
+        n = 0.2 / 0.02
+        self.assertEqual(gs["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.log(2.0 * r0 / gs["tolerance"])))
+        piston = MB.pressure_iteration_budget(tank, pref, 0.02, dt, desc=desc, confined_piston=True)
+        self.assertEqual(piston["max_iterations"], math.ceil(0.5 * (2.0 * n / math.pi) * math.sqrt(21.0) * math.log(2.0 * r0 / gs["tolerance"])))
+        scaled = MB.pressure_iteration_budget(tank, dataclasses.replace(pref, iteration_scale=2.0), 0.02, dt, desc=desc)
+        self.assertEqual(scaled["max_iterations"], 2 * gs["max_iterations"])
+        # The bore scene (oriented seal, dynamic piston): refined grid, derived budget, uncapped recovery time
+        md = TestSealDiscovery._bore(None)
+        disc = SB.oriented_seal_discovery(md, 0.016)
+        self.assertIsNotNone(disc)
+        rec = MB.oriented_seal_mpm_recipe(md, pref, 0.05, disc, desc=desc, piston_coupling=True)
+        dx = MB.refined_voxel_size_m(md, MB.voxel_size_m(md, pref), disc, piston_coupling=True)
+        budget = MB.pressure_iteration_budget(md, pref, dx, float(pref.substep_dt_s), desc=desc, confined_piston=True)
+        self.assertEqual((rec["voxel_size"], rec["tolerance"], rec["max_iterations"]), (dx, budget["tolerance"], budget["max_iterations"]))
+        self.assertEqual(rec["volume_recovery_time"], MB.mpm_recipe(md, pref, 0.05)["volume_recovery_time"])
+        # Without overrides the recipe is the legacy one
+        legacy = MB.mpm_recipe(md, pref, 0.05)
+        self.assertEqual((legacy["tolerance"], legacy["voxel_size"]), (LC.MPM_TOLERANCE, MB.voxel_size_m(md, pref)))
+
     def test_registry_kept_constants_and_no_identifiers(self):
         reg = LC.registry()
         # Stage 3.3 could not retire these without regressions: legacy values in category "3.3", flagged in the note
@@ -521,7 +551,7 @@ class TestVolumeRecoveryAndBudgets(unittest.TestCase):
             self.assertEqual(reg[name].retire_in, "3.3", name)
             self.assertTrue(reg[name].note.endswith(LC._KEPT_33), name)
         self.assertEqual((LC.SEAL_VOLUME_RECOVERY_TARGET, LC.LARGE_FSI_VOLUME_RECOVERY_TARGET, LC.SEAL_SUBVOXEL_FRACTION), (0.91, 0.96, 0.5))
-        self.assertNotIn("SEAL_RESOLUTION_VOXELS", reg)
+        self.assertEqual(reg["SEAL_RESOLUTION_VOXELS"].retire_in, LC.NON_RETIRING)
         self.assertEqual(LC.NON_RETIRING, "keep")
         for k, v in reg.items():
             self.assertIn(v.retire_in, LC.CATEGORIES, k)

@@ -18,8 +18,9 @@ Dispatch (Stage 3.3-lite, ``oriented_seal_discovery``): the general discovery is
 seal geometry the axis-aligned finder cannot express (``novel_seal_primitives``: a rotated, cylindrical or
 body-attached cavity, a rotated, horizontal or prescribed-motion thin wall, a piston that is not an unrotated
 vertical box) and its thinnest feature needs a seal under the legacy criterion
-``SEAL_MIN_POSITIVE_GAP_M < feature < SEAL_SUBVOXEL_FRACTION * dx``. Every other scene keeps the axis-aligned
-finder, so its solver configuration is exactly the Phase-1 one.
+``SEAL_MIN_POSITIVE_GAP_M < feature < SEAL_SUBVOXEL_FRACTION * dx``; those scenes also take the Stage 3.3 derived MPM
+recipe (``mpm_builder.oriented_seal_mpm_recipe``). Every other scene keeps the axis-aligned finder and the legacy
+recipes, so its solver configuration is exactly the Phase-1 one.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ __all__ = [
     "discover_seal_primitives",
     "estimate_subvoxel_clearance_m",
     "extract_static_vessels",
+    "fluid_cavity_bounds",
     "instantiate_oriented_seal",
     "instantiate_seal",
     "legacy_seal_kwargs",
@@ -814,6 +816,21 @@ def discover_seal_primitives(md: Any, voxel_size_m: Optional[float] = None, r_s:
     pos_feats = [f for f, _ in features if f > 0.0]
     out["min_feature"] = min(pos_feats) if pos_feats else None
     out["narrowest_passage"] = min(passages) if passages else None
+    return out
+
+
+def fluid_cavity_bounds(md: Any, voxel_size_m: Optional[float] = None) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """World AABBs ``(lo, hi)`` of the cavities enclosing a fluid entity (closed faces inflated by ``r_s dx``).
+
+    Used by the derived pressure budget of oriented-seal scenes (``mpm_builder.fluid_reference_scales``), with the seal
+    resolution ``r_s = LC.SEAL_RESOLUTION_VOXELS``.
+    """
+    reach = float(LC.SEAL_RESOLUTION_VOXELS) * float(voxel_size_m) if voxel_size_m else 0.0
+    out = []
+    for cav in _cavities(md):
+        if any(_encloses(cav, fl.seeding_boxes(), reach) for fl in md.fluids):
+            pts = np.array([cav["center"] + cav["R"] @ (np.asarray(s) * cav["h"]) for s in itertools.product(_SIDES, repeat=3)])
+            out.append((pts.min(axis=0), pts.max(axis=0)))
     return out
 
 

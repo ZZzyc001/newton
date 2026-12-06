@@ -1614,6 +1614,7 @@ class SolverElasticOGC(SolverBase):
         self._alpha_v = wp.zeros(nv, dtype=float, device=device)
         self._guard_beta = wp.zeros(nv, dtype=float, device=device)
         self._guard_g = wp.zeros(1, dtype=float, device=device)
+        self._step_acc = wp.zeros(1, dtype=wp.vec3, device=device)
         self._dx = wp.zeros(nv, dtype=wp.vec3, device=device)
         self._dx0 = wp.zeros(nv, dtype=wp.vec3, device=device)
         self._rhs = wp.zeros(nv, dtype=wp.vec3, device=device)
@@ -2593,7 +2594,7 @@ class SolverElasticOGC(SolverBase):
                               rb.dq_wp, rb.alpha_wp])
         rb.static_step_limit(obs, g1)
 
-    def _limit_and_update(self, h: float) -> None:
+    def _limit_and_update(self, h: float, relative_self_contact: bool = False) -> None:
         """Bound and apply the coupled step (all limits in the pre-update frame): convex-obstacle approach of
         each boundary vertex (one-sided for static / kinematic, two-sided for rigid-block obstacles), inversion
         guard, the rigid fraction from the obstacle-surface approach (two-sided) and rigid-static contacts; then
@@ -2611,6 +2612,8 @@ class SolverElasticOGC(SolverBase):
         s_det = float(self.config.inversion_guard)
         if s_det > 0.0 and (self.num_tets > 0 or self.num_hexes > 0):
             self._inversion_guard(s_det)
+        if relative_self_contact:
+            self._self_contact_relative_fraction()
         if rb is not None and rb.n_q > 0:
             self._rigid_step_fraction()
             rb.update(self._nl_active)
@@ -2643,18 +2646,46 @@ class SolverElasticOGC(SolverBase):
 
     def _predictor_step(self, h: float) -> None:
         """Move the iterate toward the inertial target ``x_hat`` (and ``q_hat``) within the same step bounds as a
-        Newton update: the Newton loop then starts from a feasible, near-inertial state."""
+        Newton update: the Newton loop then starts from a feasible, near-inertial state.
+
+        With self contact the inertial step is bounded by the relative motion of the sheet pairs (one common
+        fraction, see :meth:`_self_contact_relative_fraction`) instead of per-vertex bubbles: layers moving
+        together (a stack sliding down an incline) keep their inertial motion, which isotropic bubbles of the
+        layer gap would otherwise cap at a few gap widths per step."""
         import warp as wp
 
+        relative = bool(self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None)
         wp.launch(self.ek["predictor_step"], dim=self.num_verts, device=self.device,
-                  inputs=[self.x_wp, self.x_tilde_wp, self.pinned_wp, float(self._free_bubble()), self._dx,
+                  inputs=[self.x_wp, self.x_tilde_wp, self.pinned_wp, float(np.finfo(np.float32).max), self._dx,
                           self._alpha_v, self._safety_r])
-        if self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None:
-            self._self_contact_build()
         rb = self.rigid_block
         if rb is not None and rb.n_q > 0:
             rb.predictor(self._co)
-        self._limit_and_update(h)
+        self._limit_and_update(h, relative_self_contact=relative)
+
+    def _self_contact_relative_fraction(self) -> None:
+        """Scale all vertex steps by one fraction keeping every sheet pair separated: pairs inside the broadphase
+        radius lose at most ``s`` times their relative step (both sides included, one-sided gamma), pairs outside
+        it are ``r_broad - offset`` apart and approach by at most twice the largest deviation from the mean step."""
+        import warp as wp
+
+        ok, ek, dev, nv, oc = self.ok, self.ek, self.device, self.num_verts, self.ogc_cfg
+        r_broad = self._self_broadphase_radius()
+        off = float(oc.self_contact_offset)
+        g1 = float(oc.safety_gamma)
+        r_min = float(oc.min_clearance)
+        self._guard_beta.fill_(1.0)
+        self._guard_g.fill_(1.0)
+        wp.launch(ok["vf_relative_fraction"], dim=(nv, self.num_tris), device=dev,
+                  inputs=[self.x_wp, self._dx, self._alpha_v, self.tris_wp, r_broad, off, g1, r_min, self._guard_g])
+        if self.num_edges > 0 and self.edges_wp is not None:
+            wp.launch(ok["ee_relative_fraction"], dim=(self.num_edges, self.num_edges), device=dev,
+                      inputs=[self.x_wp, self._dx, self._alpha_v, self.edges_wp, r_broad, off, g1, r_min, self._guard_g])
+        self._step_acc.zero_()
+        wp.launch(ok["step_sum"], dim=nv, inputs=[self._dx, self._alpha_v, self._step_acc], device=dev)
+        wp.launch(ok["far_pair_fraction"], dim=nv, device=dev,
+                  inputs=[self._dx, self._alpha_v, self._step_acc, 1.0 / float(nv), r_broad - off, g1, self._guard_g])
+        wp.launch(ek["scale_fraction"], dim=nv, inputs=[self._alpha_v, self._guard_beta, self._guard_g], device=dev)
 
     def _newton_iteration(self, h: float, graphed: bool, refactor: bool) -> None:
         self._assemble(h, self._co, refactor)

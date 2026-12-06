@@ -850,6 +850,108 @@ def get_ogc_kernels():
                 contact_w[slot] = wp.vec4(1.0 - s, s, -(1.0 - t), -t)
 
     @wp.kernel
+    def vf_relative_step_fraction_kernel(
+        x: wp.array[wp.vec3],
+        dx: wp.array[wp.vec3],
+        alpha_v: wp.array[float],
+        tris: wp.array[wp.vec3i],
+        r_broad: float,
+        offset: float,
+        gamma: float,
+        min_clear: float,
+        frac: wp.array[float],
+    ):
+        """Common step fraction from the relative motion of VF pairs inside the broadphase radius: with every
+        vertex scaled by the same fraction s, the offset distance drops by at most s max_k |s_k - s_v|
+        (distance to a triangle is 1-Lipschitz in its vertices), so pairs moving together are not limited."""
+        v, t_idx = wp.tid()
+        tri = tris[t_idx]
+        a = tri[0]; b = tri[1]; c = tri[2]
+        if v == a or v == b or v == c:
+            return
+        pv = x[v]
+        pa = x[a]; pb = x[b]; pc = x[c]
+        if pv[0] < wp.min(pa[0], wp.min(pb[0], pc[0])) - r_broad or pv[0] > wp.max(pa[0], wp.max(pb[0], pc[0])) + r_broad:
+            return
+        if pv[1] < wp.min(pa[1], wp.min(pb[1], pc[1])) - r_broad or pv[1] > wp.max(pa[1], wp.max(pb[1], pc[1])) + r_broad:
+            return
+        if pv[2] < wp.min(pa[2], wp.min(pb[2], pc[2])) - r_broad or pv[2] > wp.max(pa[2], wp.max(pb[2], pc[2])) + r_broad:
+            return
+        bary = _closest_bary_point_tri(pv, pa, pb, pc)
+        q = bary[0] * pa + bary[1] * pb + bary[2] * pc
+        d_raw = wp.length(pv - q)
+        if d_raw >= r_broad:
+            return
+        sv = alpha_v[v] * dx[v]
+        rel = wp.max(wp.length(alpha_v[a] * dx[a] - sv),
+                     wp.max(wp.length(alpha_v[b] * dx[b] - sv), wp.length(alpha_v[c] * dx[c] - sv)))
+        if rel > 0.0:
+            wp.atomic_min(frac, 0, gamma * wp.max(d_raw - offset, min_clear) / rel)
+
+    @wp.kernel
+    def ee_relative_step_fraction_kernel(
+        x: wp.array[wp.vec3],
+        dx: wp.array[wp.vec3],
+        alpha_v: wp.array[float],
+        edges: wp.array[wp.vec2i],
+        r_broad: float,
+        offset: float,
+        gamma: float,
+        min_clear: float,
+        frac: wp.array[float],
+    ):
+        """EE counterpart of :func:`vf_relative_step_fraction_kernel` (perturbation of both segments)."""
+        e1, e2 = wp.tid()
+        if e1 >= e2:
+            return
+        ed1 = edges[e1]; ed2 = edges[e2]
+        u1 = ed1[0]; v1 = ed1[1]
+        u2 = ed2[0]; v2 = ed2[1]
+        if u1 == u2 or u1 == v2 or v1 == u2 or v1 == v2:
+            return
+        p1 = x[u1]; q1 = x[v1]
+        p2 = x[u2]; q2 = x[v2]
+        if wp.max(p1[0], q1[0]) < wp.min(p2[0], q2[0]) - r_broad or wp.min(p1[0], q1[0]) > wp.max(p2[0], q2[0]) + r_broad:
+            return
+        if wp.max(p1[1], q1[1]) < wp.min(p2[1], q2[1]) - r_broad or wp.min(p1[1], q1[1]) > wp.max(p2[1], q2[1]) + r_broad:
+            return
+        if wp.max(p1[2], q1[2]) < wp.min(p2[2], q2[2]) - r_broad or wp.min(p1[2], q1[2]) > wp.max(p2[2], q2[2]) + r_broad:
+            return
+        st = _closest_params_seg_seg(p1, q1, p2, q2)
+        c1 = (1.0 - st[0]) * p1 + st[0] * q1
+        c2 = (1.0 - st[1]) * p2 + st[1] * q2
+        d_raw = wp.length(c1 - c2)
+        if d_raw >= r_broad:
+            return
+        s0 = alpha_v[u1] * dx[u1]
+        rel = wp.length(alpha_v[v1] * dx[v1] - s0) + wp.max(wp.length(alpha_v[u2] * dx[u2] - s0),
+                                                             wp.length(alpha_v[v2] * dx[v2] - s0))
+        if rel > 0.0:
+            wp.atomic_min(frac, 0, gamma * wp.max(d_raw - offset, min_clear) / rel)
+
+    @wp.kernel
+    def step_sum_kernel(dx: wp.array[wp.vec3], alpha_v: wp.array[float], acc: wp.array[wp.vec3]):
+        i = wp.tid()
+        wp.atomic_add(acc, 0, alpha_v[i] * dx[i])
+
+    @wp.kernel
+    def far_pair_fraction_kernel(
+        dx: wp.array[wp.vec3],
+        alpha_v: wp.array[float],
+        acc: wp.array[wp.vec3],
+        inv_n: float,
+        clearance: float,
+        gamma: float,
+        frac: wp.array[float],
+    ):
+        """Pairs outside the broadphase radius are at least ``clearance`` apart: bound their relative motion
+        (at most twice the largest deviation from the mean step) by ``gamma clearance``."""
+        i = wp.tid()
+        dev = wp.length(alpha_v[i] * dx[i] - acc[0] * inv_n)
+        if dev > 0.0:
+            wp.atomic_min(frac, 0, gamma * clearance / (2.0 * dev))
+
+    @wp.kernel
     def assemble_stencil4_ogc_grad_kernel(
         x: wp.array[wp.vec3],
         x_prev: wp.array[wp.vec3],
@@ -1044,6 +1146,10 @@ def get_ogc_kernels():
         "clamped_update": clamped_update_kernel,
         "build_vf_self": build_vf_self_contacts_kernel,
         "build_ee_self": build_ee_self_contacts_kernel,
+        "vf_relative_fraction": vf_relative_step_fraction_kernel,
+        "ee_relative_fraction": ee_relative_step_fraction_kernel,
+        "step_sum": step_sum_kernel,
+        "far_pair_fraction": far_pair_fraction_kernel,
         "stencil4_grad": assemble_stencil4_ogc_grad_kernel,
         "stencil4_mas": assemble_stencil4_ogc_mas_kernel,
         "stencil4_matvec": matvec_stencil4_ogc_kernel,

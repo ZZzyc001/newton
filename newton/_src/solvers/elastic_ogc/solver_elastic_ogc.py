@@ -459,6 +459,70 @@ def _get_elastic_kernels():
                     for col in range(3):
                         wp.atomic_add(level_blocks, base + (r0 + r) * block_dim + (c0 + col), Hab[r, col])
 
+    @wp.func
+    def _psd_sym3(A: wp.mat33) -> wp.mat33:
+        """PSD projection of a symmetric 3x3 matrix (eigenvalues clamped at zero)."""
+        Q, d = wp.eig3(A)
+        return Q * wp.diag(wp.vec3(wp.max(d[0], 0.0), wp.max(d[1], 0.0), wp.max(d[2], 0.0))) * wp.transpose(Q)
+
+    @wp.kernel
+    def tet_snh_eigen_kernel(
+        x: wp.array[wp.vec3],
+        tets: wp.array[wp.vec4i],
+        Dm_inv: wp.array[wp.mat33],
+        mu_e: wp.array[float],
+        lam_e: wp.array[float],
+        out_U: wp.array[wp.mat33],
+        out_V: wp.array[wp.mat33],
+        out_twist: wp.array[wp.vec3],
+        out_flip: wp.array[wp.vec3],
+        out_scale: wp.array[wp.mat33],
+    ):
+        """Analytic eigensystem of the stable Neo-Hookean Hessian ``d2 Psi / dF2`` (Smith et al. 2018/2019), clamped to
+        its PSD part. With the rotation-variant SVD ``F = U diag(s) V^T`` and ``a = lam_snh (J - 1) - mu``, the 9x9
+        Hessian is block diagonal in ``D = U^T dF V``: twist (skew pair i,j) ``mu + a s_k``, flip (symmetric pair)
+        ``mu - a s_k`` and the 3x3 scaling block ``mu I + lam_snh g g^T + a M(s)`` on ``diag(D)`` (``g`` = cofactor
+        singular values, ``M`` = off-diagonal ``s_k``). Compression makes ``a s_k < -mu`` (negative twist modes): the
+        clamped tangent keeps PCG and the coarse Cholesky on an SPD operator."""
+        e = wp.tid()
+        F = _tet_F(x, tets[e], Dm_inv[e])
+        U, s, V = wp.svd3(F)
+        flip = wp.diag(wp.vec3(1.0, 1.0, -1.0))
+        if wp.determinant(U) < 0.0:
+            U = U * flip
+            s = wp.vec3(s[0], s[1], -s[2])
+        if wp.determinant(V) < 0.0:
+            V = V * flip
+            s = wp.vec3(s[0], s[1], -s[2])
+        mu = mu_e[e]
+        lam_snh = lam_e[e] + mu
+        a = lam_snh * (s[0] * s[1] * s[2] - 1.0) - mu
+        out_U[e] = U
+        out_V[e] = V
+        out_twist[e] = wp.vec3(wp.max(mu + a * s[0], 0.0), wp.max(mu + a * s[1], 0.0), wp.max(mu + a * s[2], 0.0))
+        out_flip[e] = wp.vec3(wp.max(mu - a * s[0], 0.0), wp.max(mu - a * s[1], 0.0), wp.max(mu - a * s[2], 0.0))
+        g = wp.vec3(s[1] * s[2], s[0] * s[2], s[0] * s[1])
+        M = wp.mat33(0.0, s[2], s[1], s[2], 0.0, s[0], s[1], s[0], 0.0)
+        out_scale[e] = _psd_sym3(mu * wp.identity(n=3, dtype=float) + lam_snh * wp.outer(g, g) + a * M)
+
+    @wp.func
+    def _snh_psd_apply(dF: wp.mat33, U: wp.mat33, V: wp.mat33, tw: wp.vec3, fl: wp.vec3, As: wp.mat33) -> wp.mat33:
+        """``H+ : dF`` from the clamped eigensystem (pair (i, j) is opposite to axis k)."""
+        D = wp.transpose(U) * dF * V
+        sc = As * wp.vec3(D[0, 0], D[1, 1], D[2, 2])
+        t01 = 0.5 * (D[0, 1] - D[1, 0])
+        f01 = 0.5 * (D[0, 1] + D[1, 0])
+        t12 = 0.5 * (D[1, 2] - D[2, 1])
+        f12 = 0.5 * (D[1, 2] + D[2, 1])
+        t02 = 0.5 * (D[0, 2] - D[2, 0])
+        f02 = 0.5 * (D[0, 2] + D[2, 0])
+        O = wp.mat33(
+            sc[0], tw[2] * t01 + fl[2] * f01, tw[1] * t02 + fl[1] * f02,
+            -tw[2] * t01 + fl[2] * f01, sc[1], tw[0] * t12 + fl[0] * f12,
+            -tw[1] * t02 + fl[1] * f02, -tw[0] * t12 + fl[0] * f12, sc[2],
+        )
+        return U * O * wp.transpose(V)
+
     @wp.kernel
     def matvec_tet_kernel(
         x: wp.array[wp.vec3],
@@ -466,36 +530,30 @@ def _get_elastic_kernels():
         tets: wp.array[wp.vec4i],
         Dm_inv: wp.array[wp.mat33],
         rest_vol: wp.array[float],
-        mu_e: wp.array[float],
-        lam_e: wp.array[float],
         beta_e: wp.array[float],
+        eig_U: wp.array[wp.mat33],
+        eig_V: wp.array[wp.mat33],
+        eig_twist: wp.array[wp.vec3],
+        eig_flip: wp.array[wp.vec3],
+        eig_scale: wp.array[wp.mat33],
         a0: float,
         a1: float,
         Av: wp.array[wp.vec3],
     ):
+        """``(a0 + a1 beta_e) K+_e v`` with the PSD-projected stable Neo-Hookean tangent of :func:`tet_snh_eigen_kernel`
+        (evaluated at the same state ``x``); the stiffness-proportional damping operator is the same PSD tangent, so
+        it can never feed energy back under compression."""
         e = wp.tid()
         scale = a0 + a1 * beta_e[e]
         if scale == 0.0:
             return
         t = tets[e]
-        mu = scale * mu_e[e]
-        lam = scale * lam_e[e]
         Dinv = Dm_inv[e]
         V = rest_vol[e]
-        F = _tet_F(x, t, Dinv)
-        J = wp.determinant(F)
-        cofF = _cofactor_mat33(F)
         dv1 = v[t[1]] - v[t[0]]; dv2 = v[t[2]] - v[t[0]]; dv3 = v[t[3]] - v[t[0]]
         dDs = wp.mat33(dv1[0], dv2[0], dv3[0], dv1[1], dv2[1], dv3[1], dv1[2], dv2[2], dv3[2])
         dF = dDs * Dinv
-        cof_dot_dF = (
-            cofF[0, 0] * dF[0, 0] + cofF[0, 1] * dF[0, 1] + cofF[0, 2] * dF[0, 2]
-            + cofF[1, 0] * dF[1, 0] + cofF[1, 1] * dF[1, 1] + cofF[1, 2] * dF[1, 2]
-            + cofF[2, 0] * dF[2, 0] + cofF[2, 1] * dF[2, 1] + cofF[2, 2] * dF[2, 2]
-        )
-        lam_snh = lam + mu
-        alpha_cof = wp.min(lam_snh * (J - 1.0) - mu, -0.5 * mu)
-        dP = mu * dF + (lam_snh * cof_dot_dF) * cofF + alpha_cof * _d_cofactor_mat33(F, dF)
+        dP = scale * _snh_psd_apply(dF, eig_U[e], eig_V[e], eig_twist[e], eig_flip[e], eig_scale[e])
         dH = V * dP * wp.transpose(Dinv)
         f1 = wp.vec3(dH[0, 0], dH[1, 0], dH[2, 0])
         f2 = wp.vec3(dH[0, 1], dH[1, 1], dH[2, 1])
@@ -1240,6 +1298,7 @@ def _get_elastic_kernels():
         "tet_grad": assemble_tet_grad_kernel,
         "tet_mas": assemble_tet_mas_level_kernel,
         "tet_matvec": matvec_tet_kernel,
+        "tet_snh_eigen": tet_snh_eigen_kernel,
         "tet_guard": tet_inversion_guard_kernel,
         "fold_clamp": fold_step_clamp_kernel,
         "precond_sanitize": precond_sanitize_kernel,
@@ -1458,6 +1517,12 @@ class SolverElasticOGC(SolverBase):
             self.tet_mu_wp = wp.array(np.full(self.num_tets, self.mu, dtype=np.float32), dtype=float, device=device)
             self.tet_lam_wp = wp.array(np.full(self.num_tets, self.lam, dtype=np.float32), dtype=float, device=device)
             self.tet_beta_wp = wp.array(np.full(self.num_tets, beta0, dtype=np.float32), dtype=float, device=device)
+            # Clamped stable Neo-Hookean eigensystem at the alpha-level state (refreshed every assembly)
+            self._tet_eig_U = wp.zeros(self.num_tets, dtype=wp.mat33, device=device)
+            self._tet_eig_V = wp.zeros(self.num_tets, dtype=wp.mat33, device=device)
+            self._tet_eig_twist = wp.zeros(self.num_tets, dtype=wp.vec3, device=device)
+            self._tet_eig_flip = wp.zeros(self.num_tets, dtype=wp.vec3, device=device)
+            self._tet_eig_scale = wp.zeros(self.num_tets, dtype=wp.mat33, device=device)
 
         self.num_hexes = 0
         self.hexes_wp = None
@@ -2274,8 +2339,9 @@ class SolverElasticOGC(SolverBase):
         s = self._global_scale(a0, a1)
         if self.num_tets > 0:
             wp.launch(self.ek["tet_matvec"], dim=self.num_tets, device=dev,
-                      inputs=[x_eval, v_in, self.tets_wp, self.Dm_inv_wp, self.rest_vol_wp, self.tet_mu_wp, self.tet_lam_wp,
-                              self.tet_beta_wp, float(a0), float(a1), v_out])
+                      inputs=[x_eval, v_in, self.tets_wp, self.Dm_inv_wp, self.rest_vol_wp, self.tet_beta_wp,
+                              self._tet_eig_U, self._tet_eig_V, self._tet_eig_twist, self._tet_eig_flip,
+                              self._tet_eig_scale, float(a0), float(a1), v_out])
         if self.num_hexes > 0:
             if self.config.hex_formulation == "total_lagrangian":
                 wp.launch(self.hk["tl_matvec"], dim=self.num_hexes, device=dev,
@@ -2323,6 +2389,11 @@ class SolverElasticOGC(SolverBase):
                   inputs=[self.x_wp, self.x_prev_wp, self.vel_wp, self.acc_wp, self.pinned_wp, float(af), float(c_v),
                           float(co["q_v"]), float(co["q_a"]), self._x_alpha, self._v_alpha])
         self._grad.zero_()
+        if self.num_tets > 0:
+            # PSD tangent eigensystem at x_alpha: every tet mat-vec of this iteration (damping, PCG, coarse) uses it
+            wp.launch(ek["tet_snh_eigen"], dim=self.num_tets, device=dev,
+                      inputs=[self._x_alpha, self.tets_wp, self.Dm_inv_wp, self.tet_mu_wp, self.tet_lam_wp, self._tet_eig_U,
+                              self._tet_eig_V, self._tet_eig_twist, self._tet_eig_flip, self._tet_eig_scale])
         if refactor:
             self.mas.zero_blocks()
         # 1. Elastic forces at the alpha level (+ preconditioner blocks of the PSD tangent)

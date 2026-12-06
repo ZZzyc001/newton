@@ -61,6 +61,8 @@ __all__ = [
     "rho_inf_from_contact_time",
     "rigid_support_points",
     "select_newton_template",
+    "snh_first_piola",
+    "snh_psd_tangent_apply",
     "solid_barrier_distance",
     "solid_inertia",
     "step_rotation",
@@ -490,6 +492,58 @@ def solid_inertia(shape: str, dims: Sequence[float], mass: float) -> np.ndarray:
 def rigid_support_points(shape: str) -> int:
     """Rigid sample points carrying a resting body: box face corners (4), capsule ends (2), sphere (1)."""
     return {"box": 4, "capsule": 2, "sphere": 1}.get(shape, 1)
+
+
+# ---------------------------------------------------------------------------
+# Stable Neo-Hookean tangent: analytic eigensystem and its PSD projection
+# ---------------------------------------------------------------------------
+
+
+def snh_first_piola(F: np.ndarray, mu: float, lam: float) -> np.ndarray:
+    """Stable Neo-Hookean ``P = mu F + (lam_snh (J - 1) - mu) cof F`` with ``lam_snh = lam + mu`` (rest-consistent)."""
+    F = np.asarray(F, dtype=np.float64)
+    lam_snh = float(lam) + float(mu)
+    return float(mu) * F + (lam_snh * (np.linalg.det(F) - 1.0) - float(mu)) * _cof(F)
+
+
+def _rotation_variant_svd(F: np.ndarray):
+    U, s, Vt = np.linalg.svd(np.asarray(F, dtype=np.float64))
+    V = Vt.T
+    if np.linalg.det(U) < 0.0:
+        U[:, 2] = -U[:, 2]
+        s[2] = -s[2]
+    if np.linalg.det(V) < 0.0:
+        V[:, 2] = -V[:, 2]
+        s[2] = -s[2]
+    return U, s, V
+
+
+def snh_psd_tangent_apply(F: np.ndarray, dF: np.ndarray, mu: float, lam: float) -> np.ndarray:
+    """CPU twin of the device clamped tangent: ``H+ : dF`` with ``H = d2 Psi_SNH / dF2`` projected onto its PSD part.
+
+    In ``D = U^T dF V`` (rotation-variant SVD ``F = U diag(s) V^T``, ``a = lam_snh (J - 1) - mu``) the Hessian is block
+    diagonal: twist (skew part of the off-diagonal pair opposite axis k) ``mu + a s_k``, flip (symmetric part)
+    ``mu - a s_k``, and the scaling block ``mu I + lam_snh g g^T + a M`` on ``diag(D)`` with ``g = (s1 s2, s0 s2, s0 s1)``,
+    ``M_ij = s_k`` (i != j). Negative eigenvalues are clamped to zero.
+    """
+    U, s, V = _rotation_variant_svd(F)
+    mu = float(mu)
+    lam_snh = float(lam) + mu
+    a = lam_snh * (s[0] * s[1] * s[2] - 1.0) - mu
+    tw = np.maximum(mu + a * s, 0.0)
+    fl = np.maximum(mu - a * s, 0.0)
+    g = np.array([s[1] * s[2], s[0] * s[2], s[0] * s[1]])
+    M = np.array([[0.0, s[2], s[1]], [s[2], 0.0, s[0]], [s[1], s[0], 0.0]])
+    w, Q = np.linalg.eigh(mu * np.eye(3) + lam_snh * np.outer(g, g) + a * M)
+    As = (Q * np.maximum(w, 0.0)) @ Q.T
+    D = U.T @ np.asarray(dF, dtype=np.float64) @ V
+    O = np.diag(As @ np.diag(D))
+    for (i, j, k) in ((0, 1, 2), (1, 2, 0), (0, 2, 1)):
+        t = 0.5 * (D[i, j] - D[j, i])
+        f = 0.5 * (D[i, j] + D[j, i])
+        O[i, j] = tw[k] * t + fl[k] * f
+        O[j, i] = -tw[k] * t + fl[k] * f
+    return U @ O @ V.T
 
 
 # ---------------------------------------------------------------------------

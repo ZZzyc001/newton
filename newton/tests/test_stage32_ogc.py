@@ -859,6 +859,55 @@ class TestBarrierEntryAndTangents(unittest.TestCase):
         f = OC.eval_ogc_cubic_barrier_cpu(d_hat * (1.0 - s_e), d_hat, k)
         self.assertAlmostEqual(abs(f[1]) if isinstance(f, tuple) else 0.0, 9.81 * 0.5, delta=1e-6 * 9.81 * 0.5)
 
+    @staticmethod
+    def _snh_hessian_fd(F, mu, lam, h=1.0e-6):
+        H = np.zeros((9, 9))
+        for c in range(9):
+            E = np.zeros(9)
+            E[c] = h
+            dP = (OP.snh_first_piola(F + E.reshape(3, 3), mu, lam) - OP.snh_first_piola(F - E.reshape(3, 3), mu, lam)) / (2 * h)
+            H[:, c] = dP.reshape(-1)
+        return 0.5 * (H + H.T)
+
+    @staticmethod
+    def _apply_matrix(F, mu, lam):
+        H = np.zeros((9, 9))
+        for c in range(9):
+            E = np.zeros(9)
+            E[c] = 1.0
+            H[:, c] = OP.snh_psd_tangent_apply(F, E.reshape(3, 3), mu, lam).reshape(-1)
+        return H
+
+    def test_snh_tangent_is_the_psd_projection_of_the_exact_hessian(self):
+        mu, lam = 7.4e4, 1.73e5
+        rng = np.random.default_rng(11)
+        n_indef = 0
+        for trial in range(60):
+            R = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+            if np.linalg.det(R) < 0.0:
+                R[:, 0] = -R[:, 0]
+            S = np.diag(rng.uniform(0.45, 1.3, 3)) if trial % 3 else np.diag([0.6, 0.7, 0.8])
+            F = R @ S @ np.linalg.qr(rng.standard_normal((3, 3)))[0]
+            if np.linalg.det(F) < 0.0:
+                F[:, 0] = -F[:, 0]
+            H = self._snh_hessian_fd(F, mu, lam)
+            w, Q = np.linalg.eigh(H)
+            n_indef += int(w.min() < -1e-6 * mu)
+            H_ref = np.einsum("ij,j,kj->ik", Q, np.maximum(w, 0.0), Q)
+            H_dev = self._apply_matrix(F, mu, lam)
+            scale = np.abs(H).max()
+            np.testing.assert_allclose(H_dev, H_dev.T, atol=1e-9 * scale)
+            self.assertGreaterEqual(np.linalg.eigvalsh(H_dev).min(), -1e-9 * scale)
+            np.testing.assert_allclose(H_dev, H_ref, atol=1e-5 * scale)
+        self.assertGreater(n_indef, 5)  # compression really produces indefinite exact tangents
+        # rest state: the linear-elastic tangent (rotations are zero modes)
+        H0 = self._apply_matrix(np.eye(3), mu, lam)
+        E = rng.standard_normal((3, 3))
+        np.testing.assert_allclose(OP.snh_psd_tangent_apply(np.eye(3), E, mu, lam),
+                                   mu * (E + E.T) + lam * np.trace(E) * np.eye(3), atol=1e-9 * mu)
+        W = np.array([[0.0, -0.3, 0.2], [0.3, 0.0, -0.1], [-0.2, 0.1, 0.0]])
+        np.testing.assert_allclose(H0 @ W.reshape(-1), 0.0, atol=1e-9 * mu)
+
     def test_hex_corner_edges_are_right_handed(self):
         v, hx = H8.build_hex_box_cpu(2, 2, 2, 0.2, 0.3, 0.1)
         for e in hx:

@@ -7,16 +7,19 @@ Each constant is a module attribute registered with its provenance (``origin``: 
 commit ``cef0c17c``) and its category (``retire_in``), either the Phase-3 stage that replaces it with a derived
 quantity or the non-retiring category:
 
-- ``"3.2"``: elastic / cloth discretization, OGC contact, Tier C coupling;
+- ``"3.2"``: elastic / cloth discretization, OGC contact, Tier C coupling (fully retired by Stage 3.2);
 - ``"3.3"``: continuum grid sizing, analytic seals, volume recovery;
-- ``"3.4"``: multi-rate / tri-media coupling and the legacy proxy route;
+- ``"3.4"``: multi-rate / tri-media coupling, the legacy proxy route and the VBD self-contact sizing;
 - ``"keep"`` (:data:``NON_RETIRING``): values that are not physical tuning (authoring defaults for omitted inputs,
-  numeric guards, buffer-growth and launch-scheduling policy, MuJoCo fallback sizing); each carries a
-  ``justification``.
+  numeric guards, buffer-growth and launch-scheduling policy, MuJoCo fallback sizing) or that stay by design
+  (documented algorithmic policy and conventional physical values); each carries a ``justification``, prefixed
+  ``"policy:"`` / ``"physics:"`` for the by-design entries.
 
 Stage 3.1 retired its rigid conditioning constants (CFL, contact gap, gap gate, restitution threshold, iteration
 counts, constraint-row bounds, batch padding and the sleeping switch): they are derived in
-:mod:``rigid_conditioning`` now.
+:mod:``rigid_conditioning`` now. Stage 3.2 retired every elastic / cloth / OGC / Tier C calibration constant (no
+``"3.2"`` entry remains): the OGC solver derives them from physics and ``UserPreference.conservation_tol``
+(``solvers/elastic_ogc/ogc_physics.py``).
 
 Builders reference these names (``LC.<NAME>``) instead of bare literals. Values keep the exact Python
 type of the original literal (``int`` vs ``float``) so solver constructor arguments stay identical.
@@ -128,70 +131,15 @@ MUJOCO_LIMIT_SOLIMP = _c("MUJOCO_LIMIT_SOLIMP", (0.94, 0.982, 0.001, 0.5, 2.0), 
 MUJOCO_ITERATION_OVERFLOW_BITS = _c("MUJOCO_ITERATION_OVERFLOW_BITS", (9, 10), "newton_adapter.py:5169", NON_RETIRING, "overflow bits meaning solver / line-search iteration exhaustion", _J_MUJOCO)
 
 # ---------------------------------------------------------------------------
-# Elastic / cloth / OGC / Tier C (retire 3.2)
+# Elastic / cloth / OGC / Tier C (retired in 3.2; VBD self-contact sizing re-tagged to 3.4)
 # ---------------------------------------------------------------------------
 
-DEFAULT_DEFORMABLE_BOX_SIZE_M = _c("DEFAULT_DEFORMABLE_BOX_SIZE_M", 0.1, "willsim_adapter.py:792", "3.2", "volumetric box size default")
-DEFAULT_DEFORMABLE_RADIUS_M = _c("DEFAULT_DEFORMABLE_RADIUS_M", 0.05, "willsim_adapter.py:811", "3.2", "volumetric sphere radius default")
-INTROSPECT_DIM_EPS_M = _c("INTROSPECT_DIM_EPS_M", 1e-9, "willsim_adapter.py:808", "3.2", "aspect-ratio dimension guard")
-INTROSPECT_RADIUS_FLOOR_M = _c("INTROSPECT_RADIUS_FLOOR_M", 1e-6, "willsim_adapter.py:811", "3.2", "sphere radius floor for representative points")
-TIER_C_REST_CONTACT_TOL_M = _c("TIER_C_REST_CONTACT_TOL_M", 0.01, "willsim_adapter.py:876", "3.2", "solid-bottom-below-carrier-top tolerance for Tier C detection")
-OGC_HORIZONTAL_PLANE_MIN_NZ = _c("OGC_HORIZONTAL_PLANE_MIN_NZ", 0.99, "willsim_adapter.py:902", "3.2", "n_z / |n| of planes the OGC floor barrier supports")
-RAYLEIGH_MATERIAL_FLOOR = _c("RAYLEIGH_MATERIAL_FLOOR", 1.0, "willsim_adapter.py:942", "3.2", "Young's modulus / density floor")
-RAYLEIGH_LENGTH_FLOOR_M = _c("RAYLEIGH_LENGTH_FLOOR_M", 1e-4, "willsim_adapter.py:954", "3.2", "length floor in the modal estimate")
-RAYLEIGH_SLENDER_ASPECT = _c("RAYLEIGH_SLENDER_ASPECT", 2.5, "willsim_adapter.py:956", "3.2", "aspect ratio above which the bending mode is used")
-CANTILEVER_FIRST_MODE_EIGENVALUE = _c("CANTILEVER_FIRST_MODE_EIGENVALUE", 1.87510407, "willsim_adapter.py:958", "3.2", "clamped-free beam first eigenvalue beta_1 L")
-BEAM_SECTION_INERTIA_DIVISOR = _c("BEAM_SECTION_INERTIA_DIVISOR", 12.0, "willsim_adapter.py:958", "3.2", "rectangular section I = b h^3 / 12 (also plate bending D)")
-RAYLEIGH_THICKNESS_FLOOR_M = _c("RAYLEIGH_THICKNESS_FLOOR_M", 1.0e-5, "willsim_adapter.py:975", "3.2", "membrane thickness floor")
-RAYLEIGH_AREA_FLOOR_M2 = _c("RAYLEIGH_AREA_FLOOR_M2", 1.0e-6, "willsim_adapter.py:976", "3.2", "membrane area floor")
-RAYLEIGH_VOLUME_FLOOR_M3 = _c("RAYLEIGH_VOLUME_FLOOR_M3", 1.0e-12, "willsim_adapter.py:979", "3.2", "membrane volume floor")
-RAYLEIGH_BETA_MAX = _c("RAYLEIGH_BETA_MAX", 0.25, "willsim_adapter.py:983", "3.2", "stiffness-proportional damping cap")
-RAYLEIGH_OMEGA_FLOOR = _c("RAYLEIGH_OMEGA_FLOOR", 1.0, "willsim_adapter.py:983", "3.2", "characteristic angular frequency floor")
-TIER_C_BARRIER_FORCE_N = _c("TIER_C_BARRIER_FORCE_N", 5000.0, "willsim_adapter.py:1071", "3.2", "Tier C barrier force scale (barrier stiffness = force / distance)")
-TIER_C_BARRIER_DISTANCE_M = _c("TIER_C_BARRIER_DISTANCE_M", 0.003, "willsim_adapter.py:1071", "3.2", "Tier C barrier activation distance")
-TIER_C_INTERFACE_DOFS = _c("TIER_C_INTERFACE_DOFS", 6, "willsim_adapter.py:1072", "3.2", "rigid interface DOFs of the Tier C carrier")
-OGC_THICKNESS_FLOOR_M = _c("OGC_THICKNESS_FLOOR_M", 1.0e-4, "willsim_adapter.py:2134", "3.2", "shell thickness floor")
-DEFAULT_FEM_BOX_GRID_RES = _c("DEFAULT_FEM_BOX_GRID_RES", 4, "willsim_adapter.py:2161", "3.2", "structured hex grid resolution default")
-OGC_DEFAULT_MU = _c("OGC_DEFAULT_MU", 0.3, "willsim_adapter.py:2210", "3.2", "OGC friction without deformables")
-OGC_CLOTH_FLOOR_DHAT_MIN_M = _c("OGC_CLOTH_FLOOR_DHAT_MIN_M", 0.0012, "willsim_adapter.py:2214", "3.2", "cloth floor barrier distance floor")
-OGC_CLOTH_FLOOR_DHAT_THICKNESS = _c("OGC_CLOTH_FLOOR_DHAT_THICKNESS", 1.2, "willsim_adapter.py:2214", "3.2", "cloth floor barrier distance per thickness")
-OGC_CLOTH_FLOOR_K_MIN = _c("OGC_CLOTH_FLOOR_K_MIN", 10.0, "willsim_adapter.py:2215", "3.2", "cloth floor barrier stiffness floor")
-OGC_CLOTH_FLOOR_K_FACTOR = _c("OGC_CLOTH_FLOOR_K_FACTOR", 0.20, "willsim_adapter.py:2215", "3.2", "cloth floor barrier stiffness factor")
-OGC_CLOTH_BOX_DHAT_MIN_M = _c("OGC_CLOTH_BOX_DHAT_MIN_M", 0.0020, "willsim_adapter.py:2216", "3.2", "cloth box barrier distance floor")
-OGC_CLOTH_BOX_DHAT_THICKNESS = _c("OGC_CLOTH_BOX_DHAT_THICKNESS", 2.0, "willsim_adapter.py:2216", "3.2", "cloth box barrier distance per thickness")
-OGC_CLOTH_BOX_K_MIN = _c("OGC_CLOTH_BOX_K_MIN", 25.0, "willsim_adapter.py:2217", "3.2", "cloth box barrier stiffness floor")
-OGC_CLOTH_BOX_K_FACTOR = _c("OGC_CLOTH_BOX_K_FACTOR", 0.50, "willsim_adapter.py:2217", "3.2", "cloth box barrier stiffness factor")
-OGC_CLOTH_SELF_DHAT_MIN_M = _c("OGC_CLOTH_SELF_DHAT_MIN_M", 0.0010, "willsim_adapter.py:2218", "3.2", "cloth self-contact distance floor")
-OGC_CLOTH_SELF_DHAT_THICKNESS = _c("OGC_CLOTH_SELF_DHAT_THICKNESS", 1.5, "willsim_adapter.py:2218", "3.2", "cloth self-contact distance per thickness")
-OGC_CLOTH_SELF_K_MIN = _c("OGC_CLOTH_SELF_K_MIN", 2.0, "willsim_adapter.py:2219", "3.2", "cloth self-contact stiffness floor")
-OGC_CLOTH_SELF_K_FACTOR = _c("OGC_CLOTH_SELF_K_FACTOR", 0.05, "willsim_adapter.py:2219", "3.2", "cloth self-contact stiffness factor")
-OGC_SOLID_FLOOR_DHAT_M = _c("OGC_SOLID_FLOOR_DHAT_M", 0.003, "willsim_adapter.py:2222", "3.2", "solid floor barrier distance")
-OGC_SOLID_FLOOR_K = _c("OGC_SOLID_FLOOR_K", 5000.0, "willsim_adapter.py:2223", "3.2", "solid floor barrier stiffness")
-OGC_SOLID_BOX_DHAT_M = _c("OGC_SOLID_BOX_DHAT_M", 0.003, "willsim_adapter.py:2224", "3.2", "solid box barrier distance")
-OGC_SOLID_BOX_K = _c("OGC_SOLID_BOX_K", 5000.0, "willsim_adapter.py:2225", "3.2", "solid box barrier stiffness")
-OGC_SOLID_SELF_DHAT_M = _c("OGC_SOLID_SELF_DHAT_M", 0.002, "willsim_adapter.py:2226", "3.2", "solid self-contact distance")
-OGC_SOLID_SELF_K = _c("OGC_SOLID_SELF_K", 500.0, "willsim_adapter.py:2227", "3.2", "solid self-contact stiffness")
-OGC_SAFETY_GAMMA_SELF_CONTACT = _c("OGC_SAFETY_GAMMA_SELF_CONTACT", 0.40, "willsim_adapter.py:2235", "3.2", "OGC step safety factor with self contact")
-OGC_SAFETY_GAMMA = _c("OGC_SAFETY_GAMMA", 0.45, "willsim_adapter.py:2235", "3.2", "OGC step safety factor")
-OGC_MIN_CLEARANCE_M = _c("OGC_MIN_CLEARANCE_M", 1.0e-4, "willsim_adapter.py:2236", "3.2", "OGC minimum clearance")
-OGC_FRICTION_EPS_V_M_S = _c("OGC_FRICTION_EPS_V_M_S", 1.0e-3, "willsim_adapter.py:2238", "3.2", "friction smoothing velocity")
-OGC_BEND_DENOM_FLOOR = _c("OGC_BEND_DENOM_FLOOR", 1.0e-12, "willsim_adapter.py:2256", "3.2", "plate bending denominator floor")
-OGC_NEWTON_ITERS_CONTACT_FREE_HEX8 = _c("OGC_NEWTON_ITERS_CONTACT_FREE_HEX8", 1, "willsim_adapter.py:2259", "3.2", "Newton iterations for contact-free SRI-Hex8 (contact-free hex8 n_newton=1)")
-OGC_PCG_ITERS_LARGE = _c("OGC_PCG_ITERS_LARGE", 32, "willsim_adapter.py:2260", "3.2", "PCG iterations (large meshes / contact-free hex8)")
-OGC_NEWTON_ITERS_CONTACT_FREE = _c("OGC_NEWTON_ITERS_CONTACT_FREE", 4, "willsim_adapter.py:2262", "3.2", "Newton iterations contact-free")
-OGC_PCG_ITERS_SMALL = _c("OGC_PCG_ITERS_SMALL", 24, "willsim_adapter.py:2263", "3.2", "PCG iterations for small meshes")
-OGC_SMALL_MESH_VERTS = _c("OGC_SMALL_MESH_VERTS", 256, "willsim_adapter.py:2263", "3.2", "vertex count of a small mesh")
-OGC_NEWTON_ITERS_CONTACT = _c("OGC_NEWTON_ITERS_CONTACT", 6, "willsim_adapter.py:2265", "3.2", "Newton iterations with contact")
-OGC_PCG_REL_TOL = _c("OGC_PCG_REL_TOL", 1.0e-5, "willsim_adapter.py:2271", "3.2", "PCG relative tolerance")
-OGC_MAX_PRECOND_REUSE_CONTACT_FREE = _c("OGC_MAX_PRECOND_REUSE_CONTACT_FREE", 3, "willsim_adapter.py:2275", "3.2", "preconditioner reuse without contact")
-STANDARD_GRAVITY_M_S2 = _c("STANDARD_GRAVITY_M_S2", 9.81, "willsim_adapter.py:2332", "3.2", "gravity used by Tier C under zero authored gravity")
-TIER_C_COUPLED_ITERS = _c("TIER_C_COUPLED_ITERS", 4, "willsim_adapter.py:2333", "3.2", "Tier C coupled iterations")
-VBD_DEFAULT_CLOTH_THICKNESS_M = _c("VBD_DEFAULT_CLOTH_THICKNESS_M", 0.001, "newton_adapter.py:1655", "3.2", "cloth thickness default for self-contact sizing")
-VBD_SELF_CONTACT_GAP_MIN_M = _c("VBD_SELF_CONTACT_GAP_MIN_M", 0.0005, "newton_adapter.py:1656", "3.2", "self-contact gap floor")
-VBD_SELF_CONTACT_GAP_MAX_M = _c("VBD_SELF_CONTACT_GAP_MAX_M", 0.003, "newton_adapter.py:1656", "3.2", "self-contact gap cap")
-VBD_SELF_CONTACT_MARGIN_MIN_M = _c("VBD_SELF_CONTACT_MARGIN_MIN_M", 0.001, "newton_adapter.py:1657", "3.2", "self-contact margin floor")
-VBD_SELF_CONTACT_MARGIN_MAX_M = _c("VBD_SELF_CONTACT_MARGIN_MAX_M", 0.004, "newton_adapter.py:1657", "3.2", "self-contact margin cap")
-VBD_SELF_CONTACT_MARGIN_FACTOR = _c("VBD_SELF_CONTACT_MARGIN_FACTOR", 2.0, "newton_adapter.py:1657", "3.2", "self-contact margin per gap")
+VBD_DEFAULT_CLOTH_THICKNESS_M = _c("VBD_DEFAULT_CLOTH_THICKNESS_M", 0.001, "newton_adapter.py:1655", "3.4", "cloth thickness default for self-contact sizing")
+VBD_SELF_CONTACT_GAP_MIN_M = _c("VBD_SELF_CONTACT_GAP_MIN_M", 0.0005, "newton_adapter.py:1656", "3.4", "self-contact gap floor")
+VBD_SELF_CONTACT_GAP_MAX_M = _c("VBD_SELF_CONTACT_GAP_MAX_M", 0.003, "newton_adapter.py:1656", "3.4", "self-contact gap cap")
+VBD_SELF_CONTACT_MARGIN_MIN_M = _c("VBD_SELF_CONTACT_MARGIN_MIN_M", 0.001, "newton_adapter.py:1657", "3.4", "self-contact margin floor")
+VBD_SELF_CONTACT_MARGIN_MAX_M = _c("VBD_SELF_CONTACT_MARGIN_MAX_M", 0.004, "newton_adapter.py:1657", "3.4", "self-contact margin cap")
+VBD_SELF_CONTACT_MARGIN_FACTOR = _c("VBD_SELF_CONTACT_MARGIN_FACTOR", 2.0, "newton_adapter.py:1657", "3.4", "self-contact margin per gap")
 
 # ---------------------------------------------------------------------------
 # Continuum grid, seals, volume recovery (retire 3.3)
@@ -324,3 +272,36 @@ PROXY_CLOTH_MASS_SCALE = _c("PROXY_CLOTH_MASS_SCALE", 0.5, "newton_adapter.py:18
 PROXY_CLOTH_COLLIDER_MARGIN_M = _c("PROXY_CLOTH_COLLIDER_MARGIN_M", 0.001, "newton_adapter.py:4325", "3.4", "proxy cloth collider margin")
 PROXY_CLOTH_COLLIDER_FRICTION = _c("PROXY_CLOTH_COLLIDER_FRICTION", 0.5, "newton_adapter.py:4326", "3.4", "proxy cloth collider friction")
 PROXY_STATIC_COLLIDER_FRICTION = _c("PROXY_STATIC_COLLIDER_FRICTION", 0.0, "newton_adapter.py:4326", "3.4", "proxy static collider friction")
+
+# ---------------------------------------------------------------------------
+# Algorithmic policy and physical conventions (non-retiring, Stage 3.2; justification prefixed policy: / physics:)
+# ---------------------------------------------------------------------------
+
+OGC_NEWTON_TEMPLATES = _c(
+    "OGC_NEWTON_TEMPLATES", (2, 4, 6), "willsim_adapter.py:2259", NON_RETIRING,
+    note="captured OGC Newton-graph lengths K",
+    justification="policy: captured Newton-graph lengths K (plan directive 4): a bounded set of graph variants per "
+    "scene; the derived iteration bound max(k_geo, k_contact) selects the smallest template and unconverged steps "
+    "escalate through it",
+)
+OGC_SELF_BROADPHASE_DHAT_MULTIPLE = _c(
+    "OGC_SELF_BROADPHASE_DHAT_MULTIPLE", 4.0, "solver_elastic_ogc.py:1822", NON_RETIRING,
+    note="cloth self-contact broadphase radius beyond the offset surface [barrier widths]",
+    justification="policy: cloth self-contact broadphase radius beyond the offset surface in barrier widths: pairs "
+    "inside it shrink the OGC safety radii (O(V T) brute-force search cost versus coverage of fast approach within "
+    "one iteration)",
+)
+OGC_SELF_CONTACT_ALL_PAIRS_MAX = _c(
+    "OGC_SELF_CONTACT_ALL_PAIRS_MAX", 4.0e6, "solver_elastic_ogc.py:1825", NON_RETIRING,
+    note="all-pairs OGC cloth self-contact candidate cap (larger cloth stays on the hashed VBD route)",
+    justification="policy: the OGC cloth self-contact broadphase is all-pairs (V T + E^2 / 2 candidate tests per "
+    "Newton assembly): at the ~2e10 candidates/s a 48-byte-per-candidate pass sustains on L40S-class memory "
+    "bandwidth this keeps the broadphase near 0.2 ms per assembly (about a third of a 4-substep real-time frame at "
+    "K = 6); larger self-colliding cloth stays on the hashed VBD route until a BVH broadphase lands",
+)
+DEFAULT_GRAVITY_M_S2 = _c(
+    "DEFAULT_GRAVITY_M_S2", 9.81, "willsim_adapter.py:2332", NON_RETIRING,
+    note="ModelMetadata default gravity magnitude",
+    justification="physics: ModelMetadata default gravity magnitude when a front-end authors none (conventional "
+    "standard gravity)",
+)

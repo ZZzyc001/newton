@@ -943,7 +943,9 @@ class TestStage31Rigid(unittest.TestCase):
             self.assertNotIn(name, reg)
             self.assertFalse(hasattr(LC, name), name)
         keep = [e for e in reg.values() if e.retire_in == LC.NON_RETIRING]
-        self.assertEqual(len(keep), 46)
+        # 46 Stage-3.1 entries plus the Stage-3.2 algorithmic-policy / physical-convention ones (prefixed justification)
+        rigid_keep = [e for e in keep if not e.justification.startswith(("policy:", "physics:"))]
+        self.assertEqual(len(rigid_keep), 46)
         self.assertTrue(all(e.justification for e in keep))
         self.assertNotIn("3.1", {e.retire_in for e in reg.values()})
         for path in sorted((SRC_ROOT / "runtime").rglob("*.py")):

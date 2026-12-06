@@ -26,6 +26,7 @@ CouplingTier = Literal[
 ]
 
 __all__ = [
+    "MAX_SCHUR_DOFS",
     "CouplingTier",
     "InterfaceExchangeSummary",
     "select_coupling_tier",
@@ -33,6 +34,10 @@ __all__ = [
     "CompactLocalSchurSolver",
     "ConservativeImpulseWindow",
 ]
+
+
+#: Largest interface dimension handled by a dense exact local Schur complement.
+MAX_SCHUR_DOFS = 64
 
 
 def select_coupling_tier(
@@ -43,17 +48,26 @@ def select_coupling_tier(
     is_nonsmooth: bool = False,
     z_low: float = 0.15,
     z_high: float = 5.0,
-    max_schur_dofs: int = 64,
+    max_schur_dofs: int = MAX_SCHUR_DOFS,
+    exact_schur_available: bool = False,
 ) -> tuple[CouplingTier, str]:
     """Select coupling tier purely from dimensionless physical invariants and interface dimension.
 
     Respects the strict mathematical validity boundary of exact Schur complements:
     dense/exact Schur is chosen *only* when impedance contrast is high, interface DOFs are
     compact (``n_gamma <= max_schur_dofs``), and the inner operator is smooth/SPD.
+    With ``exact_schur_available`` (a monolithic solver eliminates the interface exactly every
+    Newton iteration), Tier C applies to any compact smooth interface regardless of ``Z``.
     """
     Z = max(float(impedance_ratio_Z), 0.0)
     n_g = max(int(interface_dofs), 0)
     T = max(float(timescale_ratio_T), 1.0)
+
+    if exact_schur_available and 0 < n_g <= max_schur_dofs and not is_nonsmooth:
+        return (
+            "tier_c_local_schur",
+            f"Exact monolithic local Schur available on a compact smooth interface (n_gamma={n_g} <= {max_schur_dofs}, Z={Z:.3g}).",
+        )
 
     if Z < z_low:
         return (

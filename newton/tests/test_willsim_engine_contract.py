@@ -149,10 +149,14 @@ class TestWillSimEngineContract(unittest.TestCase):
         pan = _prim(rt, "box", (0, 0, 0.2), {"half_extents_m": [0.1, 0.1, 0.01]}, static=False, body=0, mass=0.5)
         md_c = self._md(primitives=[pan], deformables=[_solid(rt, pos=(0.0, 0.0, 0.3))], joints=[_spring(rt, 0, 0)])
         d_c = rt.SceneIntrospector.inspect(md_c)
-        self.assertEqual(d_c.interface_dofs, self.LC.TIER_C_INTERFACE_DOFS)
+        # Spring-supported carrier = 1-DOF rigid block eliminated by the exact monolithic Schur complement
+        self.assertEqual(d_c.rigid_block_dofs, 1)
+        self.assertEqual(d_c.interface_dofs, 1)
         self.assertFalse(d_c.has_nonsmooth_contact_or_plasticity)
-        k_barrier = self.LC.TIER_C_BARRIER_FORCE_N / self.LC.TIER_C_BARRIER_DISTANCE_M
-        self.assertAlmostEqual(d_c.impedance_ratio_Z, round(k_barrier / 100.0, 4), places=3)
+        k_eq = 100.0 * self.m["elastic_builder"].contact_impedance_ratio(md_c, rt.UserPreference(), 1)
+        self.assertGreater(k_eq, 0.0)
+        self.assertAlmostEqual(d_c.impedance_ratio_Z, round(k_eq / 100.0, 4), places=3)
+        self.assertEqual(rt.plan_scene(md_c).plan.coupling.tier, "tier_c_local_schur")
 
     def test_inspect_model_counts_continuum_particles_next_to_cloth(self):
         class _Arr:
@@ -185,7 +189,8 @@ class TestWillSimEngineContract(unittest.TestCase):
             "steel": self._md(primitives=[self._plane(), dyn_box]),
             "elastic_ogc": self._md(deformables=[_solid(rt)]),
             "coupled_rigid_elastic": self._md(primitives=[pan], deformables=[_solid(rt, pos=(0, 0, 0.3))], joints=[_spring(rt, 0, 0)]),
-            "vbd": self._md(primitives=[self._plane(), dyn_box], deformables=[_cloth(rt)]),
+            "vbd": self._md(primitives=[self._plane(), dyn_box, dataclasses.replace(dyn_box, body_index=1, pos=(0.5, 0.0, 0.2))],
+                            deformables=[_cloth(rt)]),
             "implicit_mpm": self._md(primitives=[self._plane()], fluids=[_liquid(rt)]),
             "coupled_rigid_mpm": self._md(primitives=[self._plane(), dyn_box], fluids=[_liquid(rt)]),
             "coupled_cloth_mpm": self._md(primitives=[self._plane()], deformables=[_cloth(rt)], fluids=[_liquid(rt)]),
@@ -201,14 +206,20 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertEqual(routing.LEGACY_TO_BACKEND["mujoco"], "mujoco")
         with self.assertRaises(ValueError):
             routing.base_architecture(self._md(primitives=[dyn_box], deformables=[_solid(rt)], fluids=[_liquid(rt)]))
-        # Batched worlds: no Tier C / pure-OGC shortcut, determinism requested
+        # One free rigid body + cloth: monolithic rigid block (free root, n_q = 6) once FREE_BODY_COUPLING is on
+        free_md = self._md(primitives=[self._plane(), dyn_box], deformables=[_cloth(rt)])
+        self.assertEqual(routing.ogc_capability(free_md), (True, 6))
+        self.assertEqual(rt.plan_scene(free_md).backend, "coupled_rigid_elastic")
+        # Batched worlds: no OGC route (one world only), determinism requested
         batched = dataclasses.replace(cases["coupled_rigid_elastic"], num_worlds=4)
-        self.assertIsNone(routing.detect_tier_c_spring_support(batched))
+        self.assertEqual(routing.ogc_capability(batched), (False, 0))
         multiworld = dataclasses.replace(cases["steel"], num_worlds=8)
         self.assertTrue(rt.plan_scene(multiworld).plan.preconditioner.rigid_deterministic_sort)
-        # Tilted planes are outside the OGC floor barrier
+        # Half-spaces of any normal are OGC obstacles (Stage 3.2)
         tilted = _prim(rt, "plane", (0, 0, 0), {"normal": [0.5, 0.0, 0.8]}, static=True)
-        self.assertFalse(routing.is_pure_elastic_ogc_scene(self._md(primitives=[tilted], deformables=[_cloth(rt)])))
+        tilted_md = self._md(primitives=[tilted], deformables=[_cloth(rt)])
+        self.assertEqual(routing.ogc_capability(tilted_md), (True, 0))
+        self.assertEqual(rt.plan_scene(tilted_md).backend, "elastic_ogc")
 
     def test_default_routing_without_metadata(self):
         rt = self.rt
@@ -255,21 +266,29 @@ class TestWillSimEngineContract(unittest.TestCase):
     def test_legacy_calibration_registry_shape(self):
         LC = self.LC
         reg = LC.registry()
-        self.assertGreater(len(reg), 200)
+        # 275 constants ported; Stages 3.1 (46) and 3.2 (55) retired theirs, 3.2 added 4 non-retiring policy entries
+        self.assertGreater(len(reg), 150)
         origin_re = re.compile(r"^(willsim|newton)_adapter\.py:\d+ @cef0c17c$")
+        permanent_origin_re = re.compile(r"^[a-z_]+\.py:\d+ @cef0c17c$")
         for name, entry in reg.items():
             self.assertEqual(entry.name, name)
-            self.assertRegex(entry.origin, origin_re)
             self.assertIn(entry.retire_in, LC.CATEGORIES)
             self.assertEqual(getattr(LC, name), entry.value)
             if entry.retire_in == LC.NON_RETIRING:
+                # Non-retiring entries may originate in solver files (OGC policy) and always carry a justification
+                self.assertRegex(entry.origin, permanent_origin_re)
                 self.assertTrue(entry.justification, name)
+            else:
+                self.assertRegex(entry.origin, origin_re)
+                self.assertIn(entry.retire_in, LC.RETIRE_STAGES)
+        # Stages 3.1 and 3.2 retired every rigid / elastic / OGC / Tier C calibration constant
+        self.assertEqual([n for n, e in reg.items() if e.retire_in in ("3.1", "3.2")], [])
         expected = {
             "MPM_LARGE_FSI_PARTICLE_THRESHOLD": 15000, "SEAL_VOLUME_RECOVERY_TARGET": 0.91,
             "LARGE_FSI_VOLUME_RECOVERY_TARGET": 0.96, "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
-            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_HORIZONTAL_PLANE_MIN_NZ": 0.99,
-            "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8": 1, "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0,
-            "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008, "CLOTH_MPM_PROXY_ROUTE": True,
+            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_NEWTON_TEMPLATES": (2, 4, 6),
+            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0, "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008,
+            "CLOTH_MPM_PROXY_ROUTE": True,
         }
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
@@ -283,6 +302,21 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertFalse(hasattr(LC, retired), retired)
             self.assertNotIn(retired, reg)
         self.assertEqual(reg["MUJOCO_NCONMAX_CEIL"].retire_in, LC.NON_RETIRING)
+        # Legacy targets that remain belong to the continuum (3.3) and coupling (3.4) stages only
+        for name in expected:
+            if name != "OGC_NEWTON_TEMPLATES":
+                self.assertIn(reg[name].retire_in, ("3.3", "3.4"), name)
+        # Stage 3.2 retired every elastic / OGC / Tier C calibration constant (derived in ogc_physics now)
+        for retired in ("OGC_HORIZONTAL_PLANE_MIN_NZ", "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8", "OGC_NEWTON_ITERS_CONTACT",
+                        "OGC_PCG_ITERS_SMALL", "OGC_SAFETY_GAMMA", "TIER_C_COUPLED_ITERS", "TIER_C_BARRIER_FORCE_N",
+                        "RAYLEIGH_BETA_MAX", "STANDARD_GRAVITY_M_S2"):
+            self.assertFalse(hasattr(LC, retired), retired)
+            self.assertNotIn(retired, reg)
+        # Algorithmic policy / physical conventions stay as non-retiring entries with a prefixed justification
+        self.assertEqual(reg["OGC_NEWTON_TEMPLATES"].retire_in, LC.NON_RETIRING)
+        self.assertTrue(reg["OGC_NEWTON_TEMPLATES"].justification.startswith("policy:"))
+        self.assertEqual(reg["DEFAULT_GRAVITY_M_S2"].retire_in, LC.NON_RETIRING)
+        self.assertTrue(reg["DEFAULT_GRAVITY_M_S2"].justification.startswith("physics:"))
 
     def test_builders_have_no_bare_tuning_literals(self):
         # Array shapes / indices, rounding digits, unit conversions and diagnostic-message truncation lengths only
@@ -361,8 +395,13 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertAlmostEqual(coupled.trimedia_coupling_recipe(self._md(), cloth_am_ratio=3.0)["particle_coupling_omega"], 0.1375)
 
         elastic = m["elastic_builder"]
-        self.assertEqual(elastic.ogc_iteration_recipe(contact_free=True, use_hex8=True, n_verts=100)["newton_iters"], 1)
-        self.assertEqual(elastic.ogc_iteration_recipe(contact_free=False, use_hex8=False, n_verts=1000)["pcg_iters"], 32)
+        pref = rt.UserPreference()
+        free_beam = self._md(deformables=[_solid(rt, size=(0.4, 0.05, 0.05))], gravity=(0.0, 0.0, 0.0))
+        rec = elastic.newton_template_recipe(free_beam, pref, has_contact=False, two_sided=False)
+        self.assertIn(rec["newton_iters"], LC.OGC_NEWTON_TEMPLATES)
+        self.assertEqual(rec["pcg_iters"], 0)  # measured during the eager warm-up steps
+        contact = elastic.newton_template_recipe(free_beam, pref, has_contact=True, two_sided=True)
+        self.assertEqual(contact["newton_iters"], max(LC.OGC_NEWTON_TEMPLATES))
         self.assertEqual(len(elastic.structured_hex_indices(2, 1, 1)), 2)
         self.assertGreater(elastic.rayleigh_stiffness_beta(self._md(deformables=[_solid(rt, size=(0.4, 0.05, 0.05))]), 1.0), 0.0)
         vbd = elastic.vbd_recipe(self._md(deformables=[_cloth(rt)]), rt.UserPreference(max_iters=7))

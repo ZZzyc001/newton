@@ -245,6 +245,7 @@ class PolicySynthesizer:
                 interface_dofs=desc.interface_dofs,
                 timescale_ratio_T=desc.timescale_ratio_T,
                 is_nonsmooth=desc.has_nonsmooth_contact_or_plasticity,
+                exact_schur_available=int(getattr(desc, "rigid_block_dofs", 0)) > 0,
             )
             rationale["coupling.tier"] = tier_reason
             init_M = int(min(8, max(1, 2 ** round(math.log2(max(1.0, desc.timescale_ratio_T))))))

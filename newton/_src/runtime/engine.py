@@ -211,6 +211,7 @@ class WillSimEngine:
         self.device_springs_launched: bool = False
         self.profile_stages: bool = False
         self._device_springs: Optional[Dict[str, Any]] = None
+        self._solver_owns_springs: bool = False
         self._steel_graphs: Dict[Tuple[int, int, float, int, bool], Tuple[Any, bool]] = {}
         self._step_graph: Any = None
         self._step_graph_dt: float = 0.0
@@ -278,7 +279,12 @@ class WillSimEngine:
             return
         self._started = True
         self._ensure_states()
-        self._device_springs = rigid_builder.pack_device_springs(self)
+        # Solvers integrating their rigid bodies (OGC rigid block) own the spring joints
+        owns_springs = bool(getattr(self.solver, "owns_body_springs", False))
+        self._device_springs = None if owns_springs else rigid_builder.pack_device_springs(self)
+        self._solver_owns_springs = owns_springs
+        if self.backend in ("elastic_ogc", "coupled_rigid_elastic"):
+            elastic_builder.bind_initial_state(self)
         if self.backend == "steel":
             self._init_steel_observables()
             if self.pipe is not None and self.contacts is not None:
@@ -553,6 +559,8 @@ class WillSimEngine:
             if int(self.report.buffer_overflow_count) > overflows:
                 # Only a flagged poll reads the per-world row requests (no extra readback otherwise)
                 self._maybe_grow_free_body_rows()
+        elif self.backend in ("elastic_ogc", "coupled_rigid_elastic"):
+            elastic_builder.ogc_poll(self)
         else:
             rigid_builder.mujoco_poll(self)
         self.report.polled = True
@@ -583,6 +591,9 @@ class WillSimEngine:
                 bodies_per_world=int(self.metadata.bodies_per_world),
                 nworld=max(1, int(self.metadata.num_worlds)),
             )
+            self.device_springs_launched = True
+        elif self._solver_owns_springs:
+            # The solver integrates the spring joints itself (rigid block): host forcing must not add them again
             self.device_springs_launched = True
         if hooks.host_forcing is not None:
             hooks.host_forcing(state, self.sim_time, dt_force)
@@ -685,11 +696,13 @@ class WillSimEngine:
                             LC.GRAPH_PAIRS_MEDIUM if rem >= LC.GRAPH_PAIRS_MEDIUM_MIN_STEPS else 1
                         )
                         graph_steps = 2 * graph_pairs
+                        solver_key = self.solver.graph_key() if hasattr(self.solver, "graph_key") else None
                         if (
                             self._step_graph is None
                             or abs(self._step_graph_dt - dt) > LC.GRAPH_DT_MATCH_TOL_S
                             or self._step_graph_s0_id != id(self.state_0)
                             or self._step_graph_steps != graph_steps
+                            or getattr(self, "_step_graph_solver_key", None) != solver_key
                         ):
                             wp.synchronize()
                             with wp.ScopedCapture() as cap:
@@ -710,6 +723,7 @@ class WillSimEngine:
                             self._step_graph_dt = dt
                             self._step_graph_s0_id = id(self.state_0)
                             self._step_graph_steps = graph_steps
+                            self._step_graph_solver_key = solver_key
                         chunks = rem // graph_steps
                         for _ in range(chunks):
                             wp.capture_launch(self._step_graph)

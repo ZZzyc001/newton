@@ -109,15 +109,19 @@ def _is_clamped(df: Any) -> bool:
     return bool(p.get("has_pinned_vertices")) or (df.pinned is not None and len(df.pinned) > 0)
 
 
-def deformable_first_mode(df: Any, ext: Optional[Sequence[float]], areal_mass: Optional[float] = None) -> float:
-    """Lowest admissible angular frequency (bending / shear / membrane), 0 when the geometry is unknown."""
+def deformable_first_mode(df: Any, ext: Optional[Sequence[float]], areal_mass: Optional[float] = None,
+                          g_mag: float = 0.0) -> float:
+    """Lowest admissible angular frequency (bending / shear / membrane), 0 when the geometry is unknown.
+
+    ``g_mag`` (self-weight) decides whether a sheet's bending mode is admissible (see ``lowest_mode_sheet``).
+    """
     if ext is None:
         return 0.0
     op = _physics()
     E, nu, rho = float(df.youngs_modulus_pa), float(df.poissons_ratio), float(df.density_kg_m3)
     if df.is_cloth_family:
         return op.lowest_mode_sheet((ext[0], ext[1]), float(df.thickness_m), E, nu, rho, clamped=_is_clamped(df),
-                                    areal_mass=areal_mass)
+                                    areal_mass=areal_mass, g_mag=g_mag)
     if df.geometry == "sphere":
         return op.lowest_mode_sphere(0.5 * ext[0], E, nu, rho)
     return op.lowest_mode_box(ext, E, nu, rho, clamped=_is_clamped(df))
@@ -136,7 +140,8 @@ def rayleigh_stiffness_beta(md: Any, total_mass_kg: float) -> float:
     if df.is_cloth_family and ext is not None and total_mass_kg > 0.0:
         area = ext[0] * ext[1] * float(max(1, len(md.deformables)))
         areal = max(float(df.density_kg_m3) * float(df.thickness_m), float(total_mass_kg) / area) if area > 0.0 else None
-    return _physics().rayleigh_beta(float(df.damping_ratio), deformable_first_mode(df, ext, areal))
+    return _physics().rayleigh_beta(float(df.damping_ratio),
+                                    deformable_first_mode(df, ext, areal, float(md.gravity_magnitude)))
 
 
 def _impact_speed(md: Any, df: Any, ext: Optional[Sequence[float]]) -> float:
@@ -196,7 +201,7 @@ def scene_rotation_estimate(md: Any, pref: Any, verts_by_df: Optional[Sequence[A
     for i, df in enumerate(md.deformables):
         ext = deformable_extents(df, None if verts_by_df is None else verts_by_df[i])
         th = deformable_load_rotation(md, df, ext)
-        w1 = deformable_first_mode(df, ext)
+        w1 = deformable_first_mode(df, ext, None, float(md.gravity_magnitude))
         d = op.step_rotation(th, w1, h) if w1 > 0.0 else th
         theta_max = max(theta_max, th)
         delta_max = max(delta_max, d)
@@ -631,7 +636,7 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
         areal = None
         if df.is_cloth_family and ext is not None and ext[0] * ext[1] > 0.0:
             areal = max(float(df.density_kg_m3) * float(df.thickness_m), mdf / (ext[0] * ext[1]))
-        beta = op.rayleigh_beta(float(df.damping_ratio), deformable_first_mode(df, ext, areal))
+        beta = op.rayleigh_beta(float(df.damping_ratio), deformable_first_mode(df, ext, areal, float(md.gravity_magnitude)))
         betas.append(beta)
         E, nu, t = float(df.youngs_modulus_pa), float(df.poissons_ratio), float(df.thickness_m)
         regions.append({

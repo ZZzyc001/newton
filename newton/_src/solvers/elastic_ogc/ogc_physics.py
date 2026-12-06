@@ -346,9 +346,14 @@ def lowest_mode_sphere(radius: float, E: float, nu: float, rho: float) -> float:
 
 
 def lowest_mode_sheet(size: Sequence[float], thickness: float, E: float, nu: float, rho: float, *, clamped: bool,
-                      areal_mass: Optional[float] = None) -> float:
+                      areal_mass: Optional[float] = None, g_mag: float = 0.0) -> float:
     """Lowest admissible mode of a sheet: Kirchhoff plate bending (``D = E t^3 / 12 (1 - nu^2)``) or the
-    in-plane quarter-wave membrane mode; ``areal_mass`` overrides ``rho t`` (e.g. with lumped end masses)."""
+    in-plane quarter-wave membrane mode; ``areal_mass`` overrides ``rho t`` (e.g. with lumped end masses).
+
+    Under self-weight (``g_mag > 0``) the bending mode is admissible only when bending carries the weight at
+    least as stiffly as membrane action (self-weight rotation ``q L^3 / 6D`` or ``q L^3 / 24D`` no larger than
+    the membrane slope ``(q L / E t)^(1/3)``); a limp sheet hangs on its membrane, whose mode then governs.
+    """
     lx, ly = float(size[0]), float(size[1])
     L = max(lx, ly)
     t = float(thickness)
@@ -361,6 +366,11 @@ def lowest_mode_sheet(size: Sequence[float], thickness: float, E: float, nu: flo
     root = CLAMPED_FREE_BEAM_ROOT if clamped else FREE_FREE_BEAM_ROOT
     w_bend = (root / L) ** 2 * math.sqrt(D / mu_a)
     w_mem = (math.pi / (2.0 * L)) * math.sqrt(E * t / ((1.0 - nu * nu) * mu_a))
+    q = mu_a * float(g_mag)
+    if q > 0.0:
+        bend = load_rotation_clamped_free if clamped else load_rotation_simply_supported
+        if bend(0.0, q, L, D) > load_rotation_membrane(q, L, E, t):
+            return w_mem
     return min(w_bend, w_mem)
 
 

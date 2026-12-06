@@ -1122,7 +1122,9 @@ def _get_elastic_kernels():
         stats: wp.array[int],
     ):
         """Converged when ``r_k <= max(tol max(r_0, r_ref), r_float32)``; else set the PCG forcing ``eta_k`` and
-        count a solve. The float32 floor only applies with a tolerance (``tol = 0`` runs the full template)."""
+        count a solve. The float32 floor only applies with a tolerance (``tol = 0`` runs the full template) and
+        after the first solve of the step: it bounds the per-vertex (incoherent) evaluation noise, while the
+        initial residual of a load is coherent and moves the whole body by far more than one position ulp."""
         if wp.tid() != 0 or nl_active[0] == 0:
             return
         r2 = acc[0]
@@ -1131,7 +1133,7 @@ def _get_elastic_kernels():
         nl_state[2] = r2
         ref2 = wp.max(nl_state[0], acc[1])
         floor2 = float(0.0)
-        if tol > 0.0:
+        if tol > 0.0 and stats[4] > 0:
             floor2 = acc[2]
         if r2 <= wp.max(tol * tol * ref2, floor2):
             nl_active[0] = 0

@@ -118,14 +118,20 @@ class SolverCoupledN:
                 )
             )
 
-        # Deformable/cloth particle coupling buffers (zero per-step allocation)
+        # Deformable/cloth particle coupling buffers (zero per-step allocation). The coupled vertices are an explicit
+        # index set (any layout, e.g. B interleaved worlds); ``_n_cloth`` is the prefix extent covering all of them.
         n_total_p = int(getattr(model, "particle_count", 0) or 0)
-        cfg_cloth = max(0, int(self.config.cloth_particle_count))
-        self._n_cloth = min(cfg_cloth, n_total_p) if cfg_cloth > 0 else 0
-        self._fluid_particle_start = (
-            max(0, int(self.config.fluid_particle_start))
-            if int(self.config.fluid_particle_start) > 0
-            else self._n_cloth
+        cfg_ids = self.config.deformable_particle_ids
+        if cfg_ids is not None:
+            ids_np = np.asarray(list(cfg_ids), dtype=np.int64).reshape(-1)
+            ids_np = ids_np[(ids_np >= 0) & (ids_np < n_total_p)]
+        else:
+            cfg_cloth = max(0, int(self.config.cloth_particle_count))
+            ids_np = np.arange(min(cfg_cloth, n_total_p), dtype=np.int64)
+        self._n_cloth_ids = int(ids_np.shape[0])
+        self._n_cloth = int(ids_np.max()) + 1 if self._n_cloth_ids > 0 else 0
+        self._cloth_ids = (
+            wp.array(ids_np.astype(np.int32), dtype=wp.int32, device=self.device) if self._n_cloth_ids > 0 else None
         )
         self._collide_particle_limit: int | None = (
             self._n_cloth
@@ -139,10 +145,14 @@ class SolverCoupledN:
             self._raw_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
             self._eff_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
             self._saved_ext_particle_f = wp.zeros(self._n_cloth, dtype=wp.vec3, device=self.device)
+            # Normal stiffness of the active support contacts per vertex (per-vertex relaxation, see
+            # relax_and_apply_particle_force_kernel)
+            self._support_ke = wp.zeros(self._n_cloth, dtype=float, device=self.device)
         else:
             self._raw_particle_f = None
             self._eff_particle_f = None
             self._saved_ext_particle_f = None
+            self._support_ke = None
 
         # Persistent device buffers (allocated ONCE — zero per-step allocation)
         n_bodies = int(getattr(model, "body_count", 0) or 0)
@@ -272,7 +282,7 @@ class SolverCoupledN:
         from .coupled_n_kernels import rewind_restore_particle_qd_kernel
 
         if (
-            self._n_cloth <= 0
+            self._n_cloth_ids <= 0
             or self._eff_particle_f is None
             or state_in.particle_qd is None
             or getattr(self.model, "particle_inv_mass", None) is None
@@ -280,8 +290,9 @@ class SolverCoupledN:
             return False
         wp.launch(
             rewind_restore_particle_qd_kernel,
-            dim=self._n_cloth,
+            dim=self._n_cloth_ids,
             inputs=[
+                self._cloth_ids,
                 float(scale_dt),
                 self._eff_particle_f,
                 self.model.particle_inv_mass,
@@ -291,20 +302,76 @@ class SolverCoupledN:
         )
         return True
 
-    def _relax_particle_forces(self) -> None:
+    def _support_contact_sources(self, state_in: Any) -> list[tuple]:
+        """Rigid-soft contact sets of the fast domains, as ``(contacts, model, particle_q, body_q, n_per_world,
+        particles_per_world)`` in their own particle numbering (last fast step)."""
+        sources = []
+        for dom in self.fast_domains:
+            src = dom.support_contact_source() if hasattr(dom, "support_contact_source") else None
+            prefix_view = getattr(dom, "particle_count_limit", None) is not None
+            if src is None and prefix_view and self._sub_contacts is not None:
+                # Prefix view of the coupled model: contacts of the coordinator's collision pipeline, model numbering
+                n_p = int(getattr(self.model, "particle_count", 0) or 0)
+                src = (self._sub_contacts, self.model, state_in.particle_q, state_in.body_q, max(1, n_p), max(1, n_p))
+            if src is not None:
+                sources.append(src)
+        return sources
+
+    def _accumulate_support_stiffness(self, state_in: Any) -> None:
+        """Per-vertex normal stiffness of the active support contacts of the last fast step (device, no sync)."""
+        import warp as wp
+        from .coupled_n_kernels import accumulate_support_stiffness_kernel
+
+        self._support_ke.zero_()
+        for source in self._support_contact_sources(state_in):
+            contacts, model, particle_q, body_q, n_per_world, particles_per_world = source
+            arrays = [getattr(contacts, name, None) for name in (
+                "soft_contact_count", "soft_contact_indices", "soft_contact_shape", "soft_contact_body_pos",
+                "soft_contact_normal")]
+            if any(a is None for a in arrays) or arrays[1].shape[0] == 0 or particle_q is None:
+                continue
+            if body_q is None:
+                body_q = wp.empty(0, dtype=wp.transform, device=self.device)
+            wp.launch(
+                accumulate_support_stiffness_kernel,
+                dim=arrays[1].shape[0],
+                inputs=[
+                    *arrays,
+                    model.shape_body,
+                    model.shape_margin,
+                    model.shape_material_ke,
+                    float(model.soft_contact_ke),
+                    model.particle_radius,
+                    particle_q,
+                    body_q,
+                    int(n_per_world),
+                    int(particles_per_world),
+                ],
+                outputs=[self._support_ke],
+                device=self.device,
+            )
+
+    def _relax_particle_forces(self, state_in: Any = None, h_fast: float = 0.0) -> None:
         import warp as wp
         from .coupled_n_kernels import relax_and_apply_particle_force_kernel
 
-        if self._n_cloth <= 0 or self._raw_particle_f is None or self._eff_particle_f is None:
+        if self._n_cloth_ids <= 0 or self._raw_particle_f is None or self._eff_particle_f is None:
             return
+        share = float(self.config.particle_fluid_share_kg)
+        if share > 0.0 and state_in is not None:
+            self._accumulate_support_stiffness(state_in)
         wp.launch(
             relax_and_apply_particle_force_kernel,
-            dim=self._n_cloth,
+            dim=self._n_cloth_ids,
             inputs=[
+                self._cloth_ids,
                 float(self.config.particle_coupling_omega),
+                share if state_in is not None else 0.0,
+                float(h_fast) * float(h_fast),
                 float(self.config.max_particle_coupling_accel),
                 self.model.particle_mass,
                 self.model.particle_inv_mass,
+                self._support_ke,
                 self._raw_particle_f,
                 self._eff_particle_f,
             ],
@@ -508,14 +575,12 @@ class SolverCoupledN:
                 if rewound_p:
                     self._rewind_particles(state_in, H_slow)
             self._relax_wrenches(H_slow=H_slow)
-            self._relax_particle_forces()
+            # The relaxed force acts on the fast substeps h = dt / M (implicit vertex blocks of that step)
+            self._relax_particle_forces(state_in, float(dt) / float(max(1, self.scheduler.current_M)))
         else:
-            MPMDomainAdapter.copy_skipped_particle_state(
-                self.model,
-                state_in,
-                state_out,
-                particle_start=self._fluid_particle_start,
-            )
+            # Carry every particle forward; the fast domains then overwrite their own (deformable) vertices, so the
+            # continuum state is advanced exactly once per window whatever the particle layout.
+            MPMDomainAdapter.copy_skipped_particle_state(self.model, state_in, state_out)
         return bool(run_now)
 
     def _step_fast_domains(
@@ -609,8 +674,8 @@ class SolverCoupledN:
                     )
                     wp.launch(
                         add_coupling_force_to_particle_f_kernel,
-                        dim=self._n_cloth,
-                        inputs=[self._eff_particle_f, self.model.particle_inv_mass, cur_in.particle_f],
+                        dim=self._n_cloth_ids,
+                        inputs=[self._cloth_ids, self._eff_particle_f, self.model.particle_inv_mass, cur_in.particle_f],
                         device=self.device,
                     )
 
@@ -672,23 +737,6 @@ class SolverCoupledN:
 
         _run_fast_body()
 
-    def _post_step_project_mpm(self, state_out: Any) -> None:
-        """Project active MPM fluid particles outside updated t+dt rigid and cloth surfaces.
-
-        Skipped for MPM solvers that push particles back inside their step (``Config.particle_wall_pushback``).
-        """
-        if not bool(self.config.project_mpm_outside):
-            return
-        for dom in self.slow_domains:
-            if dom.domain_kind != "mpm" or bool(getattr(dom.solver, "_particle_wall_pushback", False)):
-                continue
-            proj = getattr(dom.solver, "project_outside", None)
-            if not callable(proj):
-                continue
-            if self._n_cloth > 0 and hasattr(dom, "sync_deformable_colliders"):
-                dom.sync_deformable_colliders(state_out, sync_velocities=False)
-            proj(state_out, state_out, 0.0)
-
     def _update_hotspot_and_M(self, state_out: Any, H: float) -> None:
         import warp as wp
         from .coupled_n_kernels import eval_rigid_hotspot_ratio_kernel
@@ -726,9 +774,9 @@ class SolverCoupledN:
         """Advance all coupled domains by one step ``dt``."""
         H = float(dt)
         M = self.scheduler.current_M
-        slow_ran = self._step_slow_domains(state_in, state_out, control, contacts, H)
+        # Continuum walls (rigid and deformable) are handled inside the MPM step by the swept push-back; there is no
+        # post-step projection of the continuum
+        self._step_slow_domains(state_in, state_out, control, contacts, H)
         self._step_fast_domains(state_in, state_out, control, contacts, H, M)
-        if slow_ran:
-            self._post_step_project_mpm(state_out)
         self.telemetry.macro_steps += 1
         self._update_hotspot_and_M(state_out, H)

@@ -8,6 +8,7 @@ Kept free of GPU/Warp imports so scheduling logic is fast and trivial to unit-te
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 
@@ -51,9 +52,15 @@ class MultiRateConfig:
     # Tri-media particle slice isolation & deformable-MPM coupling parameters
     cloth_particle_count: int = 0
     fluid_particle_start: int = 0
+    # Explicit global indices of the deformable (cloth) vertices coupled to the slow continuum, in any layout
+    # (e.g. interleaved worlds ``w * particles_per_world + local``). ``None``: the prefix ``[0, cloth_particle_count)``.
+    deformable_particle_ids: Sequence[int] | None = None
     particle_coupling_omega: float = 0.50
+    # Continuum mass per coupled deformable vertex [kg] (vertex kinematic in the continuum solve). Positive: per-vertex
+    # relaxation m_N / (m_N + share) at the centre of the stable range, m_N = vertex mass + h^2 / 4 * normal Hessian
+    # of its active support contacts; zero: the scalar particle_coupling_omega
+    particle_fluid_share_kg: float = 0.0
     max_particle_coupling_accel: float = 0.0
-    project_mpm_outside: bool = False
     # Lagged-velocity rewind flags (disable on constrained/cloth-supported interfaces to avoid
     # phantom velocity amplification when m_fluid >> m_cloth or elastic/contact forces cancel F_eff)
     rewind_bodies: bool = True

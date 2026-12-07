@@ -25,6 +25,7 @@ __all__ = [
     "deformable_load_rotation",
     "instantiate_elastic_ogc",
     "instantiate_vbd",
+    "mesh_edge_diameter",
     "moving_obstacle_specs",
     "newton_template_recipe",
     "ogc_contact_recipe",
@@ -493,14 +494,53 @@ def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def mesh_edge_diameter(tris: Any) -> int:
+    """Hop diameter of the edge graph of a triangle mesh (longest shortest path between connected vertices).
+
+    All-source breadth-first search on boolean reachability rows (host, once per scene): row ``v`` holds the vertices
+    within ``k`` edges of ``v`` after ``k`` expansions; the diameter is the number of expansions until no row grows.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    t = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    if t.shape[0] == 0:
+        return 0
+    verts, local = np.unique(t, return_inverse=True)
+    local = local.reshape(-1, 3)
+    n = int(verts.shape[0])
+    edges = np.concatenate([local[:, [0, 1]], local[:, [1, 2]], local[:, [2, 0]]])
+    edges = np.unique(np.concatenate([edges, edges[:, ::-1]]), axis=0)
+    degree = np.bincount(edges[:, 0], minlength=n)
+    first = np.concatenate([[0], np.cumsum(degree)[:-1]])
+    slot = np.arange(edges.shape[0]) - first[edges[:, 0]]
+    neighbours = np.repeat(np.arange(n)[:, None], int(degree.max()), axis=1)  # padded with the vertex itself
+    neighbours[edges[:, 0], slot] = edges[:, 1]
+    reach = np.eye(n, dtype=bool)
+    hops = 0
+    while True:
+        grown = reach.copy()
+        for k in range(neighbours.shape[1]):
+            grown |= reach[neighbours[:, k]]
+        if np.array_equal(grown, reach):
+            return hops
+        reach = grown
+        hops += 1
+
+
 def vbd_recipe(md: Any, pref: Any) -> Dict[str, Any]:
-    """``SolverVBD`` iteration and particle self-contact configuration."""
+    """``SolverVBD`` iteration and particle self-contact configuration.
+
+    Self-contact keeps the thinnest sheet's thickness between layers (gap ``t_min``) and looks one sheet thickness
+    beyond it (margin ``t_min + t_max``), so two stacked sheets are detected before they touch at the authored
+    thicknesses. The default thickness applies only when no cloth is authored.
+    """
     max_iters = max(1, int(pref.max_iters))
     want_self_contact = any(bool(df.self_collision) for df in md.deformables)
     cloth_t_list = [float(df.thickness_m) for df in md.deformables if df.is_cloth_family]
     min_cloth_t = min(cloth_t_list) if cloth_t_list else LC.VBD_DEFAULT_CLOTH_THICKNESS_M
-    sc_gap = max(LC.VBD_SELF_CONTACT_GAP_MIN_M, min(LC.VBD_SELF_CONTACT_GAP_MAX_M, min_cloth_t))
-    sc_margin = max(LC.VBD_SELF_CONTACT_MARGIN_MIN_M, min(LC.VBD_SELF_CONTACT_MARGIN_MAX_M, LC.VBD_SELF_CONTACT_MARGIN_FACTOR * sc_gap))
+    max_cloth_t = max(cloth_t_list) if cloth_t_list else LC.VBD_DEFAULT_CLOTH_THICKNESS_M
+    sc_gap = min_cloth_t
+    sc_margin = min_cloth_t + max_cloth_t
     return {
         "iterations": max_iters,
         "particle_enable_self_contact": want_self_contact,

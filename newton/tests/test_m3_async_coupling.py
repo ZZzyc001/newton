@@ -247,11 +247,11 @@ class TestM3AsyncCoupling(unittest.TestCase):
             cloth_particle_count=n_cloth,
             fluid_particle_start=n_cloth,
             particle_coupling_omega=0.5,
-            project_mpm_outside=True,
         )
         self.assertEqual(cfg.cloth_particle_count, n_cloth)
         self.assertEqual(cfg.fluid_particle_start, n_cloth)
-        self.assertTrue(cfg.project_mpm_outside)
+        # v1.1 Step 3: the continuum is pushed back inside the MPM step; the post-step projection switch is gone
+        self.assertFalse(hasattr(cfg, "project_mpm_outside"))
 
 
 if __name__ == "__main__":

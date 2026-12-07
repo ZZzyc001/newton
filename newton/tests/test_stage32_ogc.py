@@ -756,8 +756,10 @@ RETIRED = (
 )
 STAGE32_KEEP = ("OGC_NEWTON_TEMPLATES", "OGC_SELF_BROADPHASE_DHAT_MULTIPLE", "OGC_SELF_CONTACT_ALL_PAIRS_MAX",
                 "DEFAULT_GRAVITY_M_S2")
+# Re-tagged to 3.4 by Stage 3.2; v1.1 Step 3 derived the gap / margin from the sheet thicknesses and kept the default
 RETAGGED = ("VBD_DEFAULT_CLOTH_THICKNESS_M", "VBD_SELF_CONTACT_GAP_MIN_M", "VBD_SELF_CONTACT_GAP_MAX_M",
             "VBD_SELF_CONTACT_MARGIN_MIN_M", "VBD_SELF_CONTACT_MARGIN_MAX_M", "VBD_SELF_CONTACT_MARGIN_FACTOR")
+RETAGGED_KEPT = ("VBD_DEFAULT_CLOTH_THICKNESS_M",)
 
 
 class TestRegistryAndGraphSafety(unittest.TestCase):
@@ -768,7 +770,11 @@ class TestRegistryAndGraphSafety(unittest.TestCase):
             self.assertNotIn(name, reg)
             self.assertFalse(hasattr(LC, name), name)
         for name in RETAGGED:
-            self.assertEqual(reg[name].retire_in, "3.4", name)
+            if name in RETAGGED_KEPT:
+                self.assertEqual(reg[name].retire_in, LC.NON_RETIRING, name)
+            else:
+                self.assertNotIn(name, reg)
+                self.assertFalse(hasattr(LC, name), name)
         self.assertEqual([n for n, e in reg.items() if e.retire_in == "3.2"], [])
         # Policy / physics constants stay as non-retiring entries whose justification carries the documented reason
         by_design = [n for n, e in reg.items() if e.justification.startswith(("policy:", "physics:"))]

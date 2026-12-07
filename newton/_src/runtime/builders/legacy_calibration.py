@@ -9,7 +9,7 @@ quantity or the non-retiring category:
 
 - ``"3.2"``: elastic / cloth discretization, OGC contact, Tier C coupling (fully retired by Stage 3.2);
 - ``"3.3"``: analytic seal finder and activation, MPM pressure budgets, volume recovery (fully retired by v1.1, see below);
-- ``"3.4"``: tri-media coupling, the legacy proxy route and the VBD self-contact sizing (v1.1 Step 3);
+- ``"3.4"``: Phase-3.4 tri-media / proxy-route conditioning (fully retired by v1.1 Step 3, see below);
 - ``"keep"`` (:data:``NON_RETIRING``): values that are not physical tuning (authoring defaults for omitted inputs,
   numeric guards, buffer-growth and launch-scheduling policy, MuJoCo fallback sizing) or that stay by design
   (documented algorithmic policy and conventional physical values); each carries a ``justification``, prefixed
@@ -29,8 +29,14 @@ grid cell from the particle spacing; native volume recovery keeps the solver's d
 coupling is derived from one world's physics (``coupled_builder.rigid_mpm_recipe``, ``multirate``: added-mass
 relaxation ``1 / (1 + Z)``, stride from the interface time scales, Stage 3.1 CFL sub-cycling, no acceleration clamp),
 which retired its nine ``"3.4"`` entries; the rigid gap of continuum scenes is bounded by half the smallest authored
-clearance (``engine.continuum_clearance_gap_m``). The remaining ``"3.4"`` entries (tri-media, proxy route, VBD
-self-contact sizing) are v1.1 Step 3. Grid sizing, capacity, sampling conventions and guards are non-retiring.
+clearance (``engine.continuum_clearance_gap_m``). v1.1 Step 3 derived the tri-media entries (B-invariant coupling
+recipe, pressure budget with the catching body's added-mass ratio, contact stiffness from the body's inertial Hessian, VBD
+iterations from the cloth graph diameter, liner margin = half the sheet thickness, VBD self-contact from the sheet
+thicknesses, suspended-container defaults from the one open-box source) and reclassified their guards / defaults /
+buffer capacity as non-retiring. Its A/B moved cloth + continuum scenes without a dynamic body from the
+``SolverCoupledProxy`` route to the ``SolverCoupledN`` coordinator with the derived (kinematic-liner) recipe, which
+retired the seven proxy-route entries: no ``"3.4"`` entry remains.
+Grid sizing, capacity, sampling conventions and guards are non-retiring.
 
 Builders reference these names (``LC.<NAME>``) instead of bare literals. Values keep the exact Python
 type of the original literal (``int`` vs ``float``) so solver constructor arguments stay identical.
@@ -153,15 +159,11 @@ MUJOCO_LIMIT_SOLIMP = _c("MUJOCO_LIMIT_SOLIMP", (0.94, 0.982, 0.001, 0.5, 2.0), 
 MUJOCO_ITERATION_OVERFLOW_BITS = _c("MUJOCO_ITERATION_OVERFLOW_BITS", (9, 10), "newton_adapter.py:5169", NON_RETIRING, "overflow bits meaning solver / line-search iteration exhaustion", _J_MUJOCO)
 
 # ---------------------------------------------------------------------------
-# Elastic / cloth / OGC / Tier C (retired in 3.2; VBD self-contact sizing re-tagged to 3.4)
+# Elastic / cloth / OGC / Tier C (retired in 3.2; the VBD self-contact gap / margin are derived by v1.1 Step 3:
+# gap = thinnest sheet, margin = thinnest + thickest sheet, elastic_builder.vbd_recipe)
 # ---------------------------------------------------------------------------
 
-VBD_DEFAULT_CLOTH_THICKNESS_M = _c("VBD_DEFAULT_CLOTH_THICKNESS_M", 0.001, "newton_adapter.py:1655", "3.4", "cloth thickness default for self-contact sizing")
-VBD_SELF_CONTACT_GAP_MIN_M = _c("VBD_SELF_CONTACT_GAP_MIN_M", 0.0005, "newton_adapter.py:1656", "3.4", "self-contact gap floor")
-VBD_SELF_CONTACT_GAP_MAX_M = _c("VBD_SELF_CONTACT_GAP_MAX_M", 0.003, "newton_adapter.py:1656", "3.4", "self-contact gap cap")
-VBD_SELF_CONTACT_MARGIN_MIN_M = _c("VBD_SELF_CONTACT_MARGIN_MIN_M", 0.001, "newton_adapter.py:1657", "3.4", "self-contact margin floor")
-VBD_SELF_CONTACT_MARGIN_MAX_M = _c("VBD_SELF_CONTACT_MARGIN_MAX_M", 0.004, "newton_adapter.py:1657", "3.4", "self-contact margin cap")
-VBD_SELF_CONTACT_MARGIN_FACTOR = _c("VBD_SELF_CONTACT_MARGIN_FACTOR", 2.0, "newton_adapter.py:1657", "3.4", "self-contact margin per gap")
+VBD_DEFAULT_CLOTH_THICKNESS_M = _c("VBD_DEFAULT_CLOTH_THICKNESS_M", 0.001, "newton_adapter.py:1655", NON_RETIRING, "cloth thickness default for self-contact sizing when no cloth is authored", _J_DEFAULT)
 
 # ---------------------------------------------------------------------------
 # Continuum grid sizing, capacity, conventions and guards (non-retiring; every "3.3" entry is retired by v1.1)
@@ -197,56 +199,16 @@ MPM_CELLS_PER_PARTICLE_BLOCK = _c("MPM_CELLS_PER_PARTICLE_BLOCK", 4, "newton_ada
 MPM_GRID_PADDING = _c("MPM_GRID_PADDING", 8, "newton_adapter.py:1781", NON_RETIRING, "grid padding before fixed/sparse caps", justification=_J_CAPACITY)
 
 # ---------------------------------------------------------------------------
-# Tri-media / legacy proxy route (retire 3.4, v1.1 Step 3; the rigid + MPM multi-rate entries are retired by v1.1)
+# Tri-media guards / defaults / capacity (non-retiring since v1.1 Step 3). v1.1 Step 3 derived every tri-media coupling,
+# pressure budget, contact stiffness, VBD iteration, collider margin and suspended-container constant (coupled_builder,
+# multirate, mpm_builder.pressure_iteration_budget / halo_grid_recipe, elastic_builder.mesh_edge_diameter) and retired
+# the proxy route of cloth + continuum scenes (they run the SolverCoupledN tri-media coordinator).
 # ---------------------------------------------------------------------------
 
-GRAVITY_EPS_M_S2 = _c("GRAVITY_EPS_M_S2", 1.0e-9, "willsim_adapter.py:665", "3.4", "gravity magnitude guard")
-DEFAULT_CLOTH_SIZE_M = _c("DEFAULT_CLOTH_SIZE_M", 0.2, "willsim_adapter.py:671", "3.4", "cloth/rod planar size default")
-SUSPENDED_LOAD_THICKNESS_FLOOR_M = _c("SUSPENDED_LOAD_THICKNESS_FLOOR_M", 1.0e-5, "willsim_adapter.py:674", "3.4", "cloth thickness floor in the suspended-load estimate")
-SUSPENDED_DEFAULT_INNER_SIZE_M = _c("SUSPENDED_DEFAULT_INNER_SIZE_M", (0.2, 0.2, 0.08), "willsim_adapter.py:691", "3.4", "suspended container inner size default")
-SUSPENDED_DEFAULT_WALL_THICKNESS_M = _c("SUSPENDED_DEFAULT_WALL_THICKNESS_M", 0.005, "willsim_adapter.py:692", "3.4", "suspended container wall thickness default")
-SUSPENDED_PLANE_CLEARANCE_M = _c("SUSPENDED_PLANE_CLEARANCE_M", 0.005, "willsim_adapter.py:723", "3.4", "equilibrium-bottom-to-plane clearance below which plane particle collision is cleared")
-TRIMEDIA_DEFAULT_CLOTH_MU = _c("TRIMEDIA_DEFAULT_CLOTH_MU", 0.45, "willsim_adapter.py:1768", "3.4", "cloth friction without deformables")
-DEFAULT_SUBSTEP_DT_S = _c("DEFAULT_SUBSTEP_DT_S", 1.0 / 240.0, "willsim_adapter.py:1820", "3.4", "substep when none is requested")
-TRIMEDIA_DT2_FLOOR = _c("TRIMEDIA_DT2_FLOOR", 1e-12, "willsim_adapter.py:1828", "3.4", "dt^2 floor")
-TRIMEDIA_SOFT_CONTACT_KE_MAX = _c("TRIMEDIA_SOFT_CONTACT_KE_MAX", 500.0, "willsim_adapter.py:1830", "3.4", "rigid-soft contact stiffness cap")
-TRIMEDIA_SOFT_CONTACT_KE_MIN = _c("TRIMEDIA_SOFT_CONTACT_KE_MIN", 50.0, "willsim_adapter.py:1830", "3.4", "rigid-soft contact stiffness floor")
-TRIMEDIA_SOFT_CONTACT_KE_GAIN = _c("TRIMEDIA_SOFT_CONTACT_KE_GAIN", 1.9, "willsim_adapter.py:1830", "3.4", "inertial stiffness gain")
-TRIMEDIA_CONTACT_RECORDS_MIN = _c("TRIMEDIA_CONTACT_RECORDS_MIN", 32.0, "willsim_adapter.py:1830", "3.4", "active surface contact record floor")
-TRIMEDIA_VBD_MIN_ITERATIONS = _c("TRIMEDIA_VBD_MIN_ITERATIONS", 32, "willsim_adapter.py:1837", "3.4", "VBD iterations floor for tri-media")
-TRIMEDIA_SOFT_CONTACT_BUFFER_MIN = _c("TRIMEDIA_SOFT_CONTACT_BUFFER_MIN", 4096, "willsim_adapter.py:1842", "3.4", "rigid-particle contact buffer floor")
-TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE = _c("TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE", 12, "willsim_adapter.py:1842", "3.4", "rigid-particle contact records per cloth particle")
-TRIMEDIA_MPM_MIN_ITERS_BATCH = _c("TRIMEDIA_MPM_MIN_ITERS_BATCH", 40, "willsim_adapter.py:1928", "3.4", "MPM iterations floor (batched)")
-TRIMEDIA_MPM_MIN_ITERS_SINGLE = _c("TRIMEDIA_MPM_MIN_ITERS_SINGLE", 48, "willsim_adapter.py:1928", "3.4", "MPM iterations floor (single world)")
-TRIMEDIA_MPM_MAX_ITERS_BATCH = _c("TRIMEDIA_MPM_MAX_ITERS_BATCH", 48, "willsim_adapter.py:1928", "3.4", "MPM iterations cap (batched)")
-TRIMEDIA_MPM_MAX_ITERS_SINGLE = _c("TRIMEDIA_MPM_MAX_ITERS_SINGLE", 56, "willsim_adapter.py:1928", "3.4", "MPM iterations cap (single world)")
-TRIMEDIA_MPM_TOLERANCE_SINGLE = _c("TRIMEDIA_MPM_TOLERANCE_SINGLE", 5.0e-4, "willsim_adapter.py:1929", "3.4", "MPM tolerance cap (single world)")
-TRIMEDIA_MPM_TOLERANCE_BATCH = _c("TRIMEDIA_MPM_TOLERANCE_BATCH", 1.0e-3, "willsim_adapter.py:1929", "3.4", "MPM tolerance cap (batched)")
-TRIMEDIA_CLOTH_COLLIDER_MARGIN_MIN_M = _c("TRIMEDIA_CLOTH_COLLIDER_MARGIN_MIN_M", 0.004, "willsim_adapter.py:1972", "3.4", "cloth collider margin floor")
-TRIMEDIA_CLOTH_COLLIDER_MARGIN_VOXELS = _c("TRIMEDIA_CLOTH_COLLIDER_MARGIN_VOXELS", 0.30, "willsim_adapter.py:1972", "3.4", "cloth collider margin per voxel")
-TRIMEDIA_MASS_FLOOR_KG = _c("TRIMEDIA_MASS_FLOOR_KG", 1.0e-6, "willsim_adapter.py:2065", "3.4", "cloth mass floor in the added-mass ratio")
-TRIMEDIA_MPM_STRIDE_LARGE_BATCH = _c("TRIMEDIA_MPM_STRIDE_LARGE_BATCH", 4, "willsim_adapter.py:2069", "3.4", "MPM stride for B >= 64 (batch stride rule)")
-TRIMEDIA_MPM_STRIDE_BATCH = _c("TRIMEDIA_MPM_STRIDE_BATCH", 2, "willsim_adapter.py:2069", "3.4", "MPM stride for 1 < B < 64 (batch stride rule; B == 1 -> 1)")
-TRIMEDIA_LARGE_BATCH_WORLDS = _c("TRIMEDIA_LARGE_BATCH_WORLDS", 64, "willsim_adapter.py:2069", "3.4", "world count of the large-batch stride")
-TRIMEDIA_OMEGA_MAX_SINGLE = _c("TRIMEDIA_OMEGA_MAX_SINGLE", 0.25, "willsim_adapter.py:2071", "3.4", "particle coupling relaxation cap (single world)")
-TRIMEDIA_OMEGA_MIN_SINGLE = _c("TRIMEDIA_OMEGA_MIN_SINGLE", 0.04, "willsim_adapter.py:2071", "3.4", "particle coupling relaxation floor (single world)")
-TRIMEDIA_OMEGA_GAIN_SINGLE = _c("TRIMEDIA_OMEGA_GAIN_SINGLE", 0.55, "willsim_adapter.py:2071", "3.4", "particle coupling relaxation gain (single world)")
-TRIMEDIA_OMEGA_MAX_BATCH = _c("TRIMEDIA_OMEGA_MAX_BATCH", 0.30, "willsim_adapter.py:2073", "3.4", "particle coupling relaxation cap (batched)")
-TRIMEDIA_OMEGA_MIN_BATCH = _c("TRIMEDIA_OMEGA_MIN_BATCH", 0.06, "willsim_adapter.py:2073", "3.4", "particle coupling relaxation floor (batched)")
-TRIMEDIA_OMEGA_GAIN_BATCH = _c("TRIMEDIA_OMEGA_GAIN_BATCH", 0.85, "willsim_adapter.py:2073", "3.4", "particle coupling relaxation gain (batched)")
-TRIMEDIA_MAX_SUBSTEPS = _c("TRIMEDIA_MAX_SUBSTEPS", 2, "willsim_adapter.py:2081", "3.4", "multi-rate substep cap for tri-media")
-TRIMEDIA_ADDED_MASS_OMEGA = _c("TRIMEDIA_ADDED_MASS_OMEGA", 0.50, "willsim_adapter.py:2083", "3.4", "added-mass relaxation for tri-media")
-TRIMEDIA_MAX_COUPLING_ACCEL = _c("TRIMEDIA_MAX_COUPLING_ACCEL", 0.0, "willsim_adapter.py:2084", "3.4", "coupling acceleration clamp for tri-media (0 = unclamped)")
-TRIMEDIA_EXTRAP_BETA = _c("TRIMEDIA_EXTRAP_BETA", 0.0, "willsim_adapter.py:2092", "3.4", "multi-rate extrapolation for tri-media")
-TRIMEDIA_ANDERSON_WINDOW = _c("TRIMEDIA_ANDERSON_WINDOW", 0, "willsim_adapter.py:2094", "3.4", "Anderson window for tri-media")
-TRIMEDIA_MAX_PARTICLE_COUPLING_ACCEL = _c("TRIMEDIA_MAX_PARTICLE_COUPLING_ACCEL", 0.0, "willsim_adapter.py:2098", "3.4", "particle coupling acceleration clamp (0 = unclamped)")
-CLOTH_MPM_PROXY_ROUTE = _c("CLOTH_MPM_PROXY_ROUTE", True, "newton_adapter.py:4267", "3.4", "cloth + continuum without dynamic rigid bodies keeps the SolverCoupledProxy route")
-PROXY_MAX_ITERATIONS = _c("PROXY_MAX_ITERATIONS", 4, "newton_adapter.py:1806", "3.4", "proxy coupling iterations cap")
-PROXY_BUDGET_ITERS_PER_ITERATION = _c("PROXY_BUDGET_ITERS_PER_ITERATION", 5, "newton_adapter.py:1806", "3.4", "budget iterations per proxy iteration")
-PROXY_CLOTH_MASS_SCALE = _c("PROXY_CLOTH_MASS_SCALE", 0.5, "newton_adapter.py:1807", "3.4", "proxy cloth mass scale")
-PROXY_CLOTH_COLLIDER_MARGIN_M = _c("PROXY_CLOTH_COLLIDER_MARGIN_M", 0.001, "newton_adapter.py:4325", "3.4", "proxy cloth collider margin")
-PROXY_CLOTH_COLLIDER_FRICTION = _c("PROXY_CLOTH_COLLIDER_FRICTION", 0.5, "newton_adapter.py:4326", "3.4", "proxy cloth collider friction")
-PROXY_STATIC_COLLIDER_FRICTION = _c("PROXY_STATIC_COLLIDER_FRICTION", 0.0, "newton_adapter.py:4326", "3.4", "proxy static collider friction")
+GRAVITY_EPS_M_S2 = _c("GRAVITY_EPS_M_S2", 1.0e-9, "willsim_adapter.py:665", NON_RETIRING, "gravity magnitude guard", _J_GUARD)
+DEFAULT_CLOTH_SIZE_M = _c("DEFAULT_CLOTH_SIZE_M", 0.2, "willsim_adapter.py:671", NON_RETIRING, "cloth/rod planar size default", _J_DEFAULT)
+TRIMEDIA_SOFT_CONTACT_BUFFER_MIN = _c("TRIMEDIA_SOFT_CONTACT_BUFFER_MIN", 4096, "willsim_adapter.py:1842", NON_RETIRING, "rigid-particle contact buffer floor", "contact-record capacity of the VBD rigid-soft contact buffer (solutions unchanged while not exceeded)")
+TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE = _c("TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE", 12, "willsim_adapter.py:1842", NON_RETIRING, "rigid-particle contact records per cloth particle", "contact-record capacity of the VBD rigid-soft contact buffer (solutions unchanged while not exceeded)")
 
 # ---------------------------------------------------------------------------
 # Algorithmic policy and physical conventions (non-retiring, Stage 3.2; justification prefixed policy: / physics:)

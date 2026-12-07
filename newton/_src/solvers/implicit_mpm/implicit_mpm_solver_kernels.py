@@ -1257,7 +1257,13 @@ def allocate_by_voxels(
     max_leaf_node_count: int = -1,
     max_lower_node_count: int = -1,
     max_upper_node_count: int = -1,
+    active_point_mask=None,
 ):
+    """Index volume with the voxels of ``particle_q`` dilated by ``padding_voxels`` (non-rebuildable: exact topology).
+
+    ``active_point_mask`` (non-rebuildable only): points with a zero entry activate no voxel. ``point_mask`` keeps
+    its rebuildable-only meaning.
+    """
     if rebuildable:
         # Persistent capacity-sized volume refreshed in place each step so the sparse
         # grid build is CUDA-graph-capturable. Padding is unsupported here.
@@ -1283,10 +1289,17 @@ def allocate_by_voxels(
             **kwargs,
         )
 
-    volume = wp.Volume.allocate_by_voxels(
-        voxel_points=particle_q.flatten(),
-        voxel_size=voxel_size,
-    )
+    if active_point_mask is not None:
+        volume = wp.Volume.allocate_by_voxels(
+            voxel_points=particle_q.flatten(),
+            voxel_size=voxel_size,
+            point_mask=active_point_mask,
+        )
+    else:
+        volume = wp.Volume.allocate_by_voxels(
+            voxel_points=particle_q.flatten(),
+            voxel_size=voxel_size,
+        )
 
     for _pad_i in range(padding_voxels):
         voxels = wp.empty((volume.get_voxel_count(),), dtype=wp.vec3i)
@@ -1303,11 +1316,15 @@ def allocate_by_voxels(
     return volume
 
 
-def voxel_coordinates(particle_q: wp.array[wp.vec3], voxel_size: float, padding_voxels: int = 0) -> wp.array[wp.vec3i]:
+def voxel_coordinates(
+    particle_q: wp.array[wp.vec3], voxel_size: float, padding_voxels: int = 0, active_point_mask=None
+) -> wp.array[wp.vec3i]:
     if particle_q.shape[0] == 0:
         return wp.empty(0, dtype=wp.vec3i, device=particle_q.device)
 
-    volume = allocate_by_voxels(particle_q, voxel_size, padding_voxels=padding_voxels)
+    volume = allocate_by_voxels(
+        particle_q, voxel_size, padding_voxels=padding_voxels, active_point_mask=active_point_mask
+    )
     voxels = wp.empty(volume.get_voxel_count(), dtype=wp.vec3i, device=particle_q.device)
     volume.get_voxels(voxels)
     return voxels

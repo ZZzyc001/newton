@@ -185,38 +185,57 @@ class MPMDomainAdapter:
         H: float,
         raw_particle_f: Any,
     ) -> None:
-        """Harvest MPM deformable-mesh collider impulses into cloth/elastic nodal forces via barycentric scatter."""
+        """Mean nodal forces of the MPM step on the deformable collider vertices (cloth / elastic), each term once.
+
+        Two disjoint exchanges of the slow window: (1) the grid contact impulses of the deformable collider meshes,
+        scattered barycentrically onto the face vertices; (2) the swept wall push-back of the particles (the approach
+        velocity left after G2P), booked per vertex by the solver (``collect_wall_impulses``). Pinned vertices
+        (zero inverse mass) take neither: their support carries the load.
+        """
         import warp as wp
-        from .coupled_n_kernels import harvest_mpm_deformable_forces_zerocopy_kernel
+        from .coupled_n_kernels import (
+            harvest_mpm_deformable_forces_zerocopy_kernel,
+            harvest_mpm_vertex_wall_impulses_kernel,
+        )
 
         raw_particle_f.zero_()
         if H <= 0.0 or raw_particle_f.shape[0] <= 0:
             return
+        inv_H = 1.0 / float(H)
         mpm_model = getattr(self.solver, "_mpm_model", None)
         collider = getattr(mpm_model, "collider", None) if mpm_model is not None else None
-        if collider is None or not getattr(mpm_model, "deformable_collider_vertex_ranges", None):
-            return
-        impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
-        if collider_ids is None or collider_ids.shape[0] <= 0:
-            return
-        wp.launch(
-            harvest_mpm_deformable_forces_zerocopy_kernel,
-            dim=collider_ids.shape[0],
-            inputs=[
-                1.0 / float(H),
-                collider_ids,
-                impulses,
-                positions,
-                collider.collider_mesh,
-                collider.collider_particle_offsets,
-                collider.collider_particle_ids,
-                collider.collider_max_thickness,
-                float(collider.query_max_dist),
-                model.particle_inv_mass,
-                raw_particle_f,
-            ],
-            device=model.device,
-        )
+        if collider is not None and getattr(mpm_model, "deformable_collider_vertex_ranges", None):
+            impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
+            if collider_ids is not None and collider_ids.shape[0] > 0:
+                wp.launch(
+                    harvest_mpm_deformable_forces_zerocopy_kernel,
+                    dim=collider_ids.shape[0],
+                    inputs=[
+                        inv_H,
+                        collider_ids,
+                        impulses,
+                        positions,
+                        collider.collider_mesh,
+                        collider.collider_particle_offsets,
+                        collider.collider_particle_ids,
+                        collider.collider_max_thickness,
+                        float(collider.query_max_dist),
+                        model.particle_inv_mass,
+                        raw_particle_f,
+                    ],
+                    device=model.device,
+                )
+        # Swept wall push-back on deformable faces: booked once per correction by the solver on the face vertices
+        collect = getattr(self.solver, "collect_wall_impulses", None)
+        if callable(collect):
+            _body_wall_impulse, particle_wall_impulse = collect()
+            if particle_wall_impulse is not None and particle_wall_impulse.shape[0] > 0:
+                wp.launch(
+                    harvest_mpm_vertex_wall_impulses_kernel,
+                    dim=min(int(particle_wall_impulse.shape[0]), int(raw_particle_f.shape[0])),
+                    inputs=[inv_H, particle_wall_impulse, model.particle_inv_mass, raw_particle_f],
+                    device=model.device,
+                )
 
     @staticmethod
     def copy_skipped_particle_state(
@@ -355,6 +374,20 @@ class BatchedElasticDomainAdapter:
 
     def enrich_state(self, state: Any) -> None:
         del state
+
+    def support_contact_source(self) -> tuple | None:
+        """Rigid-soft contacts of the last VBD step in the packed cloth-only numbering (see
+        ``SolverCoupledN._support_contact_sources``): packed ids ``w * n_c + lc`` map to ``w * particles_per_world + lc``."""
+        if self._vbd_contacts is None:
+            return None
+        return (
+            self._vbd_contacts,
+            self.vbd_model,
+            self._vs_out.particle_q,
+            self._vs_out.body_q,
+            max(1, self._n_cloth_per_world),
+            self._particles_per_world,
+        )
 
     def step_domain(self, state_in: Any, state_out: Any, control: Any, contacts: Any, dt: float) -> None:
         import warp as wp

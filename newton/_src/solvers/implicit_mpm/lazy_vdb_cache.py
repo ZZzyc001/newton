@@ -90,6 +90,50 @@ def check_particles_in_volume_kernel(
 
 
 @wp.kernel
+def mark_padded_voxels_kernel(
+    vol_id: wp.uint64,
+    points: wp.array[wp.vec3],
+    point_mask: wp.array[wp.int32],
+    padding: int,
+    covered: wp.array[wp.int32],
+    dirty: wp.array[wp.int32],
+):
+    """Mark the voxels a fresh ``allocate_by_voxels(points, padding)`` would activate; ``dirty[0] = 1`` if one is
+    missing.
+
+    The voxel of a world point is the builder's own ``round(applyInverseMapF(p))`` (NanoVDB ``Vec3::round``:
+    ``floor(x + 0.5)`` per axis, on the float index coordinates that ``volume_world_to_index`` returns), dilated by
+    ``padding`` voxels per axis like the padding rounds of the allocation. Points with a zero ``point_mask`` entry (when
+    given) activate nothing, as in the masked allocation; other non-finite points force a rebuild.
+    """
+    tid, o = wp.tid()
+    if point_mask:
+        if point_mask[tid] == 0:
+            return
+    p = points[tid]
+    if not wp.isfinite(p[0]) or not wp.isfinite(p[1]) or not wp.isfinite(p[2]):
+        dirty[0] = 1
+        return
+    x = wp.volume_world_to_index(vol_id, p)
+    w = 2 * padding + 1
+    i = int(wp.floor(x[0] + 0.5)) + o // (w * w) - padding
+    j = int(wp.floor(x[1] + 0.5)) + (o // w) % w - padding
+    k = int(wp.floor(x[2] + 0.5)) + o % w - padding
+    idx = wp.volume_lookup_index(vol_id, i, j, k)
+    if idx < 0:
+        dirty[0] = 1
+    else:
+        covered[idx] = 1
+
+
+@wp.kernel
+def find_uncovered_voxel_kernel(covered: wp.array[wp.int32], dirty: wp.array[wp.int32]):
+    """``dirty[0] = 1`` if an active voxel of the cached volume is no longer activated by any point."""
+    if covered[wp.tid()] == 0:
+        dirty[0] = 1
+
+
+@wp.kernel
 def build_bounded_particle_mask_kernel(
     positions: wp.array[wp.vec3],
     flags: wp.array[wp.int32],
@@ -120,6 +164,11 @@ class LazyVDBCache:
     and their Q1 stencils still reside inside the previous step's padded NanoVDB volume. On a
     cache hit, ``SolverImplicitMPM`` skips ``allocate_by_voxels``, function-space partition
     rebuilds, and strain-node coloring.
+
+    With ``exact=True`` (and the superset reuse off) the previous volume is reused only when the current points
+    activate exactly its voxel set (same rounding and padding as ``allocate_by_voxels``, every voxel covered and
+    no voxel missing), i.e. when a rebuild would produce the same grid: results are those of rebuilding every step,
+    and the check costs one device-to-host readback instead of the allocation and partition rebuilds.
     """
 
     def __init__(
@@ -129,6 +178,7 @@ class LazyVDBCache:
         halo: int = 2,
         domain_max_coord: float = 0.0,
         max_cfl_safe_skip: int = 16,
+        exact: bool = False,
     ) -> None:
         env_enabled = os.environ.get("NEWTON_MPM_LAZY_VDB")
         if env_enabled is not None and env_enabled != "":
@@ -141,6 +191,7 @@ class LazyVDBCache:
             domain_max_coord = float(env_max)
 
         self.enabled: bool = bool(enabled)
+        self.exact: bool = bool(exact) and not self.enabled
         self.halo: int = max(1, int(halo))
         self.domain_max_coord: float = float(domain_max_coord)
         self.max_cfl_safe_skip: int = max(0, int(max_cfl_safe_skip))
@@ -156,6 +207,9 @@ class LazyVDBCache:
         self._max_v2_dev: wp.array | None = None
         self._max_v2_host: wp.array | None = None
         self._volume: Any = None
+        self._padding: int = 0
+        self._voxel_count: int = 0
+        self._covered: wp.array | None = None
         self._color_indices: wp.array | None = None
         self._color_offsets: wp.array | None = None
 
@@ -169,8 +223,14 @@ class LazyVDBCache:
             return max(base_padding, self.halo)
         return base_padding
 
-    def record_volume(self, volume: Any) -> None:
+    def record_volume(self, volume: Any, padding_voxels: int = 0) -> None:
         self._volume = volume
+        if self.exact:
+            # The allocation has just synchronized: its voxel count is available without an extra stall
+            self._padding = max(0, int(padding_voxels))
+            self._voxel_count = int(volume.get_voxel_count())
+            if self._covered is None or self._covered.shape[0] < self._voxel_count:
+                self._covered = wp.empty(max(1, self._voxel_count), dtype=wp.int32, device=volume.device)
 
     def invalidate(self) -> None:
         self.hit = False
@@ -188,6 +248,7 @@ class LazyVDBCache:
         velocities: wp.array | None = None,
         dt: float = 0.0,
         voxel_size: float = 0.0,
+        point_mask: wp.array | None = None,
     ) -> bool:
         """Return True if ``cached_grid`` still covers all active in-domain particles.
 
@@ -197,16 +258,19 @@ class LazyVDBCache:
         """
         self.hit = False
         if (
-            not self.enabled
+            not (self.enabled or self.exact)
             or not eligible
             or cached_grid is None
             or self._volume is None
             or positions.device.is_capturing
         ):
-            if self.enabled:
+            if self.enabled or self.exact:
                 self.misses += 1
                 self.invalidate()
             return False
+
+        if self.exact:
+            return self._try_reuse_exact(positions, point_mask)
 
         # Zero-sync fast path: still inside CFL-certified conservative halo window
         if self._safe_skip_remaining > 0:
@@ -270,6 +334,36 @@ class LazyVDBCache:
         self.invalidate()
         return False
 
+    def _try_reuse_exact(self, positions: wp.array, point_mask: wp.array | None = None) -> bool:
+        """Reuse the cached volume iff the points activate exactly its voxels (see the class docstring)."""
+        if self._dirty_dev is None:
+            self._dirty_dev = wp.zeros(1, dtype=wp.int32, device=positions.device)
+            self._dirty_host = wp.zeros(1, dtype=wp.int32, device="cpu", pinned=positions.device.is_cuda)
+        covered = self._covered[: self._voxel_count]
+        covered.zero_()
+        self._dirty_dev.zero_()
+        points = positions.flatten() if positions.ndim > 1 else positions
+        stencil = (2 * self._padding + 1) ** 3
+        if points.shape[0] > 0:
+            wp.launch(
+                mark_padded_voxels_kernel,
+                dim=(points.shape[0], stencil),
+                inputs=[self._volume.id, points, point_mask, self._padding, covered, self._dirty_dev],
+                device=positions.device,
+            )
+        if self._voxel_count > 0:
+            wp.launch(find_uncovered_voxel_kernel, dim=self._voxel_count, inputs=[covered, self._dirty_dev],
+                      device=positions.device)
+        wp.copy(self._dirty_host, self._dirty_dev)
+        wp.synchronize_stream()
+        if int(self._dirty_host.numpy()[0]) == 0:
+            self.hit = True
+            self.hits += 1
+            return True
+        self.misses += 1
+        self.invalidate()
+        return False
+
     def build_domain_mask(
         self,
         positions: wp.array,
@@ -305,6 +399,6 @@ class LazyVDBCache:
         return False
 
     def store_coloring(self, color_indices: wp.array, color_offsets: wp.array, *, eligible: bool) -> None:
-        if self.enabled and eligible:
+        if (self.enabled or self.exact) and eligible:
             self._color_indices = wp.clone(color_indices)
             self._color_offsets = wp.clone(color_offsets)

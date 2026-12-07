@@ -126,7 +126,7 @@ class TestV11Runtime(unittest.TestCase):
         mixed = dataclasses.replace(md, fluids=list(md.fluids) + list(sand.fluids))
         rec_m = mpm.continuum_boundary_recipe(mixed, mpm.mpm_recipe(mixed, pref, 0.05))
         self.assertEqual((rec_m["density_projection"], rec_m["volume_recovery_time"]), ("idp", 0.05))
-        # The tri-media / proxy routes keep their recipe (no v1.1 fields unless the boundary recipe is applied)
+        # The base recipe carries no v1.1 field (every continuum route applies the boundary recipe on top)
         self.assertFalse(set(mpm.V11_CONFIG_FIELDS) & set(mpm.mpm_recipe(md, pref, 0.05)))
 
     # -- rigid + MPM coupling -----------------------------------------------------------------
@@ -281,7 +281,8 @@ class TestV11Runtime(unittest.TestCase):
         self.assertNotIn("_analytic_seal", da)
         self.assertNotIn("inject_analytic_seal", kernels)
         self.assertNotIn("body_qd_override", coord)
-        self.assertIn("_particle_wall_pushback", coord)
+        # v1.1 Step 3: no post-step projection of the continuum in the coordinator (push-back inside the MPM step)
+        self.assertNotIn("project_outside", coord)
         # The wall-impulse kernel sits next to the collider-impulse harvest, guarded by inv_mass > 0 and finiteness
         tree = ast.parse(kernels)
         names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]

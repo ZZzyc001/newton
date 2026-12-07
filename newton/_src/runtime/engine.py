@@ -269,9 +269,9 @@ class WillSimEngine:
         if b == "coupled_trimedia":
             return coupled_builder.instantiate_coupled_trimedia(self)
         if b == "coupled_cloth_mpm":
-            if not LC.CLOTH_MPM_PROXY_ROUTE:
-                raise NotImplementedError("cloth + continuum coupling without the legacy proxy route")
-            return coupled_builder.instantiate_coupled_cloth_mpm(self)
+            # Cloth + continuum without a dynamic body: the tri-media coordinator (no wrench buffers, no rigid-soft
+            # stiffness, cloth prefix view, kinematic liner), adopted by the v1.1 Step 3 A/B over the proxy route
+            return coupled_builder.instantiate_coupled_trimedia(self)
         raise ValueError(f"unknown engine backend {b!r}")
 
     def _ensure_states(self) -> None:
@@ -310,7 +310,7 @@ class WillSimEngine:
                         self.prev_body_q_np = self.state_0.body_q.numpy().copy()
                 except Exception:
                     pass
-        elif self.backend in ("coupled_rigid_mpm", "coupled_trimedia"):
+        elif self.backend in ("coupled_rigid_mpm", "coupled_trimedia") or self._coupled_n_continuum():
             if hasattr(self.solver, "enrich_state"):
                 self.solver.enrich_state(self.state_0)
                 self.solver.enrich_state(self.state_1)
@@ -400,6 +400,10 @@ class WillSimEngine:
             return {}
         return {f"{k}_ms": round(v, 4) for k, v in self._stage_ms.items()}
 
+    def _coupled_n_continuum(self) -> bool:
+        """Cloth + continuum scene running the SolverCoupledN tri-media coordinator."""
+        return self.backend == "coupled_cloth_mpm" and getattr(self.solver, "mpm_solver", None) is not None
+
     def readback_view(self) -> Any:
         """Read-only handles for measurement code (primary solver, contacts, MPM solver, model)."""
         from types import SimpleNamespace  # noqa: PLC0415
@@ -407,11 +411,9 @@ class WillSimEngine:
         mpm = None
         if self.backend == "implicit_mpm":
             mpm = self.solver
-        elif self.backend == "coupled_cloth_mpm" and callable(getattr(self.solver, "solver", None)):
-            try:
-                mpm = self.solver.solver("mpm")
-            except Exception:
-                mpm = None
+        elif getattr(self.solver, "mpm_solver", None) is not None:
+            # SolverCoupledN routes (rigid + MPM, tri-media, cloth + MPM)
+            mpm = self.solver.mpm_solver
         return SimpleNamespace(
             solver=self.solver,
             mpm_solver=mpm,
@@ -772,9 +774,6 @@ class WillSimEngine:
             self.sim_time += dt
             if md.kinematic_bodies and hooks.host_kinematics is not None:
                 hooks.host_kinematics(self.sim_time)
-            if self.backend == "coupled_cloth_mpm":
-                # Proxy route only: the other continuum routes push particles back inside the MPM step
-                mpm_builder.project_outside(self, dt)
             if hooks.host_post is not None:
                 hooks.host_post(self.sim_time)
             # Poll per substep only for short chunks (no adapter-injected syncs in pure timing)
@@ -1098,10 +1097,6 @@ class WillSimEngine:
                     self.solver.step(self.state_0, self.state_1, self.control, self.contacts, dt)
                     if dev and hooks.device_post is not None:
                         hooks.device_post()
-                    if coupled_probe:
-                        self._swap()
-                        mpm_builder.project_outside(self, dt)
-                        self._swap()
                     self.state_1.clear_forces()
                     if dev:
                         hooks.device_forcing(self.state_1, dt)
@@ -1110,8 +1105,6 @@ class WillSimEngine:
                     self.solver.step(self.state_1, self.state_0, self.control, self.contacts, dt)
                     if dev and hooks.device_post is not None:
                         hooks.device_post()
-                    if coupled_probe:
-                        mpm_builder.project_outside(self, dt)
             return capture.graph, graph_substeps
         except Exception as exc:
             self.extra["cuda_graph_capture_error"] = str(exc)[:180]

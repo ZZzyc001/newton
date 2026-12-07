@@ -11,7 +11,6 @@ dependency on scene names or benchmark identifiers.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import math
 from typing import Any
 
 import numpy as np

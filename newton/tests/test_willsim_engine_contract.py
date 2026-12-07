@@ -268,8 +268,11 @@ class TestWillSimEngineContract(unittest.TestCase):
         LC = self.LC
         reg = LC.registry()
         # 275 constants ported; Stages 3.1 (46) and 3.2 (55) retired theirs, 3.2 added 4 non-retiring policy entries;
-        # v1.1 retired the 37 "3.3" entries, the 9 rigid + MPM "3.4" ones and 2 non-retiring seal-clearance conventions
-        self.assertEqual(len(reg), 131)
+        # v1.1 retired the 37 "3.3" entries, the 9 rigid + MPM "3.4" ones and 2 non-retiring seal-clearance conventions;
+        # v1.1 Step 3 derived 41 tri-media / VBD self-contact "3.4" entries and reclassified 5 as non-retiring (guards,
+        # authoring defaults, contact-record capacity); its A/B retired the 7 proxy-route entries (cloth + continuum
+        # scenes without a dynamic body run the SolverCoupledN coordinator)
+        self.assertEqual(len(reg), 83)
         origin_re = re.compile(r"^(willsim|newton)_adapter\.py:\d+ @cef0c17c$")
         permanent_origin_re = re.compile(r"^[a-z_]+\.py:\d+ @cef0c17c$")
         for name, entry in reg.items():
@@ -285,12 +288,7 @@ class TestWillSimEngineContract(unittest.TestCase):
                 self.assertIn(entry.retire_in, LC.RETIRE_STAGES)
         # Stages 3.1 and 3.2 retired every rigid / elastic / OGC / Tier C calibration constant
         self.assertEqual([n for n, e in reg.items() if e.retire_in in ("3.1", "3.2")], [])
-        expected = {
-            "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
-            "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_NEWTON_TEMPLATES": (2, 4, 6),
-            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0,
-            "CLOTH_MPM_PROXY_ROUTE": True,
-        }
+        expected = {"OGC_NEWTON_TEMPLATES": (2, 4, 6), "TRIMEDIA_SOFT_CONTACT_BUFFER_MIN": 4096}
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
             self.assertIs(type(getattr(LC, name)), type(val), name)
@@ -306,7 +304,22 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertNotIn(retired, reg)
         for permanent in ("MPM_VOXEL_MAX_M", "MPM_PARTICLES_PER_CELL", "MPM_GRID_PADDING", "QUAT_NORM_EPS"):
             self.assertEqual(reg[permanent].retire_in, LC.NON_RETIRING, permanent)
-        self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
+        # v1.1 Step 3 retired every "3.4" entry; the proxy route's seven went with its A/B
+        self.assertEqual([n for n, e in reg.items() if e.retire_in == "3.4"], [])
+        proxy = {"CLOTH_MPM_PROXY_ROUTE", "PROXY_MAX_ITERATIONS", "PROXY_BUDGET_ITERS_PER_ITERATION", "PROXY_CLOTH_MASS_SCALE",
+                 "PROXY_CLOTH_COLLIDER_MARGIN_M", "PROXY_CLOTH_COLLIDER_FRICTION", "PROXY_STATIC_COLLIDER_FRICTION"}
+        for name in proxy:
+            self.assertFalse(hasattr(LC, name), name)
+            self.assertNotIn(name, reg)
+        # Only non-retiring entries remain: every Phase-3 calibration target is retired
+        self.assertEqual([n for n, e in reg.items() if e.retire_in != LC.NON_RETIRING], [])
+        for keep in ("GRAVITY_EPS_M_S2", "DEFAULT_CLOTH_SIZE_M", "VBD_DEFAULT_CLOTH_THICKNESS_M",
+                     "TRIMEDIA_SOFT_CONTACT_BUFFER_MIN", "TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE"):
+            self.assertEqual(reg[keep].retire_in, LC.NON_RETIRING, keep)
+        for retired in ("TRIMEDIA_MPM_STRIDE_LARGE_BATCH", "TRIMEDIA_VBD_MIN_ITERATIONS", "TRIMEDIA_ANDERSON_WINDOW",
+                        "VBD_SELF_CONTACT_MARGIN_FACTOR", "SUSPENDED_PLANE_CLEARANCE_M", "DEFAULT_SUBSTEP_DT_S"):
+            self.assertFalse(hasattr(LC, retired), retired)
+            self.assertNotIn(retired, reg)
         # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
         self.assertNotIn("3.1", LC.CATEGORIES)
         for retired in ("LEGACY_PADDING_BODY_MASKING", "STEEL_BASE_ITERATIONS", "STEEL_DENSE_PILE_ITERATIONS",
@@ -314,10 +327,6 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertFalse(hasattr(LC, retired), retired)
             self.assertNotIn(retired, reg)
         self.assertEqual(reg["MUJOCO_NCONMAX_CEIL"].retire_in, LC.NON_RETIRING)
-        # Legacy targets that remain belong to the tri-media / proxy coupling stage (3.4, v1.1 Step 3) only
-        for name in expected:
-            if name != "OGC_NEWTON_TEMPLATES":
-                self.assertEqual(reg[name].retire_in, "3.4", name)
         # Stage 3.2 retired every elastic / OGC / Tier C calibration constant (derived in ogc_physics now)
         for retired in ("OGC_HORIZONTAL_PLANE_MIN_NZ", "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8", "OGC_NEWTON_ITERS_CONTACT",
                         "OGC_PCG_ITERS_SMALL", "OGC_SAFETY_GAMMA", "TIER_C_COUPLED_ITERS", "TIER_C_BARRIER_FORCE_N",
@@ -401,10 +410,21 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertEqual((mj_ov["nconmax"], mj_ov["njmax"]), (500, 2000))
 
         coupled = m["coupled_builder"]
-        for nworld, stride in ((1, 1), (32, 2), (64, 4), (512, 4)):
-            rec = coupled.trimedia_coupling_recipe(self._md(num_worlds=nworld), cloth_am_ratio=3.0)
-            self.assertEqual(rec["mpm_stride"], stride)
-        self.assertAlmostEqual(coupled.trimedia_coupling_recipe(self._md(), cloth_am_ratio=3.0)["particle_coupling_omega"], 0.1375)
+        # Tri-media: spring-hung basin carrying a liner and a 0.5 kg puddle; the recipe never sees the world count
+        basin = _prim(rt, "open_box", (0, 0, 0.1), {"inner_size_m": [0.3, 0.3, 0.1], "wall_thickness_m": 0.005},
+                      static=False, body=0, mass=0.4)
+        tri = self._md(primitives=[self._plane(), basin], joints=[_spring(rt, 1, 0, k=200.0)],
+                       deformables=[_cloth(rt, size=(0.3, 0.3), pos=(0.0, 0.0, 0.11))],
+                       fluids=[_liquid(rt, (-0.1, -0.1, 0.11), (0.1, 0.1, 0.1225))])
+        planned = rt.plan_scene(tri)
+        dx = m["mpm_builder"].voxel_size_m(tri, pref)
+        recipes = [coupled.trimedia_coupling_recipe(dataclasses.replace(tri, num_worlds=nw), planned.descriptor, planned.plan,
+                                                    pref, dx)["coupling"] for nw in (1, 64, 512)]
+        self.assertTrue(all(r == recipes[0] for r in recipes))
+        z_c = 0.5 / (200.0 * 0.3 * 0.3 * 0.001)
+        self.assertEqual(recipes[0]["mpm_stride"], 1)
+        self.assertAlmostEqual(recipes[0]["particle_coupling_omega"], 1.0 / (1.0 + z_c))
+        self.assertEqual((recipes[0]["added_mass_omega"], recipes[0]["anderson_window"]), (1.0, 0))
 
         elastic = m["elastic_builder"]
         pref = rt.UserPreference()

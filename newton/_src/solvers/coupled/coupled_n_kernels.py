@@ -228,24 +228,118 @@ def harvest_mpm_deformable_forces_zerocopy_kernel(
 
 
 @wp.kernel
+def harvest_mpm_vertex_wall_impulses_kernel(
+    inv_H: float,
+    particle_wall_impulse: wp.array[wp.vec3],
+    particle_inv_mass: wp.array[float],
+    out_raw_particle_f: wp.array[wp.vec3],
+):
+    """Mean nodal force of the MPM swept push-back on deformable collider vertices (booked once per correction by the
+    solver, barycentrically on the hit face); pinned vertices (zero inverse mass) leave it to their support."""
+    p = wp.tid()
+    if particle_inv_mass[p] <= 0.0:
+        return
+    j = particle_wall_impulse[p]
+    if not wp.isfinite(j[0]) or not wp.isfinite(j[1]) or not wp.isfinite(j[2]):
+        return
+    # One thread per vertex index: no atomics, each vertex impulse is added exactly once
+    out_raw_particle_f[p] = out_raw_particle_f[p] + j * inv_H
+
+
+@wp.kernel
+def accumulate_support_stiffness_kernel(
+    contact_count: wp.array[int],
+    contact_indices: wp.array[wp.vec3i],
+    contact_shape: wp.array[int],
+    contact_body_pos: wp.array[wp.vec3],
+    contact_normal: wp.array[wp.vec3],
+    shape_body: wp.array[int],
+    shape_margin: wp.array[float],
+    shape_material_ke: wp.array[float],
+    soft_contact_ke: float,
+    particle_radius: wp.array[float],
+    particle_q: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    n_per_world: int,
+    particles_per_world: int,
+    out_support_ke: wp.array[float],
+):
+    """Normal stiffness of the active rigid-soft contacts of each deformable vertex (contact Hessian of its VBD block).
+
+    Same geometry and material law as the VBD body-particle contact (penetration ``r_p + margin - n . (x - X b)``,
+    arithmetic mean of the particle-side and shape stiffness). Particle records ``(p, -1, -1)`` only: the per-vertex
+    relaxation must stay inside the stable range of every mode of the liner, and an edge or face record (corners
+    ``v_k``, weights ``w_k``) resists only motions that move its contact point ``sum w_k x_k``; modes whose corner
+    displacements cancel in every such record (alternating across the sheet) see the particle records alone, the
+    smallest support stiffness and so the tightest bound. Contact particle ids ``i`` of the contact model map to the
+    coupled model as ``(i // n_per_world) * particles_per_world + i % n_per_world`` (identity when ``n_per_world``
+    covers every id).
+    """
+    c = wp.tid()
+    if c >= contact_count[0]:
+        return
+    corners = contact_indices[c]
+    if corners[0] < 0 or corners[1] >= 0:
+        return
+    s = contact_shape[c]
+    if s < 0:
+        return
+    p = corners[0]
+    b = shape_body[s]
+    X = wp.transform_identity()
+    if b >= 0:
+        X = body_q[b]
+    margin = float(0.0)
+    if shape_margin.shape[0] > 0:
+        margin = shape_margin[s]
+    contact_point = wp.transform_point(X, contact_body_pos[c])
+    penetration = particle_radius[p] + margin - wp.dot(contact_normal[c], particle_q[p] - contact_point)
+    if penetration <= 0.0:
+        return
+    gi = (p // n_per_world) * particles_per_world + p % n_per_world
+    if gi < out_support_ke.shape[0]:
+        wp.atomic_add(out_support_ke, gi, 0.5 * (soft_contact_ke + shape_material_ke[s]))
+
+
+@wp.kernel
 def relax_and_apply_particle_force_kernel(
+    particle_ids: wp.array[int],
     omega: float,
+    fluid_share: float,
+    h2: float,
     max_accel: float,
     particle_mass: wp.array[float],
     particle_inv_mass: wp.array[float],
+    support_ke: wp.array[float],
     raw_particle_f: wp.array[wp.vec3],
     eff_particle_f: wp.array[wp.vec3],
 ):
-    """Under-relax MPM-to-deformable nodal coupling forces on device (zero host sync)."""
-    p = wp.tid()
+    """Under-relax MPM-to-deformable nodal coupling forces on device (zero host sync) over explicit vertex ids.
+
+    With a continuum share ``fluid_share > 0`` (continuum mass ``mu`` per vertex, the vertex kinematic inside the MPM
+    solve) the relaxation is per vertex: the centre of the stable range of the lagged node-local iteration. The
+    continuum reacts one step late to the vertex acceleration; the fastest (alternating) mode of the force error sees
+    the vertex of the implicit fast step (mass ``m``, active support-contact stiffness ``k``) with the effective mass
+    ``m_N = m + h^2 k / |1 - z^-1|^2 = m + h^2 k / 4`` at ``z = -1``, so the iteration is stable for
+    ``0 < omega < 2 / (1 + mu / m_N)`` and ``omega = 1 / (1 + mu / m_N)`` is its centre: ``1 / (1 + Z_c)`` for a free
+    vertex, larger for a vertex resting on its support. Otherwise the scalar ``omega``.
+    """
+    p = particle_ids[wp.tid()]
     if particle_inv_mass[p] <= 0.0:
         eff_particle_f[p] = wp.vec3(0.0)
         return
     raw = raw_particle_f[p]
     if not wp.isfinite(raw[0]) or not wp.isfinite(raw[1]) or not wp.isfinite(raw[2]):
         raw = wp.vec3(0.0)
+    w = omega
+    if fluid_share > 0.0:
+        # Nyquist gain of the second difference of the supported (quasi-static) vertex: |1 - z^-1|^2 = 4 at z = -1
+        m_nyquist = particle_mass[p]
+        if p < support_ke.shape[0]:
+            m_nyquist += h2 * support_ke[p] / 4.0
+        w = m_nyquist / (m_nyquist + fluid_share)
     prev = eff_particle_f[p]
-    blended = prev * (1.0 - omega) + raw * omega
+    blended = prev * (1.0 - w) + raw * w
     if max_accel > 0.0:
         fn = wp.length(blended)
         fmax = max_accel * particle_mass[p]
@@ -256,12 +350,13 @@ def relax_and_apply_particle_force_kernel(
 
 @wp.kernel
 def add_coupling_force_to_particle_f_kernel(
+    particle_ids: wp.array[int],
     eff_particle_f: wp.array[wp.vec3],
     particle_inv_mass: wp.array[float],
     particle_f: wp.array[wp.vec3],
 ):
-    """Inject relaxed deformable coupling forces into particle_f[:n_cloth]."""
-    p = wp.tid()
+    """Inject relaxed deformable coupling forces into ``particle_f`` at the coupled vertex ids."""
+    p = particle_ids[wp.tid()]
     if particle_inv_mass[p] <= 0.0:
         return
     particle_f[p] = particle_f[p] + eff_particle_f[p]
@@ -269,13 +364,14 @@ def add_coupling_force_to_particle_f_kernel(
 
 @wp.kernel
 def rewind_restore_particle_qd_kernel(
+    particle_ids: wp.array[int],
     scale_dt: float,
     eff_particle_f: wp.array[wp.vec3],
     particle_inv_mass: wp.array[float],
     particle_qd: wp.array[wp.vec3],
 ):
     """Zero-copy lagged-velocity rewind (-H) / restore (+H) on deformable mesh vertices."""
-    p = wp.tid()
+    p = particle_ids[wp.tid()]
     im = particle_inv_mass[p]
     if im <= 0.0:
         return

@@ -4,16 +4,17 @@
 """MPMAssembler: ``SolverImplicitMPM`` configuration (grid, capacity, pressure budget, wall push-back, density projection).
 
 ``voxel_size_m``, ``fluid_reference_scales``, ``pressure_iteration_budget``, ``mpm_recipe`` and
-``continuum_boundary_recipe`` are pure Python; ``make_config``, ``set_projection_particles``,
-``instantiate_implicit_mpm`` and ``project_outside`` import Warp / Newton lazily.
+``continuum_boundary_recipe`` are pure Python; ``make_config``, ``set_projection_particles``
+and ``instantiate_implicit_mpm`` import Warp / Newton lazily.
 
 Every route takes the Krylov pressure budget of ``pressure_iteration_budget`` (tolerance from
 ``UserPreference.conservation_tol``); the grid cell follows from the particle spacing only. The standalone and rigid + MPM
 routes add the v1.1 boundary treatment (``continuum_boundary_recipe``): in-step swept wall push-back with single-source
 impulse booking, the thin-wall transfer mask and, for liquids, the implicit density projection (IDP) whose tolerance is
 the one-particle volume-fraction quantum and whose iteration cap is the Krylov bound of the grid Poisson operator; native
-volume recovery is kept only where a granular continuum shares the grid. The tri-media and cloth + MPM proxy routes keep
-their Step-3 configuration (post-step ``project_outside`` of the proxy route included).
+volume recovery is kept only where a granular continuum shares the grid. The tri-media route takes the same treatment on
+a sparse grid padded by the transfer stencil only (``halo_grid_recipe``, ``stencil_halo_cells``), identical per world
+at any world count (cloth + continuum scenes without a dynamic body included); no route keeps a post-step projection.
 """
 
 from __future__ import annotations
@@ -32,12 +33,13 @@ __all__ = [
     "continuum_boundary_recipe",
     "fixed_grid_padding_m",
     "fluid_reference_scales",
+    "halo_grid_recipe",
     "instantiate_implicit_mpm",
     "make_config",
     "mpm_recipe",
     "pressure_iteration_budget",
-    "project_outside",
     "set_projection_particles",
+    "stencil_halo_cells",
     "voxel_size_m",
 ]
 
@@ -356,7 +358,11 @@ def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
     extra["mpm_budget_tolerance"] = float(mc.tolerance)
     extra["mpm_budget_max_iterations"] = int(mc.max_iterations)
 
-    mc.lazy_vdb_cache = True
+    mc.lazy_vdb_cache = bool(recipe.get("lazy_vdb_cache", True))
+    if hasattr(mc, "exact_grid_reuse"):
+        mc.exact_grid_reuse = bool(recipe.get("exact_grid_reuse", False))
+    if hasattr(mc, "grid_active_points"):
+        mc.grid_active_points = bool(recipe.get("grid_active_points", False))
     mc.lazy_vdb_halo = int(plan.buffers.lazy_vdb_halo) if plan is not None else LC.MPM_LAZY_VDB_HALO_DEFAULT
     mc.domain_max_coord = LC.MPM_DOMAIN_MAX_COORD_M
     if plan is not None:
@@ -391,7 +397,6 @@ def continuum_boundary_recipe(md: Any, recipe: Dict[str, Any]) -> Dict[str, Any]
       particles; target: solver default); liquid-only scenes run without it.
     """
     out = dict(recipe)
-    dx = float(recipe["voxel_size"])
     liquids = [fl for fl in md.fluids if fl.kind != "granular"]
     has_granular = any(fl.kind == "granular" for fl in md.fluids)
     out["particle_wall_pushback"] = True
@@ -402,6 +407,43 @@ def continuum_boundary_recipe(md: Any, recipe: Dict[str, Any]) -> Dict[str, Any]
     out["idp_max_iterations"] = None
     if not has_granular:
         out["volume_recovery_time"] = None
+    return out
+
+
+def stencil_halo_cells() -> int:
+    """Grid padding [cells] that the particle transfers need around the cells holding particles.
+
+    The quadratic B-spline deposit of a particle (order 2, support half-width ``(order + 1) / 2 = 1.5`` cells, the
+    phase-fraction and P2G kernel) reaches the centres of the cells at index distance 1 from its own cell only: a
+    centre at distance 2 lies at least ``1.5 h`` away. The Q1 velocity nodes of every particle cell then have all 8
+    incident cells allocated, so collider rasterization sees every node the particles touch. Hence
+    ``ceil(support - 1/2) = 1``.
+    """
+    order = 2
+    support = (order + 1) / 2.0
+    return int(math.ceil(support - 0.5))
+
+
+def halo_grid_recipe(recipe: Dict[str, Any]) -> Dict[str, Any]:
+    """``recipe`` with the stencil-halo grid of the tri-media route (sparse grids only; fixed grids keep their headroom).
+
+    Each step uses exactly the cells of the particles dilated by :func:`stencil_halo_cells` (no capacity
+    reservation, no growth from the sparse-grid padding cap), and the lazy topology reuse (which pads by its own halo
+    and keeps a previous grid) is off, so a world's grid is the same function of its own particles at one world (plain
+    sparse allocation) and inside a batch (one x-shift build of all worlds). Only the active particles activate cells
+    (``grid_active_points``, both builds): the kinematic liner's vertices and particles not yet released carry no mass
+    on the grid, and the liner reaches the continuum through its rasterized collider on the continuum's own cells.
+    The plain sparse allocation keeps the previous grid when the particles activate exactly its cells
+    (``exact_grid_reuse``: the grid a rebuild would produce, so the results are those of rebuilding every step; it
+    saves the allocation, the function-space partitions and their host synchronizations on the steps where no cell
+    enters or leaves the set).
+    """
+    out = dict(recipe)
+    if out.get("grid_type") == "sparse":
+        out["grid_padding"] = stencil_halo_cells()
+    out["lazy_vdb_cache"] = False
+    out["exact_grid_reuse"] = True
+    out["grid_active_points"] = True
     return out
 
 
@@ -455,142 +497,3 @@ def instantiate_implicit_mpm(engine: Any) -> Any:
     solver = newton.solvers.SolverImplicitMPM(engine.model, config=mc)
     set_projection_particles(engine, solver)
     return solver, None
-
-
-def project_outside(engine: Any, dt: float) -> None:
-    """Project continuum particles outside colliders after a substep of the cloth + MPM proxy route (Step 3).
-
-    Cloth vertices sharing the particle buffer are preserved untouched while continuum particles are projected. The
-    standalone and rigid + MPM routes push particles back inside the step instead (``continuum_boundary_recipe``).
-    """
-    extra = engine.extra
-    s0 = engine.state_0
-    if engine.solver is None or s0 is None:
-        return
-    backend = engine.backend
-    if backend != "coupled_cloth_mpm":
-        return
-    solver_fn = getattr(engine.solver, "solver", None)
-    if not callable(solver_fn):
-        return
-    try:
-        mpm_solver = solver_fn("mpm")
-    except Exception:
-        return
-
-    proj_fn = getattr(mpm_solver, "project_outside", None)
-    if not callable(proj_fn):
-        return
-
-    md = engine.metadata
-    deform_ranges = [(int(df.particle_range[0]), int(df.particle_range[1])) for df in md.deformables]
-    try:
-        if backend != "coupled_cloth_mpm" or not deform_ranges:
-            proj_fn(s0, s0, dt)
-            extra["mpm_project_outside_active"] = True
-            return
-
-        pq_full = getattr(s0, "particle_q", None)
-        pqd_full = getattr(s0, "particle_qd", None)
-        if pq_full is None or len(pq_full) == 0:
-            return
-        full_n = int(len(pq_full))
-        view_fn = getattr(engine.solver, "view", None)
-        mpm_view = view_fn("mpm") if callable(view_fn) else None
-        view_n = int(getattr(mpm_view, "particle_count", full_n)) if mpm_view is not None else full_n
-
-        if view_n == full_n:
-            def_ranges = [(s_d, e_d) for s_d, e_d in deform_ranges if 0 <= s_d < e_d <= full_n]
-            used_wp_save = False
-            if def_ranges:
-                try:
-                    import warp as wp  # noqa: PLC0415
-
-                    if isinstance(pq_full, wp.array):
-                        saved_wp = []
-                        has_qd = isinstance(pqd_full, wp.array) and len(pqd_full) == full_n
-                        for s_d, e_d in def_ranges:
-                            cnt = e_d - s_d
-                            q_buf = wp.empty(cnt, dtype=pq_full.dtype, device=pq_full.device)
-                            wp.copy(q_buf, pq_full, dest_offset=0, src_offset=s_d, count=cnt)
-                            qd_buf = None
-                            if has_qd:
-                                qd_buf = wp.empty(cnt, dtype=pqd_full.dtype, device=pqd_full.device)
-                                wp.copy(qd_buf, pqd_full, dest_offset=0, src_offset=s_d, count=cnt)
-                            saved_wp.append((s_d, cnt, q_buf, qd_buf))
-                        proj_fn(s0, s0, dt)
-                        for s_d, cnt, q_buf, qd_buf in saved_wp:
-                            wp.copy(pq_full, q_buf, dest_offset=s_d, src_offset=0, count=cnt)
-                            if qd_buf is not None:
-                                wp.copy(pqd_full, qd_buf, dest_offset=s_d, src_offset=0, count=cnt)
-                        used_wp_save = True
-                except Exception:
-                    used_wp_save = False
-            if not used_wp_save:
-                pq_np = pq_full.numpy()
-                pqd_np = pqd_full.numpy() if pqd_full is not None and len(pqd_full) == full_n else None
-                saved_np = [
-                    (s_d, e_d, pq_np[s_d:e_d].copy(), pqd_np[s_d:e_d].copy() if pqd_np is not None else None)
-                    for s_d, e_d in def_ranges
-                ]
-                proj_fn(s0, s0, dt)
-                if saved_np:
-                    pq_after = pq_full.numpy().copy()
-                    pqd_after = pqd_full.numpy().copy() if pqd_full is not None and len(pqd_full) == full_n else None
-                    for s_d, e_d, q_sav, qd_sav in saved_np:
-                        pq_after[s_d:e_d] = q_sav
-                        if pqd_after is not None and qd_sav is not None:
-                            pqd_after[s_d:e_d] = qd_sav
-                    pq_full.assign(pq_after)
-                    if pqd_after is not None:
-                        pqd_full.assign(pqd_after)
-            extra["mpm_project_outside_active"] = True
-            return
-
-        f_ranges = [(int(fl.particle_range[0]), int(fl.particle_range[1])) for fl in md.fluids]
-        f_ranges = [(s, e) for s, e in f_ranges if e > s]
-        if mpm_view is None or not f_ranges:
-            return
-        ms = min(s for s, _ in f_ranges)
-        me = max(e for _, e in f_ranges)
-        m_count = me - ms
-        if m_count != view_n:
-            return
-        if engine.mpm_projection_state is None and hasattr(mpm_view, "state"):
-            engine.mpm_projection_state = mpm_view.state()
-        ps = engine.mpm_projection_state
-        if ps is None or getattr(ps, "particle_q", None) is None:
-            return
-        used_wp_slice = False
-        try:
-            import warp as wp  # noqa: PLC0415
-
-            if isinstance(pq_full, wp.array) and isinstance(ps.particle_q, wp.array):
-                wp.copy(ps.particle_q, pq_full, dest_offset=0, src_offset=ms, count=m_count)
-                has_qd = isinstance(pqd_full, wp.array) and isinstance(getattr(ps, "particle_qd", None), wp.array)
-                if has_qd:
-                    wp.copy(ps.particle_qd, pqd_full, dest_offset=0, src_offset=ms, count=m_count)
-                proj_fn(ps, ps, dt)
-                wp.copy(pq_full, ps.particle_q, dest_offset=ms, src_offset=0, count=m_count)
-                if has_qd:
-                    wp.copy(pqd_full, ps.particle_qd, dest_offset=ms, src_offset=0, count=m_count)
-                used_wp_slice = True
-        except Exception:
-            used_wp_slice = False
-        if not used_wp_slice:
-            pq_np = pq_full.numpy()
-            ps.particle_q.assign(pq_np[ms:me])
-            has_qd = pqd_full is not None and getattr(ps, "particle_qd", None) is not None
-            if has_qd:
-                ps.particle_qd.assign(pqd_full.numpy()[ms:me])
-            proj_fn(ps, ps, dt)
-            pq_out = pq_full.numpy().copy()
-            pq_out[ms:me] = ps.particle_q.numpy()
-            pq_full.assign(pq_out)
-            if has_qd:
-                pqd_out = pqd_full.numpy().copy()
-                pqd_out[ms:me] = ps.particle_qd.numpy()
-                pqd_full.assign(pqd_out)
-        extra["mpm_project_outside_active"] = True
-    except Exception as exc:
-        extra.setdefault("mpm_project_outside_error", str(exc)[:200])

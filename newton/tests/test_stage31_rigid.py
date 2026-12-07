@@ -951,7 +951,12 @@ class TestStage31Rigid(unittest.TestCase):
         self.assertEqual(len(continuum_keep), 28)
         for retired in ("SEAL_RESOLUTION_VOXELS", "INTROSPECT_VOXEL_PER_SPACING"):
             self.assertNotIn(retired, reg)
-        rigid_keep = [e for e in keep if not e.justification.startswith(("policy:", "physics:")) and e not in continuum_keep]
+        # v1.1 Step 3 reclassified five tri-media / VBD entries as non-retiring (guards, authoring defaults, capacity)
+        trimedia_keep = {"GRAVITY_EPS_M_S2", "DEFAULT_CLOTH_SIZE_M", "VBD_DEFAULT_CLOTH_THICKNESS_M",
+                         "TRIMEDIA_SOFT_CONTACT_BUFFER_MIN", "TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE"}
+        self.assertEqual({e.name for e in keep if e.name in trimedia_keep}, trimedia_keep)
+        rigid_keep = [e for e in keep if not e.justification.startswith(("policy:", "physics:")) and e not in continuum_keep
+                      and e.name not in trimedia_keep]
         self.assertEqual(len(rigid_keep), 46)
         self.assertTrue(all(e.justification for e in keep))
         self.assertNotIn("3.1", {e.retire_in for e in reg.values()})

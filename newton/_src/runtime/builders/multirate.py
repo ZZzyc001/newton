@@ -3,8 +3,9 @@
 
 """Multi-rate coupling of a continuum with rigid / deformable interfaces: B-invariant recipes (pure Python; no Warp).
 
-Ported from the Stage 3.4 work (``wip/stage34``) for the v1.1 rigid + MPM recipe; the tri-media route reuses them in
-Step 3. Everything follows from one world's physics and the fast step ``h``; the world count never enters:
+Ported from the Stage 3.4 work (``wip/stage34``) for the v1.1 rigid + MPM and tri-media recipes
+(``coupled_builder.rigid_mpm_recipe``, ``coupled_builder.trimedia_coupling_recipe``). Everything follows from one
+world's physics and the fast step ``h``; the world count never enters:
 
 - reference speed of the continuum ``v_ref = max(|v0|, sqrt(2 g dz_fall))`` with ``dz_fall`` the drop from the top of
   the seeded continuum to the highest rigid support that catches its whole footprint;
@@ -18,8 +19,6 @@ Step 3. Everything follows from one world's physics and the fast step ``h``; the
   (spring-supported body carrying the continuum, gravity sloshing ``sqrt(g kappa tanh(kappa d))``, ``kappa = pi / L``);
   the slow-domain stride of a window is ``max(1, floor(T))``;
 - CFL level of the coupled call ``K = 2^ceil(log2 eta)``, ``eta = max(v_fl h / dx, v_vertex h / delta_c)`` (``cfl_bounds``).
-
-The frame-boundary runtime (device sampling, lagged readback, live stride) stays on the Step 3 branch.
 """
 
 from __future__ import annotations
@@ -38,6 +37,7 @@ __all__ = [
     "cfl_bounds",
     "coupling_timescales",
     "fluid_reference_speed",
+    "open_box_inner",
     "support_top_below",
 ]
 
@@ -58,8 +58,9 @@ def _covers(cx: float, cy: float, hx: float, hy: float, box: Box) -> bool:
     return lo[0] >= cx - hx and hi[0] <= cx + hx and lo[1] >= cy - hy and hi[1] <= cy + hy
 
 
-def _open_box_inner(p: Any) -> Tuple[float, float, float, float]:
-    """(inner size x, inner size y, inner size z, inner floor height) of an open container."""
+def open_box_inner(p: Any) -> Tuple[float, float, float, float]:
+    """(inner size x, inner size y, inner size z, inner floor height) of an open container (the one source of the
+    open-container defaults: an omitted inner size falls back to the characteristic extents)."""
     d = p.dims or {}
     ins = d.get("inner_size_m")
     if ins is None:
@@ -76,7 +77,7 @@ def catching_container(md: Any, box: Box) -> Optional[int]:
     for i, p in enumerate(md.primitives):
         if p.kind != "open_box":
             continue
-        ix, iy, _iz, floor = _open_box_inner(p)
+        ix, iy, _iz, floor = open_box_inner(p)
         if floor <= box[0][2] and _covers(float(p.pos[0]), float(p.pos[1]), ix / 2.0, iy / 2.0, box):
             if best is None or floor > best[0]:
                 best = (floor, i)
@@ -98,7 +99,7 @@ def support_top_below(md: Any, box: Box) -> Optional[float]:
             if float(n[2]) > 0.0 and float(p.pos[2]) <= lo[2]:
                 tops.append(float(p.pos[2]))
         elif p.kind == "open_box":
-            ix, iy, _iz, floor = _open_box_inner(p)
+            ix, iy, _iz, floor = open_box_inner(p)
             if floor <= lo[2] and _covers(float(p.pos[0]), float(p.pos[1]), ix / 2.0, iy / 2.0, box):
                 tops.append(floor)
         elif p.kind == "box":
@@ -233,7 +234,7 @@ def coupling_timescales(md: Any, dx: float, h: float) -> Dict[str, Any]:
     k = _spring_stiffness(md, catcher) if catcher is not None else 0.0
     omega_spring = math.sqrt(k / (m_b + m_a)) if (k > 0.0 and m_b + m_a > 0.0) else 0.0
     if container is not None:
-        ix, iy, _iz, _floor = _open_box_inner(md.primitives[container])
+        ix, iy, _iz, _floor = open_box_inner(md.primitives[container])
         length = max(ix, iy)
         depth = sum(_box_volume(b) for _f, b in boxes) / max(ix * iy, dx * dx)
     elif boxes:
@@ -259,6 +260,7 @@ def coupling_timescales(md: Any, dx: float, h: float) -> Dict[str, Any]:
         "catcher": catcher,
         "Z_b": z_b,
         "Z_c": z_c,
+        "cloth_mass_kg": m_cloth,
         "omega_b": omega_b,
         "omega_c": omega_c,
         "Z_sys": z_sys,

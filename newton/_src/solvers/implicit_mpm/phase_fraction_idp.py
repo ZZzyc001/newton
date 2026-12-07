@@ -658,25 +658,29 @@ def swept_wall_pushback(
             # Density-projected (liquid) particles take the sub-grid response at every contact (see docstring)
             projected_subgrid = resolved_radius > 0.0
 
-            # Segment start in the collider frame: body frame at t_n for rigid colliders; for deformable colliders
-            # (meshes already at the end of the step) the start moves with the mesh near the particle
+            # Segment in the collider frame: body frames at t_n (start) and t_{n+1} (end) for rigid colliders; deformable
+            # colliders: see the mesh-velocity frame below
             X_s = wp.transform_identity()
             X_e = wp.transform_identity()
             mesh_velocity = wp.vec3(0.0)
             if deformable:
                 reach = wp.max(radius + wp.length(x - x0), collider.query_max_dist)
                 reach += collider.collider_max_thickness[collider_id]
-                found, _closest, _n, _sign, near_face, near_u, near_v = _closest_surface(mesh, x, reach, winding)
+                found, _closest, _n, _sign, near_face, near_u, near_v = _closest_surface(mesh, x0, reach, winding)
                 if found:
                     mesh_velocity = wp.mesh_eval_velocity(mesh, near_face, near_u, near_v)
             elif body >= 0:
                 X_s = body_q[body]
                 X_e = body_q_end[body]
-            start = wp.transform_point(wp.transform_inverse(X_s), x0) + mesh_velocity * dt
+            # Deformable colliders hold their mesh at t_n with vertex velocities: sweep in the frame translating with the
+            # mesh velocity v_m at the closest surface point to x_n (start x_n, end x_{n+1} - v_m dt; corrected points
+            # map back by + v_m dt). Rigid colliders have v_m = 0.
+            shift = mesh_velocity * dt
+            start = wp.transform_point(wp.transform_inverse(X_s), x0)
 
             # (a) tunnelling, then (b) proximity: each correction is answered and booked on its own normal
             for stage in range(2):
-                end = wp.transform_point(wp.transform_inverse(X_e), x)
+                end = wp.transform_point(wp.transform_inverse(X_e), x) - shift
                 corrected = bool(False)
                 p = end
                 normal = wp.vec3(0.0)
@@ -733,13 +737,13 @@ def swept_wall_pushback(
                     # Grid-resolved: position only, the native contact carries the momentum exchange
                     touched = True
                     moved = True
-                    x = wp.transform_point(X_e, p)
+                    x = wp.transform_point(X_e, p) + shift
                     wp.atomic_add(regime_counts, 2, 1)
                 elif corrected:
                     wp.atomic_add(regime_counts, stage, 1)
                     touched = True
                     moved = True
-                    x = wp.transform_point(X_e, p)
+                    x = wp.transform_point(X_e, p) + shift
                     normal = wp.transform_vector(X_e, normal)
                     wall_velocity = wp.vec3(0.0)
                     arm_origin = wp.vec3(0.0)
@@ -981,6 +985,23 @@ def make_fluid_deposit_kernels(grid):
 
 
 @wp.func
+def _same_side_certified(
+    mask: wp.uint32, box_center: wp.vec3, box_sdf: float, reference: wp.vec3, query: float, h: float
+):
+    """Whether every free half box of the cell at ``box_center`` is seen from ``reference`` without a ray test.
+
+    ``box_sdf`` (collider distance at ``box_center``, a lower bound of the surface distance up to the collider query
+    distance ``query``) certifies the segments when no surface can reach them: every half-box centre is then farther
+    from a surface than from the reference point.
+    """
+    if mask == wp.uint32(0):
+        return True
+    # The collider distance saturates at the query distance (no surface found): only that much is certified
+    bound = wp.min(box_sdf, query)
+    return bound - _HALF_BOX_REACH * h > wp.length(reference - box_center) + _HALF_BOX_REACH * h
+
+
+@wp.func
 def _same_side_mask(
     mask: wp.uint32,
     box_center: wp.vec3,
@@ -991,17 +1012,9 @@ def _same_side_mask(
     body_q: wp.array[wp.transform],
     h: float,
 ):
-    """Free half boxes of the cell at ``box_center`` seen from ``reference`` without crossing a collider surface.
-
-    ``box_sdf`` (collider distance at ``box_center``, a lower bound of the surface distance up to the collider query
-    distance) skips the rays when no surface can reach a segment: every half-box centre is then farther from a surface
-    than from the reference point.
-    """
-    if mask == wp.uint32(0):
-        return mask
-    # The collider distance saturates at the query distance (no surface found): only that much is certified
-    bound = wp.min(box_sdf, collider.query_max_dist)
-    if bound - _HALF_BOX_REACH * h > wp.length(reference - box_center) + _HALF_BOX_REACH * h:
+    """Free half boxes of the cell at ``box_center`` seen from ``reference`` without crossing a collider surface (ray
+    tests only where :func:`_same_side_certified` cannot certify them)."""
+    if _same_side_certified(mask, box_center, box_sdf, reference, collider.query_max_dist, h):
         return mask
     seen = wp.uint32(0)
     for b in range(8):
@@ -1117,7 +1130,16 @@ def make_near_free_box_mask_kernel(grid):
 def make_capacity_kernel(grid):
     """``capacity = 1 - alpha_s`` of the cells holding fluid: midpoint quadrature of the cell B-spline over the free
     half boxes of the 27 neighbours (:func:`density_measurement.free_kernel_midpoint_mass`), one thread per
-    (cell, neighbour) so the masks of unallocated neighbours are sampled in parallel. ``capacity`` must be zero."""
+    (cell, neighbour). ``capacity`` must be zero.
+
+    Two launches (``stage`` 0, 1). Stage 0 adds the neighbours whose free masks are precomputed (allocated) and whose
+    same-side view needs no ray (:func:`_same_side_certified`). Stage 1 adds the rest (masks of unallocated neighbours
+    recomputed, same-side rays) only for cells still below their fluid fraction: a cell whose partial capacity already
+    reaches ``alpha_f`` has ``r = max(0, alpha_f - capacity) = 0`` whatever the remaining (non-negative) terms add, and
+    a cell that ends below ``alpha_f`` skipped no term, so ``r`` is exact in every cell (the capacity itself is then a
+    lower bound where ``r = 0``). The skip reads the capacity while other stage-1 threads of the cell add to it; any
+    order gives the same ``r`` since the sum only grows.
+    """
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
     @cache.dynamic_kernel(suffix=grid.name)
@@ -1134,10 +1156,14 @@ def make_capacity_kernel(grid):
         body_q_prev: wp.array[wp.transform],
         separate_worlds: bool,
         h: float,
+        stage: int,
         capacity: wp.array[float],
     ):
         cell, k = wp.tid()
-        if alpha_fluid[cell] <= 0.0:
+        fluid = alpha_fluid[cell]
+        if fluid <= 0.0:
+            return
+        if stage != 0 and capacity[cell] >= fluid:
             return
         sample = fem.make_free_sample(cell, wp.vec3(0.5))
         center = grid.cell_position(geo, sample)
@@ -1147,12 +1173,20 @@ def make_capacity_kernel(grid):
         relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
         neighbor = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
         collider_environment = wp.where(separate_worlds, environment, _ALL_COLLIDER_WORLDS)
+        # Same side: only the free half boxes the cell's fluid reaches without crossing a (thin) wall
+        reference = _fluid_reference(cell, center, alpha_raw, moment)
         mask = wp.uint32(0)
         neighbor_sdf = float(0.0)
+        deferred = bool(True)
         if neighbor >= 0:
             mask = masks[neighbor]
             neighbor_sdf = center_sdf[neighbor]
-        else:
+            deferred = not _same_side_certified(
+                mask, center + h * relative, neighbor_sdf, reference, collider.query_max_dist, h
+            )
+        if deferred != (stage != 0):
+            return
+        if neighbor < 0:
             # Cells outside the grid hold no particles, but their free space still counts
             mask, neighbor_sdf = _free_half_boxes(
                 center + h * relative,
@@ -1163,12 +1197,12 @@ def make_capacity_kernel(grid):
                 body_q_prev,
                 h,
             )
-        # Same side: only the free half boxes the cell's fluid reaches without crossing a (thin) wall
-        reference = _fluid_reference(cell, center, alpha_raw, moment)
-        mask = _same_side_mask(
-            mask, center + h * relative, neighbor_sdf, reference, collider_environment, collider, body_q, h
-        )
-        wp.atomic_add(capacity, cell, free_kernel_midpoint_mass(-relative, mask))
+        if deferred:
+            mask = _same_side_mask(
+                mask, center + h * relative, neighbor_sdf, reference, collider_environment, collider, body_q, h
+            )
+        if mask != wp.uint32(0):
+            wp.atomic_add(capacity, cell, free_kernel_midpoint_mass(-relative, mask))
 
     return capacity_kernel
 
@@ -2519,21 +2553,24 @@ class PhaseFractionIDP:
                 )
             with self._stage("capacity"):
                 self.capacity.zero_()
-                wp.launch(
-                    kernels["capacity"],
-                    dim=(cell_count, 27),
-                    inputs=[
-                        geo_arg,
-                        self.alpha_fluid,
-                        self.alpha_raw,
-                        self.fluid_moment,
-                        self.masks,
-                        self.center_sdf,
-                        *collider_inputs,
-                    ],
-                    outputs=[self.capacity],
-                    device=device,
-                )
+                # Certified terms first; the ray / unallocated terms only for cells still below their fluid fraction
+                for stage in range(2):
+                    wp.launch(
+                        kernels["capacity"],
+                        dim=(cell_count, 27),
+                        inputs=[
+                            geo_arg,
+                            self.alpha_fluid,
+                            self.alpha_raw,
+                            self.fluid_moment,
+                            self.masks,
+                            self.center_sdf,
+                            *collider_inputs,
+                            stage,
+                        ],
+                        outputs=[self.capacity],
+                        device=device,
+                    )
             with self._stage("faces"):
                 wp.launch(
                     kernels["faces"],

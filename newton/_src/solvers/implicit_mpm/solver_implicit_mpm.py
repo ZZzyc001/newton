@@ -126,6 +126,7 @@ from .implicit_mpm_solver_kernels import (
     mat31,
     mat66,
     node_color,
+    pad_voxels,
     record_volume_rebuild_status,
     reset_mpm_collider_history,
     reset_mpm_grid_warmstart,
@@ -1045,6 +1046,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Enable GPU dirty-check lazy NanoVDB topology caching on plain sparse grids."""
         lazy_vdb_halo: int = 2
         """Halo padding [voxels] used when :attr:`lazy_vdb_cache` is enabled."""
+        exact_grid_reuse: bool = False
+        """Reuse the previous plain sparse grid only when the particles activate exactly its voxels (the grid a rebuild
+        would produce; results identical to rebuilding every step). Ignored when :attr:`lazy_vdb_cache` is enabled."""
+        grid_active_points: bool = False
+        """Non-rebuildable sparse grids (plain and batched): only active, finite particles activate cells (inactive
+        particles, e.g. kinematic deformable-collider vertices or particles not yet released, carry no mass and get
+        none); a world without an active particle keeps all its points."""
         domain_max_coord: float = 0.0
         """Optional finite coordinate bound [m] filtering escaped particles on plain sparse grids (0 disables)."""
         use_colored_p2g: bool = False
@@ -1923,7 +1931,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             enabled=config.lazy_vdb_cache,
             halo=config.lazy_vdb_halo,
             domain_max_coord=config.domain_max_coord,
+            exact=bool(getattr(config, "exact_grid_reuse", False)),
         )
+        self._grid_active_points = bool(getattr(config, "grid_active_points", False))
+        self._active_point_mask: wp.array | None = None
+        self._active_point_counts: wp.array | None = None
         self.use_colored_p2g = bool(config.use_colored_p2g)
         self._colored_p2g: Any | None = None
         self.use_coarse_voxel_precond = bool(config.use_coarse_voxel_precond)
@@ -2711,6 +2723,28 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if iteration_restart:
             return
 
+        coalesced = self._deformable_collider_sync_plan()
+        if coalesced is not None:
+            # Vertex buffers of all deformable collider meshes are consecutive slices of one allocation: one launch
+            # per synchronized quantity, then the per-mesh BVH refits (replayed from one captured graph on CUDA)
+            points_all, velocities_all, vertex_lo, vertex_count, meshes = coalesced
+            if sync_points:
+                wp.launch(
+                    _sync_mpm_proxy_particle_points_kernel,
+                    dim=vertex_count,
+                    inputs=[vertex_lo, state.particle_q, self._mpm_model.collider.collider_particle_ids, points_all],
+                    device=self.model.device,
+                )
+                self._refit_deformable_colliders(meshes)
+            if sync_velocities and velocities_all is not None:
+                wp.launch(
+                    _sync_mpm_proxy_particle_velocities_kernel,
+                    dim=vertex_count,
+                    inputs=[vertex_lo, state.particle_qd, self._mpm_model.collider.collider_particle_ids, velocities_all],
+                    device=self.model.device,
+                )
+            return
+
         for collider_id, vertex_start, vertex_end in self._mpm_model.deformable_collider_vertex_ranges:
             vertex_count = vertex_end - vertex_start
             if vertex_count <= 0:
@@ -2742,6 +2776,72 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     ],
                     device=self.model.device,
                 )
+
+    def _deformable_collider_sync_plan(self):
+        """Coalesced sync plan of the deformable collider meshes, or ``None`` (per-mesh sync).
+
+        Applies when there are several deformable collider meshes whose point (and velocity) buffers are consecutive
+        slices of one allocation in collider-vertex order; returns ``(points, velocities, vertex_lo, vertex_count,
+        meshes)`` with ``points`` / ``velocities`` views over the whole allocation. Cached per collider layout.
+        """
+        ranges = self._mpm_model.deformable_collider_vertex_ranges
+        key = tuple((int(c), int(s), int(e)) for c, s, e in ranges)
+        cached = getattr(self, "_deformable_sync_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        plan = None
+        meshes = [self._mpm_model._collider_meshes[c] for c, _s, _e in ranges]
+        if len(ranges) > 1 and all(m is not None for m in meshes):
+            order = sorted(range(len(ranges)), key=lambda k: ranges[k][1])
+            vec_bytes = wp.types.type_size_in_bytes(wp.vec3)
+            first = meshes[order[0]]
+            vertex_lo = int(ranges[order[0]][1])
+            has_vel = first.velocities is not None
+            expected = vertex_lo
+            ok = True
+            for k in order:
+                _c, s, e = ranges[k]
+                m = meshes[k]
+                offset = (int(s) - vertex_lo) * vec_bytes
+                ok = ok and int(s) == expected and m.points.shape[0] == int(e) - int(s)
+                ok = ok and m.points.ptr == first.points.ptr + offset
+                if has_vel:
+                    ok = ok and m.velocities is not None and m.velocities.ptr == first.velocities.ptr + offset
+                expected = int(e)
+                if not ok:
+                    break
+            if ok:
+                count = expected - vertex_lo
+                device = first.points.device
+                points_all = wp.array(ptr=first.points.ptr, dtype=wp.vec3, shape=(count,), device=device)
+                vel_all = (
+                    wp.array(ptr=first.velocities.ptr, dtype=wp.vec3, shape=(count,), device=device) if has_vel else None
+                )
+                plan = (points_all, vel_all, vertex_lo, count, [meshes[k] for k in order])
+        self._deformable_sync_cache = (key, plan)
+        return plan
+
+    def _refit_deformable_colliders(self, meshes) -> None:
+        """Refit the deformable collider BVHs; on CUDA, replay one captured graph of all refits after a warm-up call."""
+        device = self.model.device
+        graph = getattr(self, "_deformable_refit_graph", None)
+        if graph is not None and not device.is_capturing:
+            wp.capture_launch(graph)
+            return
+        warm = getattr(self, "_deformable_refit_warm", False)
+        if device.is_cuda and warm and not device.is_capturing and not getattr(self, "_deformable_refit_failed", False):
+            try:
+                with wp.ScopedCapture(device=device) as capture:
+                    for mesh in meshes:
+                        mesh.refit()
+                self._deformable_refit_graph = capture.graph
+                wp.capture_launch(capture.graph)
+                return
+            except Exception:
+                self._deformable_refit_failed = True
+        for mesh in meshes:
+            mesh.refit()
+        self._deformable_refit_warm = True
 
     def coupling_rewind_proxy_body(
         self,
@@ -3174,6 +3274,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         *,
         point_environment: wp.array | None = None,
         particle_range_scale: int = 1,
+        active_point_mask: wp.array | None = None,
     ):
         """Create a grid (sparse or dense) covering all particle positions.
 
@@ -3230,31 +3331,42 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         )
                         self.check_sparse_grid_rebuild_status()
                     else:
-                        cell_ijks = [
-                            voxel_coordinates(
-                                positions[begin * particle_range_scale : end * particle_range_scale],
-                                voxel_size,
-                                padding_voxels=padding_voxels,
-                            )
-                            if begin != end
-                            else wp.empty(0, dtype=wp.vec3i, device=positions.device)
-                            for begin, end in self._particle_world_ranges
-                        ]
-                        cell_count = sum(cell_ijk.shape[0] for cell_ijk in cell_ijks)
-                        cell_ijk = wp.empty(cell_count, dtype=wp.vec3i, device=positions.device)
-                        cell_environment = wp.empty(cell_count, dtype=wp.int32, device=positions.device)
-                        cell_offset = 0
-                        for environment, environment_cell_ijk in enumerate(cell_ijks):
-                            environment_cell_count = environment_cell_ijk.shape[0]
-                            if environment_cell_count:
-                                wp.copy(
-                                    cell_ijk,
-                                    environment_cell_ijk,
-                                    dest_offset=cell_offset,
-                                    count=environment_cell_count,
+                        batched = self._batched_environment_voxels(
+                            positions, voxel_size, padding_voxels, particle_range_scale, active_point_mask
+                        )
+                        if batched is not None:
+                            cell_ijk, cell_environment = batched
+                        else:
+                            cell_ijks = [
+                                voxel_coordinates(
+                                    positions[begin * particle_range_scale : end * particle_range_scale],
+                                    voxel_size,
+                                    padding_voxels=padding_voxels,
+                                    active_point_mask=None
+                                    if active_point_mask is None
+                                    else active_point_mask[begin * particle_range_scale : end * particle_range_scale],
                                 )
-                                cell_environment[cell_offset : cell_offset + environment_cell_count].fill_(environment)
-                            cell_offset += environment_cell_count
+                                if begin != end
+                                else wp.empty(0, dtype=wp.vec3i, device=positions.device)
+                                for begin, end in self._particle_world_ranges
+                            ]
+                            cell_count = sum(cell_ijk.shape[0] for cell_ijk in cell_ijks)
+                            cell_ijk = wp.empty(cell_count, dtype=wp.vec3i, device=positions.device)
+                            cell_environment = wp.empty(cell_count, dtype=wp.int32, device=positions.device)
+                            cell_offset = 0
+                            for environment, environment_cell_ijk in enumerate(cell_ijks):
+                                environment_cell_count = environment_cell_ijk.shape[0]
+                                if environment_cell_count:
+                                    wp.copy(
+                                        cell_ijk,
+                                        environment_cell_ijk,
+                                        dest_offset=cell_offset,
+                                        count=environment_cell_count,
+                                    )
+                                    cell_environment[cell_offset : cell_offset + environment_cell_count].fill_(
+                                        environment
+                                    )
+                                cell_offset += environment_cell_count
                         grid = fem.Nanogrid.from_environment_voxels(
                             cell_ijk,
                             cell_environment,
@@ -3278,6 +3390,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         positions,
                         voxel_size,
                         padding_voxels=padding_voxels,
+                        active_point_mask=None if self._sparse_rebuildable else active_point_mask,
                         rebuildable=self._sparse_rebuildable,
                         max_active_voxels=self.max_active_cell_count if self._sparse_rebuildable else None,
                         status=self._grid_status,
@@ -3290,7 +3403,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.check_sparse_grid_rebuild_status()
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
                     else:
-                        self._vdb_cache.record_volume(volume)
+                        self._vdb_cache.record_volume(volume, padding_voxels)
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
                 # Compute bounds and transfer to host
@@ -3336,6 +3449,100 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 )
 
         return grid
+
+    def _batched_environment_voxels(
+        self,
+        positions: wp.array,
+        voxel_size: float,
+        padding_voxels: int,
+        particle_range_scale: int,
+        active_point_mask: wp.array | None = None,
+    ):
+        """Padded per-world voxel sets of all worlds from one batched NanoVDB build (``None``: per-world loop).
+
+        Each world's voxel indices (``round(p / voxel_size)``, the volume's own convention) are shifted along x by
+        ``world * stride`` with ``stride`` larger than the padded domain, so a single allocation and padding pass yields
+        exactly the per-world padded voxel sets; the shift is then removed. Needs a bounded domain
+        (``domain_max_coord > 0``).
+        """
+        domain = float(getattr(self._vdb_cache, "domain_max_coord", 0.0) or 0.0)
+        if domain <= 0.0 or not self._particle_world_ranges or positions.shape[0] == 0:
+            return None
+        device = positions.device
+        n_points = positions.shape[0]
+        cache = getattr(self, "_batched_voxel_env_cache", None)
+        if cache is None or cache[0] != (n_points, particle_range_scale):
+            env_np = np.zeros(n_points, dtype=np.int32)
+            for world, (begin, end) in enumerate(self._particle_world_ranges):
+                env_np[begin * particle_range_scale : end * particle_range_scale] = world
+            cache = ((n_points, particle_range_scale), wp.array(env_np, dtype=wp.int32, device=device))
+            self._batched_voxel_env_cache = cache
+        point_env = cache[1]
+        half_extent = int(math.ceil(domain / float(voxel_size))) + int(padding_voxels) + 1
+        stride = 2 * half_extent + 1
+        keys = wp.empty(n_points, dtype=wp.vec3i, device=device)
+        wp.launch(
+            _shifted_environment_voxel_kernel,
+            dim=n_points,
+            inputs=[positions, point_env, 1.0 / float(voxel_size), half_extent - int(padding_voxels) - 1, stride, keys],
+            device=device,
+        )
+        if active_point_mask is not None:
+            volume = wp.Volume.allocate_by_voxels(
+                voxel_points=keys, voxel_size=voxel_size, device=device, point_mask=active_point_mask
+            )
+        else:
+            volume = wp.Volume.allocate_by_voxels(voxel_points=keys, voxel_size=voxel_size, device=device)
+        for _pad_i in range(int(padding_voxels)):
+            voxels = wp.empty((volume.get_voxel_count(),), dtype=wp.vec3i, device=device)
+            volume.get_voxels(voxels)
+            padded = wp.zeros((voxels.shape[0], 3, 3, 3), dtype=wp.vec3i, device=device)
+            wp.launch(pad_voxels, voxels.shape[0], (voxels, padded), device=device)
+            volume = wp.Volume.allocate_by_voxels(voxel_points=padded.flatten(), voxel_size=voxel_size, device=device)
+        voxels = wp.empty((volume.get_voxel_count(),), dtype=wp.vec3i, device=device)
+        volume.get_voxels(voxels)
+        cell_ijk = wp.empty(voxels.shape[0], dtype=wp.vec3i, device=device)
+        cell_environment = wp.empty(voxels.shape[0], dtype=wp.int32, device=device)
+        wp.launch(
+            _unshift_environment_voxel_kernel,
+            dim=voxels.shape[0],
+            inputs=[voxels, half_extent, stride, cell_ijk, cell_environment],
+            device=device,
+        )
+        return cell_ijk, cell_environment
+
+    def _active_grid_point_mask(
+        self,
+        positions: wp.array[wp.vec3],
+        flags: wp.array[wp.int32],
+        point_environment: wp.array | None,
+    ) -> wp.array[wp.int32] | None:
+        """Grid-point mask of :attr:`Config.grid_active_points` (``None`` when off); device only, no host sync."""
+        if not self._grid_active_points or positions.shape[0] == 0:
+            return None
+        device = positions.device
+        if self._active_point_mask is None or self._active_point_mask.shape[0] != positions.shape[0]:
+            self._active_point_mask = wp.empty(positions.shape[0], dtype=wp.int32, device=device)
+        worlds = max(1, int(self._environment_count or 1))
+        if self._active_point_counts is None or self._active_point_counts.shape[0] != worlds:
+            self._active_point_counts = wp.empty(worlds, dtype=wp.int32, device=device)
+        self._active_point_counts.zero_()
+        environment = point_environment if self._separate_worlds else None
+        wp.launch(
+            _active_grid_point_mask_kernel,
+            dim=positions.shape[0],
+            inputs=[positions, flags, int(newton.ParticleFlags.ACTIVE), environment],
+            outputs=[self._active_point_mask, self._active_point_counts],
+            device=device,
+        )
+        wp.launch(
+            _all_points_where_world_empty_kernel,
+            dim=positions.shape[0],
+            inputs=[environment, self._active_point_counts],
+            outputs=[self._active_point_mask],
+            device=device,
+        )
+        return self._active_point_mask
 
     def _update_grid_point_mask(
         self,
@@ -3467,6 +3674,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # fixed grid is static, the sparse grid is refreshed in place from the current
         # particles. Plain sparse (no rebuild support) reallocates the grid each step.
         sparse_plain = self.grid_type == "sparse" and not self._sparse_rebuildable and not self._separate_worlds
+        active_mask = (
+            self._active_grid_point_mask(grid_positions, grid_flags, grid_environment)
+            if self.grid_type == "sparse" and not self._sparse_rebuildable
+            else None
+        )
         if self._scratchpad.grid is not None and (self.grid_type == "fixed" or self._sparse_rebuildable):
             self._vdb_cache.hit = False
             grid = self._scratchpad.grid
@@ -3492,6 +3704,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             velocities=grid_velocities,
             dt=dt,
             voxel_size=float(self._mpm_model.voxel_size),
+            point_mask=active_mask,
         ):
             grid = self._scratchpad.grid
         else:
@@ -3503,6 +3716,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 padding_voxels=self._vdb_cache.effective_padding(self.grid_padding, sparse_plain=sparse_plain),
                 point_environment=grid_environment,
                 particle_range_scale=point_stride,
+                active_point_mask=active_mask,
             )
 
         # Build active partition. Plain sparse uses the whole grid; fixed and rebuildable
@@ -5531,6 +5745,80 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             use_nvtx=self._timers_use_nvtx,
             synchronize=not self._timers_use_nvtx,
         )
+
+
+@wp.kernel(enable_backward=False)
+def _shifted_environment_voxel_kernel(
+    positions: wp.array[wp.vec3],
+    point_environment: wp.array[wp.int32],
+    inv_voxel_size: float,
+    max_index: int,
+    stride: int,
+    out_keys: wp.array[wp.vec3i],
+):
+    i = wp.tid()
+    p = positions[i] * inv_voxel_size
+    # Non-finite or out-of-domain points map into their own world's index range (never into another world's)
+    if not (wp.isfinite(p[0]) and wp.isfinite(p[1]) and wp.isfinite(p[2])):
+        p = wp.vec3(0.0)
+    lim = float(max_index)
+    x = int(wp.floor(wp.clamp(p[0], -lim, lim) + 0.5))
+    y = int(wp.floor(wp.clamp(p[1], -lim, lim) + 0.5))
+    z = int(wp.floor(wp.clamp(p[2], -lim, lim) + 0.5))
+    out_keys[i] = wp.vec3i(x + point_environment[i] * stride, y, z)
+
+
+@wp.kernel(enable_backward=False)
+def _active_grid_point_mask_kernel(
+    positions: wp.array[wp.vec3],
+    flags: wp.array[wp.int32],
+    active_flag: int,
+    point_environment: wp.array[int],
+    mask: wp.array[wp.int32],
+    world_active_count: wp.array[wp.int32],
+):
+    """Mask of the active, finite grid points and their count per world."""
+    i = wp.tid()
+    p = positions[i]
+    on = (flags[i] & active_flag) != 0 and wp.isfinite(p[0]) and wp.isfinite(p[1]) and wp.isfinite(p[2])
+    world = int(0)
+    if point_environment:
+        world = point_environment[i]
+    if on:
+        mask[i] = 1
+        wp.atomic_add(world_active_count, world, 1)
+    else:
+        mask[i] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _all_points_where_world_empty_kernel(
+    point_environment: wp.array[int],
+    world_active_count: wp.array[wp.int32],
+    mask: wp.array[wp.int32],
+):
+    """A world without an active point keeps all its points (its grid is then the unmasked one)."""
+    i = wp.tid()
+    world = int(0)
+    if point_environment:
+        world = point_environment[i]
+    if world_active_count[world] == 0:
+        mask[i] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _unshift_environment_voxel_kernel(
+    voxels: wp.array[wp.vec3i],
+    half_extent: int,
+    stride: int,
+    cell_ijk: wp.array[wp.vec3i],
+    cell_environment: wp.array[wp.int32],
+):
+    i = wp.tid()
+    v = voxels[i]
+    env = (v[0] + half_extent) // stride
+    cell_ijk[i] = wp.vec3i(v[0] - env * stride, v[1], v[2])
+    cell_environment[i] = wp.int32(env)
 
 
 @wp.kernel(enable_backward=False)

@@ -4066,6 +4066,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         idp = self._idp
         if idp is not None:
+            # Body velocities the solve converged to (push-back reference and end frames)
+            idp.reference_body_velocity(state_in, rigidity_operator, scratch.impulse_field.dof_values)
             # In-place stepping overwrites the start positions during advection
             idp.snapshot(state_in)
             idp.begin_step(state_in, dt)

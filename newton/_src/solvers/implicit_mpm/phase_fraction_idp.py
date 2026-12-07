@@ -104,6 +104,7 @@ import time
 import numpy as np
 import warp as wp
 import warp.fem as fem
+import warp.sparse as wps
 from warp.fem import cache
 
 import newton
@@ -590,6 +591,7 @@ def swept_wall_pushback(
     body_q_end: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_com_end: wp.array[wp.vec3],
+    body_mass: wp.array[float],
     dt: float,
     voxel_size: float,
     positions: wp.array[wp.vec3],
@@ -599,6 +601,10 @@ def swept_wall_pushback(
     particle_wall_impulse: wp.array[wp.vec3],
     wall_contact_count: wp.array[int],
     regime_counts: wp.array[int],
+    split_body: wp.array[int],
+    split_dv: wp.array[wp.vec3],
+    contact_mass: wp.array[float],
+    contact_arm: wp.array[float],
 ):
     """Sweep each particle's step against the colliders of its world, in two regimes (single momentum source).
 
@@ -620,6 +626,13 @@ def swept_wall_pushback(
     change is booked once, as the momentum it loses at its standoff; the grid-node exchange of the native contact is a
     separate momentum transfer (nothing is counted twice). Granular and solid continua keep the two regimes.
     ``regime_counts``: corrections as [tunnel, sub-grid proximity, grid-resolved penetration].
+
+    Dynamic bodies (``body_mass > 0``): ``body_qd`` is the body velocity the grid solve converged to (the native
+    contact already moved the collider nodes with it, so the particles' G2P velocities are relative to it, see
+    :meth:`PhaseFractionIDP.reference_body_velocity`). The velocity change of a particle touching a single dynamic body
+    is not booked here: it is stored (``split_body``, ``split_dv``) with the contact mass and arm of the body
+    (``contact_mass``, ``contact_arm``) and booked by :func:`split_dynamic_wall_response`, scaled by the body's
+    mass-splitting factor (positions keep the full standoff correction).
     """
     i = wp.tid()
     if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0 or particle_mass[i] == 0.0:
@@ -643,6 +656,9 @@ def swept_wall_pushback(
         if projection_mask[i] != 0:
             resolved_radius = radius
     touched = bool(False)
+    # Velocity change against a single dynamic body, booked after the sweep with the body's mass-splitting factor
+    dyn_body = int(-1)
+    dyn_dv = wp.vec3(0.0)
 
     begin, count, shared = _world_collider_range(environment, collider)
     # A particle in a concave corner needs one correction per face meeting there (see _CORNER_PASSES)
@@ -770,7 +786,26 @@ def swept_wall_pushback(
                                     particle = collider.collider_particle_ids[vertex_begin + vertex]
                                     wp.atomic_add(particle_wall_impulse, particle, weight * impulse)
                         elif body >= 0:
-                            if body_wall_impulse:
+                            deferred = bool(False)
+                            if split_body and body_mass:
+                                if body_mass[body] > 0.0:
+                                    if dyn_body == -1:
+                                        dyn_body = body
+                                    if dyn_body == body:
+                                        dyn_dv += dv
+                                        deferred = True
+                                    elif dyn_body >= 0:
+                                        # A second dynamic body: this particle's exchanges are booked unsplit
+                                        held = -mass * dyn_dv
+                                        if body_wall_impulse:
+                                            wp.atomic_add(
+                                                body_wall_impulse,
+                                                dyn_body,
+                                                wp.spatial_vector(held, wp.cross(x - body_com_end[dyn_body], held)),
+                                            )
+                                        dyn_dv = wp.vec3(0.0)
+                                        dyn_body = -2
+                            if body_wall_impulse and not deferred:
                                 wp.atomic_add(
                                     body_wall_impulse,
                                     body,
@@ -784,6 +819,74 @@ def swept_wall_pushback(
         velocities[i] = v
         velocity_gradients[i] = vel_grad
         wp.atomic_add(wall_contact_count, 0, 1)
+        if split_body and dyn_body >= 0:
+            if wp.length_sq(dyn_dv) > 0.0:
+                split_body[i] = dyn_body
+                split_dv[i] = dyn_dv
+                arm = wp.cross(x - body_com_end[dyn_body], wp.normalize(dyn_dv))
+                wp.atomic_add(contact_mass, dyn_body, mass)
+                wp.atomic_add(contact_arm, dyn_body, mass * wp.dot(arm, arm))
+
+
+@wp.kernel
+def split_dynamic_wall_response(
+    split_body: wp.array[int],
+    split_dv: wp.array[wp.vec3],
+    particle_mass: wp.array[float],
+    positions: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    body_com_end: wp.array[wp.vec3],
+    contact_mass: wp.array[float],
+    contact_arm: wp.array[float],
+    velocities: wp.array[wp.vec3],
+    body_wall_impulse: wp.array[wp.spatial_vector],
+):
+    """Book the push-back exchanges with dynamic bodies, scaled by the body's Jacobi mass-splitting factor.
+
+    The push-back impulses act on the body after the MPM step (explicitly). A body error ``delta`` in the reference
+    velocity shows up as an approach ``delta`` of every contact particle; the inelastic response sends back
+    ``sum_p m_p (1/m_b + (r_p x d_p)^T I^-1 (r_p x d_p)) delta <= G delta`` with the bound
+    ``G = M_c / m_b + A_c lambda_max(I^-1)`` (``M_c = sum_p m_p`` the contact mass, ``A_c = sum_p m_p |r_p x d_p|^2``
+    its arm, ``d_p`` the direction of the particle's velocity change). Each exchange is scaled by ``s = 1 / (1 + G)``,
+    so the loop gain ``s G = G / (1 + G)`` stays below one for any contact mass (the two-body inelastic law of the
+    body against the contact layer, mass split over its particles). Particle and body take ``+-m_p s dv``
+    (momentum conserving); positions keep the full standoff correction of the sweep.
+    """
+    i = wp.tid()
+    b = split_body[i]
+    if b < 0:
+        return
+    _q, eig = wp.eig3(body_inv_inertia[b])
+    lam = wp.max(eig[0], wp.max(eig[1], eig[2]))
+    gain = contact_mass[b] / body_mass[b] + contact_arm[b] * wp.max(lam, 0.0)
+    s = 1.0 / (1.0 + gain)
+    dv = split_dv[i]
+    velocities[i] = velocities[i] + (s - 1.0) * dv
+    impulse = -particle_mass[i] * s * dv
+    if body_wall_impulse:
+        wp.atomic_add(body_wall_impulse, b, wp.spatial_vector(impulse, wp.cross(positions[i] - body_com_end[b], impulse)))
+
+
+@wp.kernel
+def converged_body_velocity(
+    body_qd: wp.array[wp.spatial_vector],
+    rigid_dq: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_qd_ref: wp.array[wp.spatial_vector],
+):
+    """Body velocity the grid solve converged to: ``qd + dq`` with ``dq = -IJtm lambda`` (blocks ``2b`` angular,
+    ``2b + 1`` linear, as :func:`rasterized_collisions.fill_collider_coupling_matrices`)."""
+    b = wp.tid()
+    qd = wp.spatial_vector()
+    if body_qd:
+        qd = body_qd[b]
+    v = wp.spatial_top(qd)
+    w = wp.spatial_bottom(qd)
+    if 2 * b + 1 < rigid_dq.shape[0] and body_mass[b] > 0.0:
+        w += rigid_dq[2 * b]
+        v += rigid_dq[2 * b + 1]
+    body_qd_ref[b] = wp.spatial_vector(v, w)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1369,7 +1472,6 @@ def cell_residuals(
     diagonal[cell] = 0.0
     if unknown[cell] == 0:
         return
-    r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
     d = float(0.0)
     dirichlet = int(0)
     for f in range(6):
@@ -1381,6 +1483,7 @@ def cell_residuals(
                 dirichlet = 1
             elif unknown[neighbor] == 0:
                 dirichlet = 1
+    r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
     residual[cell] = r
     diagonal[cell] = d
     world = cell_world[cell]
@@ -2029,6 +2132,16 @@ class PhaseFractionIDP:
                 wp.zeros(body_count, dtype=wp.spatial_vector) if self.pushback_enabled and body_count > 0 else None
             )
             self.particle_wall_impulse = None
+            # Converged body velocity of the grid solve (push-back wall velocity and end frames)
+            self.body_qd_ref = wp.zeros(body_count, dtype=wp.spatial_vector) if body_count > 0 else None
+            self._rigid_dq = None
+            self._qd_ref_valid = False
+            # Mass-split exchanges with dynamic bodies (see split_dynamic_wall_response)
+            split = self.pushback_enabled and body_count > 0
+            self.split_body = wp.full(particle_count if split else 0, -1, dtype=int)
+            self.split_dv = wp.zeros(particle_count if split else 0, dtype=wp.vec3)
+            self.contact_mass = wp.zeros(body_count if split else 0, dtype=float)
+            self.contact_arm = wp.zeros(body_count if split else 0, dtype=float)
             self.wall_contact_count = wp.zeros(1, dtype=int)
             # Push-back corrections of the last step: [tunnel, sub-grid proximity, grid-resolved penetration]
             self.pushback_regime_counts = wp.zeros(3, dtype=int)
@@ -2044,6 +2157,7 @@ class PhaseFractionIDP:
 
         self.profile: dict | None = None
         """Set to a dict to accumulate synchronized per-stage wall times [ms] (eager steps only)."""
+
         self.tolerance = 1.0
         self.max_iterations = 1
         self._cell_capacity = 0
@@ -2110,14 +2224,45 @@ class PhaseFractionIDP:
         """Positions at the start of the step (in-place stepping overwrites them during advection)."""
         wp.copy(self.x_start, state_in.particle_q)
 
+    def reference_body_velocity(self, state_in, rigidity_operator, collider_impulse):
+        """Body velocities the grid solve converged to, the reference of the push-back and of the end frames.
+
+        The rheology solve moves the dynamic colliders implicitly (``dq = -IJtm lambda``, ``collider_velocity += J dq``,
+        :func:`solve_rheology.apply_rigidity_operator`) but never writes the body velocity back, so the particles leave
+        G2P moving relative to ``qd + dq``. Measured against the input velocity instead, every contact particle would
+        show a spurious approach ``dq`` and send it back to the body as a push-back impulse. Rebuilt after the solve from
+        the total collider impulse (the iterates update impulses and collider velocities through the same affine map),
+        one sparse product and one small kernel, no host synchronization. Without a rigidity operator (no dynamic
+        collider) the input velocity is the reference.
+        """
+        self._qd_ref_valid = False
+        if self.body_qd_ref is None or rigidity_operator is None or state_in.body_qd is None:
+            return
+        _J, IJtm = rigidity_operator
+        rows = int(IJtm.nrow)
+        if self._rigid_dq is None or self._rigid_dq.shape[0] != rows:
+            self._rigid_dq = wp.zeros(rows, dtype=wp.vec3, device=self.device)
+        wps.bsr_mv(IJtm, x=collider_impulse, y=self._rigid_dq, alpha=-1.0, beta=0.0)
+        wp.launch(
+            converged_body_velocity,
+            dim=self.body_qd_ref.shape[0],
+            inputs=[state_in.body_qd, self._rigid_dq, self._solver._mpm_model.collider_body_mass],
+            outputs=[self.body_qd_ref],
+            device=self.device,
+        )
+        self._qd_ref_valid = True
+
+    def _reference_qd(self, state_in):
+        return self.body_qd_ref if self._qd_ref_valid else state_in.body_qd
+
     def begin_step(self, state_in, dt: float):
-        """Body frames at ``t_{n+1}`` and zeroed per-step accumulators."""
+        """Body frames at ``t_{n+1}`` (reference velocities) and zeroed per-step accumulators."""
         collider = self._solver._mpm_model.collider
         if self.body_q_end is not None and state_in.body_q is not None:
             wp.launch(
                 body_end_frames,
                 dim=self.body_q_end.shape[0],
-                inputs=[state_in.body_q, state_in.body_qd, collider.body_com, dt],
+                inputs=[state_in.body_q, self._reference_qd(state_in), collider.body_com, dt],
                 outputs=[self.body_q_end, self.body_com_end],
                 device=self.device,
             )
@@ -2130,6 +2275,10 @@ class PhaseFractionIDP:
                 self.particle_wall_impulse.zero_()
             self.wall_contact_count.zero_()
             self.pushback_regime_counts.zero_()
+            if self.split_body.shape[0] > 0:
+                self.split_body.fill_(-1)
+                self.contact_mass.zero_()
+                self.contact_arm.zero_()
         if self.transfer_mask_enabled:
             self.transfer_masked_count.zero_()
         if self.projection_enabled:
@@ -2183,6 +2332,12 @@ class PhaseFractionIDP:
     def _pushback(self, state_in, state_out, dt: float):
         solver = self._solver
         mpm_model = solver._mpm_model
+        split = (
+            self.split_body.shape[0] > 0
+            and mpm_model.collider_body_mass is not None
+            and mpm_model.collider_body_inv_inertia is not None
+            and self.body_com_end is not None
+        )
         wp.launch(
             swept_wall_pushback,
             dim=state_out.particle_q.shape[0],
@@ -2196,8 +2351,9 @@ class PhaseFractionIDP:
                 mpm_model.collider,
                 state_in.body_q,
                 self._end_frames(state_in),
-                state_in.body_qd,
+                self._reference_qd(state_in),
                 self.body_com_end,
+                mpm_model.collider_body_mass if split else None,
                 dt,
                 mpm_model.voxel_size,
             ],
@@ -2209,9 +2365,31 @@ class PhaseFractionIDP:
                 self.particle_wall_impulse,
                 self.wall_contact_count,
                 self.pushback_regime_counts,
+                self.split_body if split else None,
+                self.split_dv if split else None,
+                self.contact_mass if split else None,
+                self.contact_arm if split else None,
             ],
             device=self.device,
         )
+        if split:
+            wp.launch(
+                split_dynamic_wall_response,
+                dim=state_out.particle_q.shape[0],
+                inputs=[
+                    self.split_body,
+                    self.split_dv,
+                    solver.model.particle_mass,
+                    state_out.particle_q,
+                    mpm_model.collider_body_mass,
+                    mpm_model.collider_body_inv_inertia,
+                    self.body_com_end,
+                    self.contact_mass,
+                    self.contact_arm,
+                ],
+                outputs=[state_out.particle_qd, self.body_wall_impulse],
+                device=self.device,
+            )
 
     # -- density projection ---------------------------------------------------------------------------------------
 

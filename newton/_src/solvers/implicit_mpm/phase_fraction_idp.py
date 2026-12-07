@@ -1497,6 +1497,46 @@ def cell_residuals(
 
 
 @wp.kernel
+def world_residual_bound(
+    alpha_fluid: wp.array[float],
+    capacity: wp.array[float],
+    cell_world: wp.array[int],
+    world_bound_sq: wp.array[float],
+):
+    """Per world ``sum max(0, alpha_f - capacity)^2`` over the cells holding fluid: a bound of the CG's initial residual."""
+    cell = wp.tid()
+    world = cell_world[cell]
+    if world < 0 or alpha_fluid[cell] <= 0.0:
+        return
+    r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
+    if r > 0.0:
+        wp.atomic_add(world_bound_sq, world, r * r)
+
+
+@wp.kernel
+def settle_resolved_worlds(
+    alpha_fluid: wp.array[float],
+    capacity: wp.array[float],
+    cell_world: wp.array[int],
+    world_bound_sq: wp.array[float],
+    tolerance_sq: float,
+    near: wp.array[int],
+    max_residual: wp.array[float],
+    sum_residual: wp.array[float],
+):
+    """Cells of worlds within the tolerance leave the fluid neighbourhood (see ``PhaseFractionIDP._phase_fractions``)."""
+    cell = wp.tid()
+    world = cell_world[cell]
+    if world < 0 or world_bound_sq[world] > tolerance_sq:
+        return
+    near[cell] = 0
+    if alpha_fluid[cell] > 0.0:
+        r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
+        wp.atomic_max(max_residual, 0, r)
+        wp.atomic_add(sum_residual, 0, r)
+
+
+@wp.kernel
 def component_init(unknown: wp.array[int], component: wp.array[int]):
     """Each unknown cell starts as its own component (label = its cell index); other cells belong to none."""
     cell = wp.tid()
@@ -2456,6 +2496,7 @@ class PhaseFractionIDP:
             self.world_residual_sum = wp.zeros(world_count, dtype=float)
             self.world_unknown_count = wp.zeros(world_count, dtype=int)
             self.world_max_residual = wp.zeros(world_count, dtype=float)
+            self.world_bound_sq = wp.zeros(world_count, dtype=float)
             self.cg_rr = wp.zeros(world_count, dtype=float)
             self.cg_rz = wp.zeros(world_count, dtype=float)
             self.cg_rz_new = wp.zeros(world_count, dtype=float)
@@ -2659,8 +2700,16 @@ class PhaseFractionIDP:
             for _ in range(self.max_iterations):
                 cycle()
 
-    def _phase_fractions(self, state_in, positions, scratch):
-        """Cell fractions, face openness and over-density ``r`` of the IDP particles at ``positions``."""
+    def _phase_fractions(self, state_in, positions, scratch, settle: bool = True):
+        """Cell fractions, face openness and over-density ``r`` of the IDP particles at ``positions``.
+
+        With ``settle``, worlds whose over-density is already resolved are settled before the faces: the 2-norm
+        ``sum_c max(0, alpha_f - capacity)^2`` over every fluid cell bounds the CG's initial residual (the unknowns
+        are a subset of the fluid cells and the per-component zero-mean projection only shrinks it), so a world below
+        the tolerance ``q`` would stop at iteration 0 with a zero solution and move no particle. Its cells leave the
+        fluid neighbourhood (no faces, no unknowns), the rest of the step does nothing there, and its residuals are
+        reported in the ``max_residual`` / ``sum_residual`` diagnostics directly; positions are unchanged bit for bit.
+        """
         solver = self._solver
         mpm_model = solver._mpm_model
         device = self.device
@@ -2747,6 +2796,29 @@ class PhaseFractionIDP:
                             stage,
                         ],
                         outputs=[self.capacity],
+                        device=device,
+                    )
+            if settle and self.projection_enabled:
+                with self._stage("settle"):
+                    self.world_bound_sq.zero_()
+                    wp.launch(
+                        world_residual_bound,
+                        dim=cell_count,
+                        inputs=[self.alpha_fluid, self.capacity, self.cell_world],
+                        outputs=[self.world_bound_sq],
+                        device=device,
+                    )
+                    wp.launch(
+                        settle_resolved_worlds,
+                        dim=cell_count,
+                        inputs=[
+                            self.alpha_fluid,
+                            self.capacity,
+                            self.cell_world,
+                            self.world_bound_sq,
+                            self.tolerance * self.tolerance,
+                        ],
+                        outputs=[self.near_fluid, self.max_residual, self.sum_residual],
                         device=device,
                     )
             with self._stage("faces"):
@@ -2943,7 +3015,7 @@ class PhaseFractionIDP:
         """
         self.max_residual.zero_()
         self.sum_residual.zero_()
-        self._phase_fractions(state, state.particle_q, scratch)
+        self._phase_fractions(state, state.particle_q, scratch, settle=False)
         return self.world_max_residual.numpy().copy()
 
     def _volume_array(self):

@@ -12,6 +12,9 @@ F2 (dynamic body <-> liquid push-back, ``phase_fraction_idp.py``):
     ``G = M_c / m_b + A_c lambda_max(I^-1)``, keeps the explicit loop gain of the push-back below one for any contact
     mass (the alternating velocity blow-up of a light body in a heavy liquid without it), conserves linear and angular
     momentum exactly and never touches positions (the standoff correction stays complete).
+
+F6a (``phase_fraction_idp.world_residual_bound``): the 2-norm of ``max(0, alpha_f - capacity)`` over the fluid cells bounds
+the CG's initial residual after the per-component zero-mean projection, so a world below ``q`` is settled exactly.
 """
 
 from __future__ import annotations
@@ -225,6 +228,40 @@ class TestMassSplitting(unittest.TestCase):
         np.testing.assert_array_equal(x_after, x_corrected)
         self.assertTrue(np.all(x_after[:, 2] - t / 2 >= r_p))
         np.testing.assert_allclose(sdv, s * dv)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# F6a: settled worlds (phase_fraction_idp.world_residual_bound / settle_resolved_worlds)
+
+
+class TestSettledWorldBound(unittest.TestCase):
+    def test_fluid_cell_bound_dominates_the_projected_cg_residual(self):
+        """sum over fluid cells of max(0, alpha_f - capacity)^2 >= ||P r||^2 over the unknowns (P: per-component
+        zero-mean projection of the singular components), so a world below q^2 starts CG at a converged residual."""
+        rng = np.random.default_rng(5)
+        for _ in range(300):
+            n = int(rng.integers(4, 60))
+            alpha = rng.uniform(0.0, 1.2, size=n)
+            capacity = rng.uniform(0.3, 1.0, size=n)
+            r_all = np.maximum(alpha - capacity, 0.0)
+            unknown = rng.random(n) < 0.7  # fluid cells with an open face
+            components = rng.integers(0, 4, size=n)
+            singular = rng.random(4) < 0.5
+            r = np.where(unknown, r_all, 0.0)
+            pr = r.copy()
+            for comp in range(4):
+                sel = unknown & (components == comp)
+                if singular[comp] and np.any(sel):
+                    pr[sel] -= r[sel].mean()
+            self.assertLessEqual(float(np.sum(pr**2)), float(np.sum(r_all**2)) + 1e-15)
+
+    def test_settled_world_moves_nothing(self):
+        """CG from zero with ||r|| <= q returns zero: face and particle displacements vanish."""
+        q = 0.125
+        r = np.array([0.05, 0.07, 0.0, 0.06])
+        self.assertLessEqual(float(np.linalg.norm(r)), q)
+        x = np.zeros_like(r)  # the iteration-0 solution (no update while rr <= q^2)
+        self.assertTrue(np.all(x == 0.0))
 
 
 

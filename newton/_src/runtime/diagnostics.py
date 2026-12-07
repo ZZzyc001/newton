@@ -80,17 +80,11 @@ class AgentDiagnosticsContract:
         met = dict(metrics or {})
 
         # Emit proactive geometric/physical attribution signals directly from SceneDescriptor
-        if 0.0 < desc.min_clearance_to_voxel_ratio < 0.5 and "subvoxel_gap_detected" not in sigs:
-            sigs.append("subvoxel_gap_detected")
         if desc.impedance_ratio_Z >= 5.0 and "impedance_ratio_high" not in sigs:
             sigs.append("impedance_ratio_high")
 
         # Synthesize concrete high-level knobs & upstream modeling recommendations
         suggestions: list[str] = []
-        if "subvoxel_gap_detected" in sigs:
-            suggestions.append(
-                "Sub-voxel gap detected (clearance/dx < 0.5): refine MPM voxel_size or keep AnalyticSDFSealGPU active."
-            )
         if "precond_contraction_slow" in sigs:
             suggestions.append(
                 "Slow solver contraction: raise priority='high_fidelity' to enable SA-AMG / deeper V-Cycle smoothing."

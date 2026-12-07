@@ -29,6 +29,7 @@ from .engine import (
     StepHooks,
     StepReport,
     WillSimEngine,
+    continuum_clearance_gap_m,
     plan_scene,
     prepare_builder,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "TimeBreakdownMs",
     "UserPreference",
     "WillSimEngine",
+    "continuum_clearance_gap_m",
     "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
     "plan_scene",

@@ -70,7 +70,6 @@ class UserPreference:
 class DiscretizationPlan:
     elastic_element: str  # "sri_hex8" | "p1_tet" | "discrete_shell" | "none"
     mpm_p2g_mode: str  # "colored_8_block_gather" | "atomic_pic" | "none"
-    use_analytic_subvoxel_seal: bool
 
 
 @dataclass(frozen=True)
@@ -138,7 +137,7 @@ class PolicySynthesizer:
         domains = set(desc.domains_present)
         rationale: dict[str, str] = {}
 
-        # 1. Discretization selection (eliminate locking & sub-voxel leakage at the source)
+        # 1. Discretization selection (eliminate locking at the source; continuum walls are handled in the MPM step)
         if "elastic" in domains:
             if desc.max_aspect_ratio >= 3.0 or desc.max_poissons_ratio >= 0.42:
                 el_elem = "sri_hex8"
@@ -166,13 +165,6 @@ class PolicySynthesizer:
                 rationale["discretization.mpm_p2g"] = "Small non-deterministic particle cloud -> standard PIC."
         else:
             p2g_mode = "none"
-
-        use_seal = "mpm" in domains and (0.0 < desc.min_clearance_to_voxel_ratio < 0.5)
-        if use_seal:
-            rationale["discretization.subvoxel_seal"] = (
-                f"Sub-voxel clearance ratio ({desc.min_clearance_to_voxel_ratio:.3f} < 0.5) "
-                "-> enable AnalyticSDFSealGPU + conservative impulse harvest."
-            )
 
         # 2. Native-hierarchy preconditioner selection
         if "mpm" in domains:
@@ -316,7 +308,6 @@ class PolicySynthesizer:
             discretization=DiscretizationPlan(
                 elastic_element=el_elem,
                 mpm_p2g_mode=p2g_mode,
-                use_analytic_subvoxel_seal=use_seal,
             ),
             preconditioner=PreconditionerPlan(
                 mpm_solver=mpm_solver,

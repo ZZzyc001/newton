@@ -137,11 +137,7 @@ class MPMDomainAdapter:
         body_q_override: Any | None = None,
     ) -> None:
         import warp as wp
-        from .coupled_n_kernels import (
-            harvest_mpm_wrenches_zerocopy_kernel,
-            inject_analytic_seal_reaction_kernel,
-            inject_analytic_seal_wrench_kernel,
-        )
+        from .coupled_n_kernels import harvest_mpm_wall_impulses_kernel, harvest_mpm_wrenches_zerocopy_kernel
 
         raw_body_wrench.zero_()
         if H <= 0.0:
@@ -169,32 +165,18 @@ class MPMDomainAdapter:
                 ],
                 device=model.device,
             )
-        # Fold AnalyticSDFSealGPU residual reaction force into momentum-conserving coupling wrench
-        seal = getattr(self.solver, "_analytic_seal", None)
-        if seal is not None and int(getattr(seal, "n_slots", 0)) > 0:
-            # Oriented seal: full force + torque per dynamic body slot
-            wp.launch(
-                inject_analytic_seal_wrench_kernel,
-                dim=int(seal.n_slots),
-                inputs=[seal.slot_body, seal.reaction, model.body_inv_mass, raw_body_wrench],
-                device=model.device,
-            )
-        elif (
-            seal is not None
-            and getattr(seal.config, "piston_body_idx", -1) >= 0
-            and bool(getattr(seal.config, "piston_reaction_enabled", True))
-        ):
-            wp.launch(
-                inject_analytic_seal_reaction_kernel,
-                dim=1,
-                inputs=[
-                    int(seal.config.piston_body_idx),
-                    seal.piston_reaction_fz,
-                    model.body_inv_mass,
-                    raw_body_wrench,
-                ],
-                device=model.device,
-            )
+        # Swept wall push-back of the MPM step: the particles' reaction on the bodies, booked once per correction by the
+        # solver (no overlap with the grid collider impulses above), as a mean wrench over the slow window
+        collect = getattr(self.solver, "collect_wall_impulses", None)
+        if callable(collect):
+            body_wall_impulse, _particle_wall_impulse = collect()
+            if body_wall_impulse is not None and body_wall_impulse.shape[0] > 0:
+                wp.launch(
+                    harvest_mpm_wall_impulses_kernel,
+                    dim=min(int(body_wall_impulse.shape[0]), int(raw_body_wrench.shape[0])),
+                    inputs=[1.0 / float(H), body_wall_impulse, model.body_inv_mass, raw_body_wrench],
+                    device=model.device,
+                )
 
     def harvest_particle_forces(
         self,

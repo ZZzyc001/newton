@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .builders import coupled_builder, elastic_builder, mpm_builder, rigid_builder, routing, seal_builder
+from .builders import continuum_geometry, coupled_builder, elastic_builder, mpm_builder, rigid_builder, routing
 from .builders import legacy_calibration as LC
 from .builders import rigid_conditioning as RC
 from .builders.rigid_device import SLICE_HOLD_FAST, SLICE_HOLD_SLOW, SLICE_NONE
@@ -38,6 +38,7 @@ __all__ = [
     "StepHooks",
     "StepReport",
     "WillSimEngine",
+    "continuum_clearance_gap_m",
     "plan_scene",
     "prepare_builder",
 ]
@@ -111,21 +112,35 @@ def plan_scene(metadata: ModelMetadata, preference: Optional[UserPreference] = N
     )
 
 
+def continuum_clearance_gap_m(metadata: ModelMetadata, preference: UserPreference) -> Optional[float]:
+    """Rigid narrow-phase gap bound [m] of a rigid + continuum scene (``None`` when the scene has no clearance).
+
+    Half the smallest positive authored clearance between a dynamic body inside a continuum cavity and the
+    particle-colliding geometry around it (:func:`continuum_geometry.min_continuum_clearance_m`, evaluated at t0;
+    touching pairs are ignored). Two surfaces across a clearance ``c`` whose per-shape gaps add up to at most ``c``
+    form no speculative contact before they actually meet, so a body sliding in a bore is not braked by the far wall.
+    """
+    c = continuum_geometry.min_continuum_clearance_m(metadata, mpm_builder.voxel_size_m(metadata, preference))
+    return None if c is None else 0.5 * float(c)
+
+
 def prepare_builder(builder: Any, metadata: ModelMetadata, planned: PlannedScene) -> None:
-    """Backend-specific model conditioning applied to a single-world builder before ``finalize()``."""
+    """Backend-specific model conditioning applied to a single-world builder before ``finalize()``.
+
+    Rigid + MPM: every narrow-phase gap the builder carries is capped by :func:`continuum_clearance_gap_m`; the cap is
+    applied only where it is smaller than the gap already assigned (the front-end's gap on this route; the Stage 3.1
+    contact gap is derived for the Steel route).
+    """
     backend = planned.backend
     if backend == "steel":
         rigid_builder.prepare_steel_builder(builder, metadata, planned.preference)
     elif backend == "coupled_rigid_mpm":
-        if bool(planned.plan.discretization.use_analytic_subvoxel_seal):
-            min_gap = seal_builder.seal_feature_m(metadata, mpm_builder.voxel_size_m(metadata, planned.preference))
-            if min_gap is not None and min_gap > 0.0:
-                # Keep the narrow-phase gap below the sub-voxel clearance (no speculative wall-to-piston contacts)
-                tight_gap = float(min(LC.SEAL_RIGID_GAP_MAX_M, LC.SEAL_RIGID_GAP_FRACTION * min_gap))
-                if hasattr(builder, "rigid_gap"):
-                    builder.rigid_gap = tight_gap
-                if hasattr(builder, "shape_gap") and isinstance(builder.shape_gap, list):
-                    builder.shape_gap = [min(float(g), tight_gap) for g in builder.shape_gap]
+        bound = continuum_clearance_gap_m(metadata, planned.preference)
+        if bound is not None:
+            if hasattr(builder, "rigid_gap") and bound < float(builder.rigid_gap):
+                builder.rigid_gap = bound
+            if hasattr(builder, "shape_gap") and isinstance(builder.shape_gap, list):
+                builder.shape_gap = [min(float(g), bound) for g in builder.shape_gap]
     elif backend == "coupled_trimedia":
         coupled_builder.filter_suspended_container_planes(builder, metadata)
         if hasattr(builder, "color"):
@@ -757,7 +772,9 @@ class WillSimEngine:
             self.sim_time += dt
             if md.kinematic_bodies and hooks.host_kinematics is not None:
                 hooks.host_kinematics(self.sim_time)
-            mpm_builder.project_outside(self, dt)
+            if self.backend == "coupled_cloth_mpm":
+                # Proxy route only: the other continuum routes push particles back inside the MPM step
+                mpm_builder.project_outside(self, dt)
             if hooks.host_post is not None:
                 hooks.host_post(self.sim_time)
             # Poll per substep only for short chunks (no adapter-injected syncs in pure timing)

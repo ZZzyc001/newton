@@ -33,8 +33,6 @@ from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from .density_measurement import (
     feedback_offset_values_masked,
-    make_boundary_bias_cell_kernel,
-    make_particle_bias_kernel,
     critical_offset_values,
     deformed_particle_volumes,
     drop_shielded_contacts,
@@ -50,6 +48,7 @@ from .density_measurement import (
 )
 from .implicit_mpm_model import ImplicitMPMModel
 from .particle_surface_colliders import extrapolate_surface_sdf_into_colliders
+from .phase_fraction_idp import PhaseFractionIDP
 from .rasterized_collisions import (
     Collider,
     PicContactMotion,
@@ -1209,18 +1208,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Density measurements may change without prior notice.
         """
-        volume_recovery_boundary_mask: bool = dataclass_field(default=False, kw_only=True)
-        """Skip the volume-recovery correction of particles whose measurement touches a biased cell.
-
-        A cell is biased when it is partly solid or an analytic seal surface (:meth:`set_analytic_seal`) crosses
-        it; seal solids are also removed from the free space of the measurement. With the bias removed, the
-        target is the rest packing fraction of the particles (one for lattice-consistent seeding). Off by default
-        and not enabled by the WillSim builders, which keep the legacy grid-bias-compensating targets.
-
-        .. experimental::
-
-            Density-based divergence feedback may change without prior notice.
-        """
         critical_fraction_measurement: Literal["grid", "particle"] = dataclass_field(default="particle", kw_only=True)
         """Measurement of the packing fractions for :attr:`critical_fraction`.
 
@@ -1313,6 +1300,50 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             Isolated multi-world MPM configuration and behavior may change
             without prior notice.
+        """
+        particle_wall_pushback: bool = dataclass_field(default=False, kw_only=True)
+        """Sweep every advected particle against the colliders of its world inside the step.
+
+        Each step segment, from the particle position at the start of the step in the collider frame at the start of
+        the step to the advected position in the collider frame at the end of the step (body velocity integrated over
+        the step), is tested for tunnelling (ray) and proximity (closest point); the particle centre is put back at its
+        radius plus the face margin from the surface, the approaching relative velocity is removed with the face
+        friction, and the reaction is booked once per correction in :meth:`collect_wall_impulses`. It replaces the
+        post-step :meth:`project_outside` projection of WillSim scenes (one booking per correction, no double count).
+
+        .. experimental::
+
+            In-step particle wall push-back may change without prior notice.
+        """
+        density_projection: Literal["none", "idp"] = dataclass_field(default="none", kw_only=True)
+        """``"idp"`` restores the volume fraction of the particles selected by
+        :meth:`set_density_projection_particles` (all MPM particles by default) at the end of each step.
+
+        Cell volume fractions of the selected particles are compared with the space left free by the colliders, and
+        over-dense cells are spread by a Poisson displacement field (implicit density projection) applied to particle
+        positions only. Velocities are untouched. The native :attr:`volume_recovery_time` feedback is skipped for the
+        projected particles.
+
+        .. experimental::
+
+            Implicit density projection may change without prior notice.
+        """
+        idp_tolerance: float | None = dataclass_field(default=None, kw_only=True)
+        """Absolute residual tolerance of the density projection, a cell volume fraction. ``None`` uses the volume
+        fraction of the smallest projected particle, ``min(V_p) / voxel_size**3``."""
+        idp_max_iterations: int | None = dataclass_field(default=None, kw_only=True)
+        """Iteration cap of the density projection. ``None`` uses ``ceil((n / pi) ln(2 / q))`` with ``q`` the
+        tolerance and ``n`` the largest initial extent of the projected particles of a world, in voxels."""
+        thin_wall_transfer_mask: bool = dataclass_field(default=False, kw_only=True)
+        """Gather particle velocities only from grid nodes on the particle's side of thin collider walls.
+
+        A particle with a velocity node behind a collider surface, the node itself being outside every collider,
+        takes its velocity and velocity gradient from the remaining nodes, renormalized. Particles without such
+        nodes keep the native transfer. Not applied with GIMP integration.
+
+        .. experimental::
+
+            Thin-wall transfer masking may change without prior notice.
         """
 
         @classmethod
@@ -1878,8 +1909,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             if getattr(config, name) not in ("grid", "particle"):
                 raise ValueError(f"{name} must be 'grid' or 'particle', got {getattr(config, name)!r}")
         self._volume_recovery_measurement = config.volume_recovery_measurement
-        self._volume_recovery_boundary_mask = bool(config.volume_recovery_boundary_mask)
-        self._no_seal_prims: Any | None = None
         self._critical_fraction_measurement = config.critical_fraction_measurement
 
         self.velocity_basis = "Q1"
@@ -1895,7 +1924,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             halo=config.lazy_vdb_halo,
             domain_max_coord=config.domain_max_coord,
         )
-        self._analytic_seal: Any | None = None
         self.use_colored_p2g = bool(config.use_colored_p2g)
         self._colored_p2g: Any | None = None
         self.use_coarse_voxel_precond = bool(config.use_coarse_voxel_precond)
@@ -1990,14 +2018,72 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             else -1
         )
 
-    def set_analytic_seal(self, seal_config: Any | None) -> None:
-        """Attach (or clear) a zero-sync GPU analytic vessel/piston SDF particle seal."""
-        if seal_config is None:
-            self._analytic_seal = None
-        else:
-            from .analytic_sdf_seal import AnalyticSDFSealGPU
+        # Swept wall push-back, phase fractions + IDP, thin-wall transfer mask: all off by default, and then no
+        # buffer, launch or behaviour change. Buffers are created here, before callers can capture step().
+        if config.density_projection not in ("none", "idp"):
+            raise ValueError(f"density_projection must be 'none' or 'idp', got {config.density_projection!r}")
+        self._particle_wall_pushback = bool(config.particle_wall_pushback)
+        self._density_projection = config.density_projection
+        self._thin_wall_transfer_mask = bool(config.thin_wall_transfer_mask)
+        # Grid-level closure of walls thinner than the node spacing (rasterized_collisions.close_thin_wall_contacts)
+        # comes with the v1.1 wall treatment; off, the rasterization is unchanged
+        self._thin_wall_closure = self._particle_wall_pushback or self._thin_wall_transfer_mask
+        self._idp: PhaseFractionIDP | None = None
+        if self._particle_wall_pushback or self._density_projection == "idp" or self._thin_wall_transfer_mask:
+            self._idp = PhaseFractionIDP(
+                self,
+                pushback=self._particle_wall_pushback,
+                density_projection=self._density_projection == "idp",
+                transfer_mask=self._thin_wall_transfer_mask,
+                tolerance=config.idp_tolerance,
+                max_iterations=config.idp_max_iterations,
+            )
 
-            self._analytic_seal = AnalyticSDFSealGPU(seal_config, device=self.model.device)
+    def set_density_projection_particles(self, mask: wp.array | None, rest_volumes: wp.array | None = None) -> None:
+        """Select the particles of :attr:`Config.density_projection` (1 = projected).
+
+        Args:
+            mask: One integer per model particle, nonzero for the projected particles, or ``None`` for every MPM
+                particle (the default). The default tolerance and iteration cap are re-derived from the selection.
+                No effect unless ``Config.density_projection == "idp"``. Synchronizes the device; call it outside
+                graph capture.
+            rest_volumes: Optional liquid volume per model particle at rest density (``m_p / rho_0``), measured by
+                the phase fraction instead of the native cuboid volume ``8 r^3`` (they differ when the seeding
+                spacing is not ``2 r``).
+        """
+        if self._idp is None or not self._idp.projection_enabled:
+            return
+        self._idp.set_projection_mask(mask, rest_volumes)
+
+    def collect_wall_impulses(self) -> tuple[wp.array | None, wp.array | None]:
+        """Wall impulses of the swept push-back (:attr:`Config.particle_wall_pushback`) of the last step.
+
+        Returns:
+            ``(body_wall_impulse, particle_wall_impulse)``: per model body, the impulse [N s] the particles exerted
+            on the body during the last :meth:`step` call, as ``wp.spatial_vector(linear, angular)`` with the angular
+            part about the body center of mass at the end of the step; per model particle, the impulse on the
+            vertices of deformable colliders (``wp.vec3``). Entries are ``None`` when push-back is disabled, the model
+            has no body, or no collider is deformable. The arrays are zeroed at the start of each step and stay
+            valid across steps (no host synchronization); divide by the step length for a mean wrench.
+        """
+        if self._idp is None or not self._idp.pushback_enabled:
+            return None, None
+        return self._idp.body_wall_impulse, self._idp.particle_wall_impulse
+
+    def density_projection_diagnostics(self) -> dict:
+        """Device arrays describing the last push-back / density projection, read without host synchronization.
+
+        Keys (when enabled): ``max_residual`` and ``sum_residual`` (cell over-density ``max(0, alpha_f - capacity)``
+        before the solve), ``pcg_iterations``, ``pcg_residual_sq`` and ``pcg_tolerance_sq`` (per world),
+        ``clamped_count`` (particles whose displacement hit the half-cell bound), ``wall_contact_count`` (pushed-back
+        particles), ``pushback_regime_counts`` (push-back corrections: tunnel, sub-grid proximity, grid-resolved
+        penetration), ``transfer_masked_count`` (same-side transfers), the per-cell ``cell_alpha_fluid``,
+        ``cell_capacity`` and ``cell_cut`` (first ``cell_count`` entries), and the host values ``tolerance`` and
+        ``max_iterations``. Empty when every option is disabled.
+        """
+        if self._idp is None:
+            return {}
+        return self._idp.diagnostics()
 
     def colored_p2g_scatter(
         self,
@@ -2903,8 +2989,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         finally:
             collider.query_max_dist = prev_gap
-        if self._analytic_seal is not None:
-            self._analytic_seal.project(state_in, state_out, self.model, dt, accumulate=False, extrapolate_bodies=False)
 
     def update_particle_frames(
         self,
@@ -3766,12 +3850,23 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         self._save_for_next_warmstart(scratch, pic, last_step_data)
 
+        idp = self._idp
+        if idp is not None:
+            # In-place stepping overwrites the start positions during advection
+            idp.snapshot(state_in)
+            idp.begin_step(state_in, dt)
+
         # Update and advect particles
         self._update_particles(state_in, state_out, dt, pic, scratch)
 
-        # Optional analytic thin-wall vessel / moving-piston SDF seal (e.g., sub-voxel piston gaps)
-        if self._analytic_seal is not None:
-            self._analytic_seal.project(state_in, state_out, self.model, dt)
+        if idp is not None:
+            with self._timer("Wall push-back and density projection"):
+                if idp.transfer_mask_enabled:
+                    idp.same_side_transfer(state_in, state_out, dt, pic)
+                if idp.pushback_enabled:
+                    idp.pushback(state_in, state_out, dt)
+                if idp.projection_enabled:
+                    idp.project(state_in, state_out, scratch)
 
         # Save data for next step or further processing
         self._save_data(state_in, scratch, last_step_data, state_out)
@@ -3919,6 +4014,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 node_environment_offsets=scratch.collider_environment_offsets,
                 contact_gap=self._collider_contact_gap,
                 node_radii=node_radii,
+                thin_wall_closure=self._thin_wall_closure,
             )
 
             # normal interpolation
@@ -4415,28 +4511,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 inputs=[grid.cell_arg_value(device), *collider_inputs, model.voxel_size, masks],
                 device=device,
             )
-            cell_biased = None
-            if self._volume_recovery_boundary_mask and self._volume_recovery_time is not None:
-                # Seal solids leave the free space; partly solid and seal-crossed cells are flagged as biased
-                seal = self._analytic_seal
-                if seal is not None:
-                    prims, n_prims, seal_body_q = seal.prims, seal.n_prims, seal.body_q_or_fallback(state_in)
-                else:
-                    if self._no_seal_prims is None:
-                        from .analytic_sdf_seal import AnalyticSDFSealGPU, OrientedSealConfig  # noqa: PLC0415
-
-                        self._no_seal_prims = AnalyticSDFSealGPU(OrientedSealConfig(prims=[]), device=device)
-                    prims, n_prims = self._no_seal_prims.prims, 0
-                    seal_body_q = self._no_seal_prims.body_q_or_fallback(state_in)
-                cell_biased = fem.borrow_temporary(self.temporary_store, shape=grid.cell_count(), dtype=int, device=device)
-                wp.launch(
-                    make_boundary_bias_cell_kernel(grid),
-                    dim=grid.cell_count(),
-                    inputs=[grid.cell_arg_value(device), masks, prims, int(n_prims), seal_body_q, model.voxel_size],
-                    outputs=[cell_biased],
-                    device=device,
-                )
-
             fractions = {}
             for measurement in self._density_measurements():
                 measured = fem.borrow_temporary(self.temporary_store, shape=particle_count, dtype=float, device=device)
@@ -4537,24 +4611,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
         if self._volume_recovery_time is not None:
             recovery = (_recovery_fraction(self._volume_recovery_time, dt), self._volume_recovery_target)
-            if cell_biased is not None:
+            # Particles of the implicit density projection take no native recovery offset
+            idp_excluded = self._idp is not None and self._idp.projection_enabled
+            if idp_excluded:
                 particle_biased = fem.borrow_temporary(
                     self.temporary_store, shape=particle_count, dtype=int, device=device
                 )
-                wp.launch(
-                    make_particle_bias_kernel(grid),
-                    dim=particle_count,
-                    inputs=[
-                        grid.cell_arg_value(device),
-                        state_in.particle_q,
-                        model.material_particle_flags,
-                        environments,
-                        cell_biased,
-                        model.voxel_size,
-                    ],
-                    outputs=[particle_biased],
-                    device=device,
-                )
+                particle_biased.zero_()
+                self._idp.exclude_from_volume_recovery(particle_biased)
                 laws.append(
                     (
                         feedback_offset_values_masked,

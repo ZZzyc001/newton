@@ -7,6 +7,10 @@ Also owns the legacy proxy route for cloth + MPM scenes without dynamic rigid bo
 (``SolverCoupledProxy``; registered in :mod:`legacy_calibration` as ``CLOTH_MPM_PROXY_ROUTE``, retired in 3.4)
 and the suspended-container plane filter applied to tri-media builders. Recipes are pure Python;
 ``instantiate_*`` / ``filter_suspended_container_planes`` import Warp / Newton lazily.
+
+The rigid + MPM coupling (``rigid_mpm_recipe``) is derived from one world's physics with one rule for every scene: the
+added-mass relaxation ``omega = 1 / (1 + Z_b)`` and the MPM stride ``max(1, floor(T))`` of
+:func:`multirate.coupling_timescales`, rigid sub-cycling from the Stage 3.1 CFL bound, no coupling-acceleration clamp.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import legacy_calibration as LC
-from . import mpm_builder, rigid_builder, routing, seal_builder
+from . import mpm_builder, multirate, rigid_builder, routing
 from .elastic_builder import vbd_recipe
 
 __all__ = [
@@ -36,14 +40,22 @@ __all__ = [
 
 
 def suspended_container_min_equilibrium_bottom_z(md: Any) -> Optional[float]:
-    """Lowest static-equilibrium outer-bottom height [m] of open containers hung from the world by vertical springs."""
-    spring_by_body: Dict[int, Any] = {}
+    """Lowest static-equilibrium outer-bottom height [m] of open containers hung from the world by load-carrying springs.
+
+    A world-anchored 1-D spring along the unit axis ``a`` carries the gravity load component ``m (g . a)``: the
+    container settles by ``s = m (g . a) / k`` along ``a``, i.e. by ``s a_z`` in height. Springs with ``g . a = 0`` carry
+    no load and do not suspend the container (no axis threshold; a vertical spring gives the plain ``m g / k``).
+    """
+    g_vec = [float(v) for v in md.gravity[:3]]
+    spring_by_body: Dict[int, Tuple[Any, List[float]]] = {}
     for jnt in md.joints:
         if jnt.kind == "spring_1d" and jnt.parent_primitive == -1 and float(jnt.stiffness) > 0.0:
             ax = [float(v) for v in jnt.axis[:3]]
             norm = math.sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
-            if norm > LC.AXIS_NORM_EPS and abs(ax[2]) / norm >= LC.VERTICAL_AXIS_MIN_FRACTION:
-                spring_by_body[int(jnt.child_primitive)] = jnt
+            if norm > LC.AXIS_NORM_EPS:
+                a_hat = [v / norm for v in ax]
+                if sum(g * a for g, a in zip(g_vec, a_hat)) != 0.0:
+                    spring_by_body[int(jnt.child_primitive)] = (jnt, a_hat)
     if not spring_by_body:
         return None
 
@@ -72,54 +84,59 @@ def suspended_container_min_equilibrium_bottom_z(md: Any) -> Optional[float]:
     for p_i, p in enumerate(md.primitives):
         if p.is_static or p.kind != "open_box" or p_i not in spring_by_body:
             continue
-        jnt = spring_by_body[p_i]
+        jnt, a_hat = spring_by_body[p_i]
         d = p.dims or {}
         lz = float((d.get("inner_size_m") or LC.SUSPENDED_DEFAULT_INNER_SIZE_M)[2])
         wt = float(d.get("wall_thickness_m", LC.SUSPENDED_DEFAULT_WALL_THICKNESS_M))
         z_in_init = float(p.pos[2]) if bool(d.get("origin_bottom", True)) else float(p.pos[2]) - 0.5 * lz
-        eq_bot = z_in_init - (m_load * g_mag) / float(jnt.stiffness) - wt
+        settle = m_load * sum(g * a for g, a in zip(g_vec, a_hat)) / float(jnt.stiffness)
+        eq_bot = z_in_init + settle * a_hat[2] - wt
         min_eq_bot = eq_bot if min_eq_bot is None else min(min_eq_bot, eq_bot)
     return min_eq_bot
 
 
-def rigid_mpm_recipe(desc: Any, plan: Any) -> Dict[str, Any]:
-    """Grid conditioning and multi-rate coupling configuration for rigid (MuJoCo) + MPM coupling."""
-    use_seal = bool(plan.discretization.use_analytic_subvoxel_seal)
-    is_unconstrained_large_fsi = (
-        (not use_seal)
-        and int(desc.num_articulations) == 0
-        and int(desc.num_particles) >= LC.MPM_LARGE_FSI_PARTICLE_THRESHOLD
-    )
-    cp = plan.coupling
-    Z_val = float(desc.impedance_ratio_Z)
-    if use_seal:
-        coupling = {
-            "initial_substeps": max(LC.SEAL_COUPLING_MIN_SUBSTEPS, int(cp.initial_substeps_M)),
-            "mpm_stride": 1,
-            "added_mass_omega": LC.SEAL_ADDED_MASS_OMEGA_HIGH_Z if Z_val >= LC.SEAL_HIGH_IMPEDANCE_Z else LC.RIGID_MPM_ADDED_MASS_OMEGA,
-            "max_coupling_accel": LC.SEAL_MAX_COUPLING_ACCEL,
-            "dynamic_multirate": False,
-            "extrap_beta": float(cp.extrap_beta),
-        }
-    elif is_unconstrained_large_fsi:
-        coupling = {
-            "initial_substeps": 1,
-            "mpm_stride": LC.LARGE_FSI_MPM_STRIDE,
-            "added_mass_omega": LC.RIGID_MPM_ADDED_MASS_OMEGA,
-            "max_coupling_accel": LC.RIGID_MPM_MAX_COUPLING_ACCEL,
-            "dynamic_multirate": False,
-            "extrap_beta": LC.LARGE_FSI_EXTRAP_BETA,
-        }
-    else:
-        coupling = {
-            "initial_substeps": max(1, int(cp.initial_substeps_M)),
-            "mpm_stride": max(1, int(cp.mpm_stride)),
-            "added_mass_omega": LC.RIGID_MPM_ADDED_MASS_OMEGA,
-            "max_coupling_accel": LC.RIGID_MPM_MAX_COUPLING_ACCEL,
-            "dynamic_multirate": True,
-            "extrap_beta": float(cp.extrap_beta),
-        }
-    return {"use_seal": use_seal, "large_fsi": is_unconstrained_large_fsi, "coupling": coupling}
+def rigid_mpm_recipe(md: Any, desc: Any, plan: Any, pref: Any, dx: float) -> Dict[str, Any]:
+    """Multi-rate coupling of rigid (MuJoCo) + MPM from one world's physics (one rule for every scene).
+
+    - ``added_mass_omega = 1`` (no under-relaxation): the implicit MPM solve already carries every dynamic collider's
+      mass and inertia (its collider rigidity operator), so the harvested impulse is the implicitly coupled impulse of
+      the window; relaxing it by ``1 / (1 + Z_b)`` would divide the added-mass reaction a second time (v1.1 A/B, job
+      9608805: ``1 / (1 + Z_b)`` left a piston carrying a liquid column under-supported and ejected it);
+    - ``mpm_stride = 1`` when ``Z_b = m_a / m_b >= 1`` (added mass at least the body's own mass: the held fluid force
+      of a multi-step window is an explicit staggered coupling, unconditionally unstable once the added-mass ratio
+      reaches one — Causin, Gerbeau & Nobile 2005), else ``max(1, floor(T))``, ``T = min(T_adv, T_int)`` (one cell of
+      advection or a resolved interface mode per slow window at the fast step ``h``); ``Z_b`` is the added-mass ratio
+      of the body catching the continuum (:func:`multirate.coupling_timescales`: a container carries all the continuum,
+      a confined piston its column, an immersed body its displaced volume); the same ``Z_b`` sets the pressure
+      tolerance of ``mpm_builder.pressure_iteration_budget``;
+    - rigid sub-cycling: initial factor ``max(plan M, K0)`` and cap ``K_max`` of the Stage 3.1 CFL bound
+      (``rigid_builder.cfl_recipe``); the hotspot scheduler runs only when the cap leaves room above the initial factor;
+    - window force: zero-order hold (``extrap_beta = 0``): the window's implicit MPM impulse is applied as its average
+      force over the rigid sub-steps, which returns exactly the exchanged impulse; extrapolating the unrelaxed
+      impulse history (``beta = 1/2``) amplifies its step-to-step noise (v1.1 job 9608969: a spring-supported body in
+      liquid with two rigid sub-steps per MPM step diverged at ``beta = 1/2, omega = 1``);
+    - no coupling-acceleration clamp (``max_coupling_accel = 0``): the relaxation alone keeps the iteration contractive.
+
+    The world count never enters (``desc`` is accepted for the plan's impedance invariants only).
+    """
+    del desc
+    h = float(pref.substep_dt_s)
+    ts = multirate.coupling_timescales(md, float(dx), h)
+    cfl = rigid_builder.cfl_recipe(md, pref)
+    explicit_window_stable = float(ts["Z_b"]) < 1.0
+    stride = max(1, int(math.floor(float(ts["T"])))) if explicit_window_stable else 1
+    initial = max(1, int(plan.coupling.initial_substeps_M), int(cfl["k0"]))
+    cap = max(initial, int(cfl["k_max"]))
+    coupling = {
+        "initial_substeps": initial,
+        "max_substeps": cap,
+        "mpm_stride": stride,
+        "added_mass_omega": 1.0,
+        "max_coupling_accel": 0.0,
+        "dynamic_multirate": cap > initial,
+        "extrap_beta": 0.0,
+    }
+    return {"timescales": ts, "cfl_k0": int(cfl["k0"]), "cfl_k_max": int(cfl["k_max"]), "coupling": coupling}
 
 
 def trimedia_contact_stiffness(md: Any, pref: Any, *, n_cloth_w: int) -> Optional[float]:
@@ -207,47 +224,24 @@ def filter_suspended_container_planes(builder: Any, md: Any) -> bool:
 
 
 def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
-    """``SolverCoupledN`` over ``SolverMuJoCo`` (rigid) + ``SolverImplicitMPM`` (+ analytic seal)."""
+    """``SolverCoupledN`` over ``SolverMuJoCo`` (rigid) + ``SolverImplicitMPM`` (v1.1 push-back + density projection)."""
     import newton  # noqa: PLC0415
 
     m = engine.model
     md = engine.metadata
     desc = engine.descriptor
-    recipe = mpm_builder.mpm_recipe(md, engine.preference, engine.volume_recovery_time_s)
+    pref = engine.preference
+    rr = rigid_mpm_recipe(md, desc, engine.plan, pref, mpm_builder.voxel_size_m(md, pref))
+    cc = rr["coupling"]
+    recipe = mpm_builder.continuum_boundary_recipe(
+        md,
+        mpm_builder.mpm_recipe(
+            md, pref, engine.volume_recovery_time_s, desc=desc, mpm_stride=cc["mpm_stride"], z_ratio=rr["timescales"]["Z_b"],
+            rheology_solver=str(engine.plan.preconditioner.mpm_solver),
+        ),
+    )
     engine.mpm_recipe = recipe
-    rr = rigid_mpm_recipe(desc, engine.plan)
-    use_seal = rr["use_seal"]
-    # Seal geometry only the general discovery expresses (rotated / cylindrical bores, pistons on any axis): oriented
-    # primitives with force + torque reactions and the Stage 3.3 derived MPM recipe (no legacy seal configuration
-    # exists for it); everything else keeps the axis-aligned configuration and the legacy MPM recipes below
-    disc = seal_builder.oriented_seal_discovery(md, float(recipe["voxel_size"])) if use_seal else None
-    if disc is not None:
-        recipe = mpm_builder.oriented_seal_mpm_recipe(
-            md, engine.preference, engine.volume_recovery_time_s, disc, desc=desc,
-            mpm_stride=rr["coupling"]["mpm_stride"], piston_coupling=bool(disc.get("has_dynamic_piston")),
-        )
-        engine.mpm_recipe = recipe
-        mc = mpm_builder.make_config(engine, recipe)
-        mpm_builder.apply_masked_volume_recovery(engine, mc)
-    else:
-        mc = mpm_builder.make_config(engine, recipe)
-        if use_seal:
-            # Confined sub-voxel vessels: tighter pressure convergence and finer grid with grid-bias volume recovery
-            mc.voxel_size = min(float(mc.voxel_size), LC.SEAL_VOXEL_SIZE_MAX_M)
-            mc.max_iterations = max(int(mc.max_iterations), LC.SEAL_MPM_MIN_ITERATIONS)
-            mc.tolerance = min(float(mc.tolerance), LC.SEAL_MPM_TOLERANCE)
-            if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-                mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.SEAL_VOLUME_RECOVERY_TIME_MAX_S)
-            if hasattr(mc, "volume_recovery_target"):
-                mc.volume_recovery_target = LC.SEAL_VOLUME_RECOVERY_TARGET
-        elif rr["large_fsi"]:
-            mc.max_iterations = min(int(mc.max_iterations), LC.LARGE_FSI_MPM_MAX_ITERATIONS)
-            if hasattr(mc, "volume_recovery_time") and getattr(mc, "volume_recovery_time", None) is not None:
-                mc.volume_recovery_time = min(float(mc.volume_recovery_time), LC.LARGE_FSI_VOLUME_RECOVERY_TIME_MAX_S)
-            if hasattr(mc, "volume_recovery_target"):
-                mc.volume_recovery_target = LC.LARGE_FSI_VOLUME_RECOVERY_TARGET
-        else:
-            mc.max_iterations = min(int(mc.max_iterations), LC.RIGID_MPM_MAX_ITERATIONS)
+    mc = mpm_builder.make_config(engine, recipe)
     mjc = rigid_builder.mujoco_recipe(md, engine.preference, use_mujoco_contacts=False)
     engine.mujoco_cfg = mjc
     rigid_s = rigid_builder.configure_mujoco_guards(
@@ -260,25 +254,16 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         )
     )
     mpm_s = newton.solvers.SolverImplicitMPM(model=m, config=mc)
-    if disc is not None and hasattr(mpm_s, "set_analytic_seal"):
-        mpm_builder.attach_oriented_seal(engine, mpm_s, disc)
-    elif use_seal and hasattr(mpm_s, "set_analytic_seal"):
-        seal_kw = seal_builder.analytic_seal_kwargs(md, float(mc.voxel_size))
-        if seal_kw is not None:
-            seal_builder.instantiate_seal(mpm_s, seal_kw)
-            engine.extra["analytic_seal_active"] = True
-            engine.extra["analytic_seal_side"] = str(seal_kw["piston_side"])
-            engine.extra["analytic_seal_bottom"] = bool(seal_kw["seal_bottom"])
+    mpm_builder.set_projection_particles(engine, mpm_s)
 
     pipe = newton.CollisionPipeline(m, soft_contact_max=0)
     from newton._src.solvers.coupled import MultiRateConfig, SolverCoupledN  # noqa: PLC0415
 
     cp = engine.plan.coupling
-    cc = rr["coupling"]
     cfg = MultiRateConfig(
         initial_substeps=cc["initial_substeps"],
         min_substeps=1,
-        max_substeps=LC.RIGID_MPM_MAX_SUBSTEPS,
+        max_substeps=cc["max_substeps"],
         dynamic_multirate=cc["dynamic_multirate"],
         added_mass_omega=cc["added_mass_omega"],
         max_coupling_accel=cc["max_coupling_accel"],
@@ -292,7 +277,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         extrap_beta=cc["extrap_beta"],
         robin_impedance_gain=float(cp.robin_impedance_gain),
         anderson_window=int(cp.anderson_window),
-        audit_conservation=bool(use_seal),
+        audit_conservation=False,
     )
     coupled = SolverCoupledN(
         m,
@@ -302,6 +287,13 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         config=cfg,
     )
     engine.extra["coupled_active_tier"] = str(coupled.active_tier)
+    ts = rr["timescales"]
+    engine.extra["rigid_mpm_coupling"] = {
+        **{k: cc[k] for k in ("initial_substeps", "max_substeps", "mpm_stride", "added_mass_omega", "dynamic_multirate")},
+        "Z_b": round(float(ts["Z_b"]), 6),
+        "T": round(float(ts["T"]), 6),
+        "v_ref_m_s": round(float(ts["v_ref_m_s"]), 6),
+    }
     return coupled, pipe
 
 

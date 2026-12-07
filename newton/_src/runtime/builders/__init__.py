@@ -9,8 +9,9 @@ Submodules:
 - ``routing``: Layer 2 backend routing from neutral metadata;
 - ``rigid_builder``: ``SolverSteel`` / ``SolverMuJoCo`` + collision pipeline, explicit springs, contacts;
 - ``elastic_builder``: ``SolverElasticOGC`` (incl. Tier C) and ``SolverVBD``;
-- ``seal_builder``: analytic sub-voxel vessel seals;
-- ``mpm_builder``: ``SolverImplicitMPM`` configuration and post-step projection;
+- ``continuum_geometry``: continuum cavities, clearances and confined pistons from authored geometry;
+- ``multirate``: B-invariant multi-rate coupling recipes (reference speed, added-mass ratios, time scales);
+- ``mpm_builder``: ``SolverImplicitMPM`` configuration (pressure budget, wall push-back, density projection);
 - ``coupled_builder``: ``SolverCoupledN`` stacks and the legacy cloth + continuum proxy route.
 
 Recipes are pure Python/NumPy; ``instantiate_*`` functions import Warp / Newton lazily, so importing this
@@ -18,11 +19,12 @@ package never imports Warp.
 """
 
 __all__ = [
+    "continuum_geometry",
     "coupled_builder",
     "elastic_builder",
     "legacy_calibration",
     "mpm_builder",
+    "multirate",
     "rigid_builder",
     "routing",
-    "seal_builder",
 ]

@@ -606,6 +606,143 @@ def rasterize_collider_kernel(
 
 
 @wp.kernel
+def close_thin_wall_contacts(
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    voxel_size: float,
+    dt: float,
+    node_positions: wp.array[wp.vec3],
+    node_environment_offsets: wp.array[int],
+    node_volumes: wp.array[float],
+    node_radii: wp.array[float],
+    collider_sdf: wp.array[float],
+    collider_velocity: wp.array[wp.vec3],
+    collider_normals: wp.array[wp.vec3],
+    collider_friction: wp.array[float],
+    collider_adhesion: wp.array[float],
+    collider_ids: wp.array[int],
+):
+    """Close the contacts of collider nodes next to walls thinner than the node spacing.
+
+    Grid nodes never move, so a wall lying between two nodes leaves both outside every solid with a positive gap
+    that never closes: the native contact stays inactive and the velocity solve sees no wall there. For a node
+    outside every solid (``0 < sdf``) with a surface within one cell, the six axis segments of one cell length to
+    the neighbouring lattice points are cast against the colliders of the node's world, each in its body frame at
+    the step-start pose. A segment that crosses a surface while its far end is outside every solid too crosses a
+    wall thinner than the segment (a thick wall has the far end inside, and its own inner nodes carry the native
+    contact). The nearest such crossing closes the node's contact: distance 0, the hit face normal oriented toward
+    the node, the collider velocity at the crossing point (as :func:`collision_sdf`), and the friction, adhesion and
+    id of the hit face's collider and material, so dynamic bodies take the reaction through the rigidity operator
+    and the impulse harvest like any contact. Nodes inside a solid and nodes without a surface within one cell are
+    left as rasterized. The one-cell segment and the closed distance are structural.
+    """
+    i = wp.tid()
+    x = node_positions[i]
+    if x[0] == fem.OUTSIDE:
+        return
+    sdf = collider_sdf[i]
+    if node_radii:
+        sdf += node_radii[i]
+    if sdf <= 0.0 or sdf > voxel_size:
+        return
+
+    environment = int(_ALL_COLLIDER_WORLDS)
+    if node_environment_offsets:
+        environment = environment_from_offsets(i, node_environment_offsets)
+    shared_worlds = environment == _ALL_COLLIDER_WORLDS
+    query_begin = int(0)
+    query_count = collider.collider_mesh.shape[0]
+    if not shared_worlds:
+        query_begin = collider.world_collider_offsets[environment]
+        query_count = collider.world_collider_offsets[environment + 1] - query_begin
+
+    best_t = float(voxel_size)
+    best_collider = int(_NULL_COLLIDER_ID)
+    best_face = int(-1)
+    best_u = float(0.0)
+    best_v = float(0.0)
+    best_direction = wp.vec3(0.0)
+    for query_offset in range(query_count):
+        stable_collider_id = query_offset
+        if not shared_worlds:
+            stable_collider_id = collider.world_collider_ids[query_begin + query_offset]
+        mesh = collider.collider_mesh[stable_collider_id]
+        body_id = collider.collider_body_index[stable_collider_id]
+        b_xform = wp.transform_identity()
+        if body_id >= 0:
+            b_xform = body_q[body_id]
+        b_rot = wp.transform_get_rotation(b_xform)
+        x_local = wp.quat_rotate_inv(b_rot, x - wp.transform_get_translation(b_xform))
+        for f in range(6):
+            axis = f // 2
+            step = wp.where(f % 2 == 0, 1.0, -1.0)
+            direction = wp.vec3(
+                wp.where(axis == 0, step, 0.0), wp.where(axis == 1, step, 0.0), wp.where(axis == 2, step, 0.0)
+            )
+            ray = wp.mesh_query_ray(mesh, x_local, wp.quat_rotate_inv(b_rot, direction), voxel_size)
+            if ray.result and ray.t < best_t:
+                far_sdf, _n, _v, _c, _m = collision_sdf(
+                    x + voxel_size * direction, environment, collider, body_q, body_qd, body_q_prev, dt
+                )
+                if far_sdf > 0.0:
+                    best_t = ray.t
+                    best_collider = stable_collider_id
+                    best_face = ray.face
+                    best_u = ray.u
+                    best_v = ray.v
+                    best_direction = direction
+
+    if best_collider == _NULL_COLLIDER_ID:
+        return
+
+    mesh = collider.collider_mesh[best_collider]
+    body_id = collider.collider_body_index[best_collider]
+    face_normal = wp.mesh_eval_face_normal(mesh, best_face)
+    closest_point = wp.mesh_eval_position(mesh, best_face, best_u, best_v)
+    sdf_vel = wp.mesh_eval_velocity(mesh, best_face, best_u, best_v)
+    if body_id >= 0:
+        # Same rigid velocity at the crossing point as collision_sdf
+        b_xform = body_q[body_id]
+        b_rot = wp.transform_get_rotation(b_xform)
+        sdf_vel = wp.quat_rotate(b_rot, sdf_vel)
+        face_normal = wp.quat_rotate(b_rot, face_normal)
+        if body_q_prev:
+            closest_point_world = wp.transform_point(b_xform, closest_point)
+            closest_point_world_prev = wp.transform_point(body_q_prev[body_id], closest_point)
+            sdf_vel += (closest_point_world - closest_point_world_prev) / dt
+        if body_qd:
+            b_v = wp.spatial_top(body_qd[body_id])
+            b_w = wp.spatial_bottom(body_qd[body_id])
+            b_com = collider.body_com[body_id]
+            com_offset_cur = wp.quat_rotate(b_rot, closest_point - b_com)
+            ang_vel = wp.length(b_w)
+            angle_delta = ang_vel * dt
+            if angle_delta > _SMALL_ANGLE_EPS:
+                b_rot_delta = wp.quat_from_axis_angle(b_w / ang_vel, angle_delta)
+                com_offset_next = wp.quat_rotate(b_rot_delta, com_offset_cur)
+                sdf_vel += b_v + (com_offset_next - com_offset_cur) / dt
+            else:
+                sdf_vel += b_v + wp.cross(b_w, com_offset_cur)
+    # The node lies against the segment direction from the crossing point
+    normal = wp.normalize(face_normal)
+    if wp.dot(normal, best_direction) > 0.0:
+        normal = -normal
+
+    local_material_id = collider.face_material_index[collider.collider_face_offset[best_collider] + best_face]
+    local_material_id = wp.clamp(local_material_id, 0, collider.collider_material_count[best_collider] - 1)
+    material_id = collider.collider_material_offset[best_collider] + local_material_id
+
+    collider_sdf[i] = 0.0
+    collider_normals[i] = normal
+    collider_velocity[i] = sdf_vel
+    collider_friction[i] = collider.material_friction[material_id]
+    collider_adhesion[i] = collider.material_adhesion[material_id] * dt * node_volumes[i] / voxel_size
+    collider_ids[i] = best_collider
+
+
+@wp.kernel
 def point_contact_radii(
     collider_space_node: wp.array[int],
     evaluation_particle: wp.array[int],
@@ -1389,6 +1526,7 @@ def rasterize_collider(
     *,
     contact_gap: float = 0.0,
     node_radii: wp.array | None = None,
+    thin_wall_closure: bool = False,
 ):
     """Rasterize collider signed-distance, normals, velocity, and material onto grid nodes.
 
@@ -1418,6 +1556,8 @@ def rasterize_collider(
         contact_gap: Minimum contact activation distance [m].
         node_radii: Per-node radius subtracted from the signed distance, or ``None`` for none.
             Point contacts pass the radius of their particle, so particles rest on their surface.
+        thin_wall_closure: Also close the contacts of nodes next to walls thinner than the node spacing
+            (:func:`close_thin_wall_contacts`).
     """
     collision_node_count = collider_position_field.dof_values.shape[0]
 
@@ -1461,6 +1601,32 @@ def rasterize_collider(
             collider_ids,
         ],
     )
+
+    if thin_wall_closure:
+        wp.launch(
+            close_thin_wall_contacts,
+            dim=collision_node_count,
+            inputs=[
+                collider,
+                body_q,
+                body_qd,
+                body_q_prev,
+                voxel_size,
+                dt,
+                collider_position_field.dof_values,
+                node_environment_offsets,
+                collider_node_volume,
+                node_radii,
+            ],
+            outputs=[
+                collider_distance_field.dof_values,
+                collider_velocity,
+                collider_normal_field.dof_values,
+                collider_friction,
+                collider_adhesion,
+                collider_ids,
+            ],
+        )
 
 
 def interpolate_collider_normals(

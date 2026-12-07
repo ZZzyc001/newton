@@ -42,6 +42,26 @@ def harvest_mpm_wrenches_zerocopy_kernel(
 
 
 @wp.kernel
+def harvest_mpm_wall_impulses_kernel(
+    inv_H: float,
+    body_wall_impulse: wp.array[wp.spatial_vector],
+    body_inv_mass: wp.array[float],
+    out_raw_wrench: wp.array[wp.spatial_vector],
+):
+    """Mean wrench of the MPM swept wall push-back impulses (linear, angular about the COM) on dynamic bodies."""
+    b = wp.tid()
+    if b >= body_inv_mass.shape[0] or body_inv_mass[b] <= 0.0:
+        return
+    j = body_wall_impulse[b]
+    finite = True
+    for k in range(6):
+        if not wp.isfinite(j[k]):
+            finite = False
+    if finite:
+        wp.atomic_add(out_raw_wrench, b, j * inv_H)
+
+
+@wp.kernel
 def relax_and_apply_wrench_kernel(
     omega: float,
     max_accel: float,
@@ -260,47 +280,6 @@ def rewind_restore_particle_qd_kernel(
     if im <= 0.0:
         return
     particle_qd[p] = particle_qd[p] + (scale_dt * im) * eff_particle_f[p]
-
-
-@wp.kernel
-def inject_analytic_seal_reaction_kernel(
-    piston_body_idx: int,
-    seal_reaction_fz: wp.array[float],
-    body_inv_mass: wp.array[float],
-    out_raw_wrench: wp.array[wp.spatial_vector],
-):
-    """Fold AnalyticSDFSealGPU piston reaction force into raw body wrench (exact Newton 3rd law)."""
-    tid = wp.tid()
-    if tid != 0 or piston_body_idx < 0 or piston_body_idx >= body_inv_mass.shape[0]:
-        return
-    if body_inv_mass[piston_body_idx] <= 0.0:
-        return
-    fz = seal_reaction_fz[0]
-    if wp.isfinite(fz) and fz != 0.0:
-        wp.atomic_add(out_raw_wrench, piston_body_idx, wp.spatial_vector(0.0, 0.0, fz, 0.0, 0.0, 0.0))
-
-
-@wp.kernel
-def inject_analytic_seal_wrench_kernel(
-    slot_body: wp.array[int],
-    reaction: wp.array[wp.spatial_vector],
-    body_inv_mass: wp.array[float],
-    out_raw_wrench: wp.array[wp.spatial_vector],
-):
-    """Fold each oriented-seal reaction slot (force, torque about the COM) into its dynamic body's raw wrench."""
-    s = wp.tid()
-    b = slot_body[s]
-    if b < 0 or b >= body_inv_mass.shape[0]:
-        return
-    if body_inv_mass[b] <= 0.0:
-        return
-    r = reaction[s]
-    finite = True
-    for k in range(6):
-        if not wp.isfinite(r[k]):
-            finite = False
-    if finite:
-        wp.atomic_add(out_raw_wrench, b, r)
 
 
 @wp.kernel

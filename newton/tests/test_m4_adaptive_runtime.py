@@ -120,7 +120,7 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         self.assertEqual(plan.preconditioner.rigid_pgs_mode, "parallel_global_jacobi")
         self.assertLess(plan.buffers.rigid_contact_max, 30_000)
 
-    def test_compact_vs_diffuse_coupling_tier_and_subvoxel_seal(self):
+    def test_compact_vs_diffuse_coupling_tier_and_deterministic_p2g(self):
         # Compact high-impedance smooth interface -> Tier C exact local Schur
         desc_c = self.intro.SceneIntrospector.inspect_arrays(
             domains_present=("rigid", "elastic"),
@@ -133,12 +133,11 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         plan_c = self.pol.PolicySynthesizer.synthesize(desc_c)
         self.assertEqual(plan_c.coupling.tier, "tier_c_local_schur")
 
-        # Diffuse high-impedance non-smooth fluid-cloth + sub-voxel gap -> Tier B + AnalyticSDFSealGPU + 8-Color P2G
+        # Diffuse high-impedance non-smooth fluid-cloth -> Tier B + 8-Color P2G (continuum walls are handled inside the
+        # MPM step since v1.1: the plan carries no seal switch)
         desc_b = self.intro.SceneIntrospector.inspect_arrays(
             domains_present=("mpm", "cloth"),
             num_particles=200_000,
-            voxel_size_m=0.015,
-            min_gap_m=0.001,
             fluid_density_kg_m3=1000.0,
             fluid_volume_m3=0.05,
             body_masses=np.array([1.0]),
@@ -147,7 +146,8 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         )
         plan_b = self.pol.PolicySynthesizer.synthesize(desc_b, self.pol.UserPreference(require_determinism=True))
         self.assertEqual(plan_b.coupling.tier, "tier_b_robin_anderson")
-        self.assertTrue(plan_b.discretization.use_analytic_subvoxel_seal)
+        self.assertNotIn("use_analytic_subvoxel_seal", plan_b.to_dict()["discretization"])
+        self.assertNotIn("min_clearance_to_voxel_ratio", desc_b.to_dict())
         self.assertEqual(plan_b.discretization.mpm_p2g_mode, "colored_8_block_gather")
         self.assertEqual(plan_b.preconditioner.mpm_solver, "coarse_voxel_vcycle_pcg")
 
@@ -161,8 +161,6 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
             body_masses=np.array([50.0]),
             fluid_density_kg_m3=1000.0,
             fluid_volume_m3=0.002,
-            voxel_size_m=0.02,
-            min_gap_m=0.002,
             num_particles=50_000,
         )
         plan = self.pol.PolicySynthesizer.synthesize(desc)
@@ -201,7 +199,7 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
             metrics={"vdb_hit_rate": 0.91},
         )
         payload = json.loads(report.to_json())
-        self.assertIn("subvoxel_gap_detected", payload["health_signals"])
+        self.assertNotIn("subvoxel_gap_detected", payload["health_signals"])
         self.assertIn("contact_buffer_resized", payload["health_signals"])
         self.assertIn("interface_conservation_drift", payload["health_signals"])
         self.assertGreaterEqual(len(payload["actionable_knobs"]["recommended_actions"]), 3)

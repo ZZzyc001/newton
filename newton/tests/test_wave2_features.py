@@ -27,7 +27,6 @@ def _load_module(name: str, rel_path: str):
 
 _mr_mod = _load_module("_w2_multirate_scheduler", "coupled/multirate_scheduler.py")
 _hex_mod = _load_module("_w2_hex8_sri", "elastic_ogc/hex8_sri.py")
-_seal_mod = _load_module("_w2_analytic_sdf_seal", "implicit_mpm/analytic_sdf_seal.py")
 _ogc_mod = _load_module("_w2_ogc_contact", "elastic_ogc/ogc_contact.py")
 
 # Load solver_elastic_ogc pure-CPU helpers via temporary package stubs (no warp needed on CPU)
@@ -55,8 +54,6 @@ MultiRateScheduler = _mr_mod.MultiRateScheduler
 build_hex_box_cpu = _hex_mod.build_hex_box_cpu
 edges_from_hexes = _hex_mod.edges_from_hexes
 precompute_hex8_sri_shape_grads_cpu = _hex_mod.precompute_hex8_sri_shape_grads_cpu
-AnalyticVesselSealConfig = _seal_mod.AnalyticVesselSealConfig
-project_particles_analytic_seal_cpu = _seal_mod.project_particles_analytic_seal_cpu
 eval_ogc_cubic_barrier_cpu = _ogc_mod.eval_ogc_cubic_barrier_cpu
 eval_ogc_point_tri_bary_cpu = _ogc_mod.eval_ogc_point_tri_bary_cpu
 eval_ogc_seg_seg_params_cpu = _ogc_mod.eval_ogc_seg_seg_params_cpu
@@ -64,100 +61,6 @@ eval_tri_svk_plane_stress_cpu = _eo_mod.eval_tri_svk_plane_stress_cpu
 
 
 class TestWave2Features(unittest.TestCase):
-    def test_analytic_vessel_seal_config_defaults(self):
-        cfg = AnalyticVesselSealConfig(
-            box_min=(-0.21, -0.10, 0.0),
-            box_max=(0.21, 0.10, 0.60),
-            baffle_min=(-0.01, -0.10, 0.06),
-            baffle_max=(0.01, 0.10, 0.60),
-            piston_body_idx=0,
-            piston_xy_min=(-0.21, -0.10),
-            piston_xy_max=(-0.01, 0.10),
-            piston_local_z_bottom=-0.01,
-            piston_local_z_top=0.01,
-            piston_side="top",
-            margin=0.001,
-        )
-        self.assertEqual(cfg.piston_body_idx, 0)
-        self.assertAlmostEqual(cfg.margin, 0.001)
-        self.assertLess(cfg.box_min[0], cfg.box_max[0])
-
-    def test_bidirectional_piston_seal_momentum_conservation(self):
-        dt = 0.004
-        # Case 1: Top-pushing piston (fluid below piston, upward reaction Fz > 0)
-        cfg_top = AnalyticVesselSealConfig(
-            box_min=(-0.158, -0.07, 0.0),
-            box_max=(0.158, 0.07, 0.34),
-            piston_body_idx=0,
-            piston_xy_min=(-0.158, -0.07),
-            piston_xy_max=(-0.018, 0.07),
-            piston_local_z_bottom=-0.022,
-            piston_local_z_top=0.022,
-            piston_side="top",
-            seal_bottom=True,
-            margin=0.001,
-        )
-        bq = np.array([[ -0.088, 0.0, 0.17 ]])
-        bqd = np.array([[ 0.0, 0.0, -0.05 ]])
-        pq = np.array([[-0.08, 0.0, 0.155], [0.08, 0.0, 0.16]])  # left leaks above cap, right is free
-        pqd = np.array([[0.0, 0.0, 0.20], [0.0, 0.0, 0.10]])
-        pm = np.array([0.05, 0.05])
-        q_out, v_out, fz_top = project_particles_analytic_seal_cpu(pq, pqd, pm, bq, bqd, cfg_top, dt)
-        z_cap_exp = 0.17 + (-0.05) * dt - 0.022 - 0.001
-        self.assertAlmostEqual(float(q_out[0, 2]), z_cap_exp, places=7)
-        self.assertAlmostEqual(float(v_out[0, 2]), -0.05, places=7)
-        self.assertAlmostEqual(float(q_out[1, 2]), 0.16, places=7)  # right chamber untouched
-        self.assertGreater(fz_top, 0.0)
-        # Exact Newton 3rd law: delta_p_fluid + fz * dt == 0
-        dp_fluid = float(np.sum(pm * (v_out[:, 2] - pqd[:, 2])))
-        self.assertAlmostEqual(dp_fluid + fz_top * dt, 0.0, places=12)
-
-        # Case 2: Bottom-supporting piston in open-bottom shaft (fluid above piston, downward reaction Fz < 0)
-        cfg_bot = AnalyticVesselSealConfig(
-            box_min=(-0.08, -0.08, 0.02),
-            box_max=(0.08, 0.08, 0.38),
-            piston_body_idx=0,
-            piston_xy_min=(-0.08, -0.08),
-            piston_xy_max=(0.08, 0.08),
-            piston_local_z_bottom=-0.022,
-            piston_local_z_top=0.022,
-            piston_side="bottom",
-            seal_bottom=False,
-            margin=0.001,
-        )
-        bq2 = np.array([[0.0, 0.0, 0.12]])
-        bqd2 = np.array([[0.0, 0.0, 0.0]])
-        pq2 = np.array([[0.0, 0.0, 0.135], [0.0795, 0.0, 0.140]])  # both below z_floor=0.143
-        pqd2 = np.array([[0.0, 0.0, -0.04], [0.0, 0.0, -0.06]])
-        pm2 = np.array([0.10, 0.10])
-        q2_out, v2_out, fz_bot = project_particles_analytic_seal_cpu(pq2, pqd2, pm2, bq2, bqd2, cfg_bot, dt)
-        z_floor_exp = 0.12 + 0.022 + 0.001
-        self.assertAlmostEqual(float(q2_out[0, 2]), z_floor_exp, places=7)
-        self.assertAlmostEqual(float(q2_out[1, 2]), z_floor_exp, places=7)
-        self.assertAlmostEqual(float(v2_out[0, 2]), 0.0, places=7)
-        self.assertLess(fz_bot, 0.0)
-        dp_fluid2 = float(np.sum(pm2 * (v2_out[:, 2] - pqd2[:, 2])))
-        self.assertAlmostEqual(dp_fluid2 + fz_bot * dt, 0.0, places=12)
-
-        # Case 3: Both sides sealed simultaneously
-        cfg_both = AnalyticVesselSealConfig(
-            box_min=(-0.10, -0.10, 0.0),
-            box_max=(0.10, 0.10, 0.40),
-            piston_body_idx=0,
-            piston_xy_min=(-0.10, -0.10),
-            piston_xy_max=(0.10, 0.10),
-            piston_local_z_bottom=-0.02,
-            piston_local_z_top=0.02,
-            piston_side="both",
-            margin=0.001,
-        )
-        pq3 = np.array([[0.0, 0.0, 0.11], [0.0, 0.0, 0.13]])  # 0.11 <= mid(0.12) -> cap; 0.13 > mid -> floor
-        pqd3 = np.array([[0.0, 0.0, 0.10], [0.0, 0.0, -0.10]])
-        q3_out, v3_out, fz_both = project_particles_analytic_seal_cpu(pq3, pqd3, pm2, bq2, bqd2, cfg_both, dt)
-        self.assertAlmostEqual(float(q3_out[0, 2]), 0.12 - 0.02 - 0.001, places=7)
-        self.assertAlmostEqual(float(q3_out[1, 2]), 0.12 + 0.02 + 0.001, places=7)
-        self.assertAlmostEqual(fz_both, 0.0, places=10)  # symmetric opposing impulses cancel exactly
-
     def test_multirate_config_graph_pool_telemetry(self):
         cfg = MultiRateConfig(initial_substeps=2, min_substeps=1, max_substeps=4, enable_fast_graph=True)
         sched = MultiRateScheduler(cfg)
@@ -248,55 +151,6 @@ class TestWave2Features(unittest.TestCase):
         self.assertLess(g0, 0.0)
         self.assertGreater(h0, 0.0)
         self.assertEqual(eval_ogc_cubic_barrier_cpu(0.002, 0.002, 100.0), (0.0, 0.0, 0.0))
-
-    def test_analytic_seal_swept_baffle_and_utube_underflow(self) -> None:
-        # Case 1: Full-height 3 mm thin baffle reached to floor (v*dt = 10 mm > 3 mm thickness)
-        cfg_full = AnalyticVesselSealConfig(
-            box_min=(-0.25, -0.08, 0.0),
-            box_max=(0.25, 0.08, 0.20),
-            baffle_min=(0.0385, -0.08, 0.0),
-            baffle_max=(0.0415, 0.08, 0.20),
-            piston_body_idx=-1,
-            seal_bottom=True,
-            seal_top=False,
-            margin=0.00075,
-        )
-        # Particle jumps completely across the 3 mm baffle in one step (x: 0.035 -> 0.045)
-        q_prev = np.array([[0.035, 0.0, 0.05], [0.045, 0.0, 0.05]], dtype=np.float64)
-        q_curr = np.array([[0.045, 0.0, 0.05], [0.035, 0.0, 0.05]], dtype=np.float64)
-        v_curr = np.array([[2.4, 0.0, 0.0], [-2.4, 0.0, 0.0]], dtype=np.float64)
-        m_arr = np.array([0.001, 0.001], dtype=np.float64)
-        q_new, v_new, fz = project_particles_analytic_seal_cpu(
-            q_curr, v_curr, m_arr, None, None, cfg_full, dt=1.0 / 240.0, prev_particle_q=q_prev
-        )
-        self.assertAlmostEqual(fz, 0.0, places=9)
-        self.assertLessEqual(float(q_new[0, 0]), 0.0385 - 0.00075 + 1e-9)
-        self.assertLessEqual(float(v_new[0, 0]), 0.0)
-        self.assertGreaterEqual(float(q_new[1, 0]), 0.0415 + 0.00075 - 1e-9)
-        self.assertGreaterEqual(float(v_new[1, 0]), 0.0)
-
-        # Case 2: Elevated U-tube baffle (bottom passage z < 0.04) must permit horizontal underflow
-        cfg_utube = AnalyticVesselSealConfig(
-            box_min=(-0.20, -0.08, 0.0),
-            box_max=(0.20, 0.08, 0.25),
-            baffle_min=(-0.005, -0.08, 0.04),
-            baffle_max=(0.005, 0.08, 0.25),
-            piston_body_idx=-1,
-            seal_bottom=True,
-            seal_top=False,
-            margin=0.001,
-        )
-        q_prev_u = np.array([[-0.010, 0.0, 0.02], [-0.010, 0.0, 0.12]], dtype=np.float64)
-        q_curr_u = np.array([[0.010, 0.0, 0.02], [0.010, 0.0, 0.12]], dtype=np.float64)
-        v_curr_u = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
-        q_new_u, v_new_u, _ = project_particles_analytic_seal_cpu(
-            q_curr_u, v_curr_u, m_arr, None, None, cfg_utube, dt=1.0 / 240.0, prev_particle_q=q_prev_u
-        )
-        # Under-baffle particle passes cleanly; upper-chamber particle is blocked at left face
-        self.assertAlmostEqual(float(q_new_u[0, 0]), 0.010, places=9)
-        self.assertAlmostEqual(float(v_new_u[0, 0]), 1.0, places=9)
-        self.assertLessEqual(float(q_new_u[1, 0]), -0.005 - 0.001 + 1e-9)
-        self.assertLessEqual(float(v_new_u[1, 0]), 0.0)
 
     def test_batched_elastic_domain_adapter_contract(self) -> None:
         import inspect

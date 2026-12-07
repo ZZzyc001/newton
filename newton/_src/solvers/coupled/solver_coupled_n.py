@@ -473,25 +473,15 @@ class SolverCoupledN:
         contacts: Any,
         dt: float,
     ) -> bool:
-        import warp as wp
-
         if not self.slow_domains:
             return False
         run_now, stride = self.scheduler.should_run_slow_domain()
         if run_now:
             H_slow = float(dt) * float(stride)
-            # Snapshot true (un-rewound) body_qd so analytic sub-voxel seals never see rewound v_free
-            if self._ref_body_qd is not None and state_in.body_qd is not None:
-                wp.copy(self._ref_body_qd, state_in.body_qd)
             rewound_b = self._rewind_bodies(state_in, -H_slow) if bool(self.config.rewind_bodies) else False
             rewound_p = self._rewind_particles(state_in, -H_slow) if bool(self.config.rewind_particles) else False
-            bound_seals: list[Any] = []
             try:
                 for dom in self.slow_domains:
-                    seal = getattr(getattr(dom, "solver", None), "_analytic_seal", None)
-                    if seal is not None and self._ref_body_qd is not None and hasattr(seal, "body_qd_override"):
-                        seal.body_qd_override = self._ref_body_qd
-                        bound_seals.append(seal)
                     if dom.domain_kind == "mpm" and self._n_cloth > 0 and hasattr(dom, "sync_deformable_colliders"):
                         dom.sync_deformable_colliders(state_in)
                     dom.step_domain(state_in, state_out, control, contacts, H_slow)
@@ -513,8 +503,6 @@ class SolverCoupledN:
                                 self._raw_particle_f,
                             )
             finally:
-                for seal in bound_seals:
-                    seal.body_qd_override = None
                 if rewound_b:
                     self._rewind_bodies(state_in, H_slow)
                 if rewound_p:
@@ -685,11 +673,14 @@ class SolverCoupledN:
         _run_fast_body()
 
     def _post_step_project_mpm(self, state_out: Any) -> None:
-        """Project active MPM fluid particles outside updated t+dt rigid and cloth surfaces."""
+        """Project active MPM fluid particles outside updated t+dt rigid and cloth surfaces.
+
+        Skipped for MPM solvers that push particles back inside their step (``Config.particle_wall_pushback``).
+        """
         if not bool(self.config.project_mpm_outside):
             return
         for dom in self.slow_domains:
-            if dom.domain_kind != "mpm":
+            if dom.domain_kind != "mpm" or bool(getattr(dom.solver, "_particle_wall_pushback", False)):
                 continue
             proj = getattr(dom.solver, "project_outside", None)
             if not callable(proj):

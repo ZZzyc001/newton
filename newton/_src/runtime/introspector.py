@@ -154,7 +154,6 @@ class SceneDescriptor:
     domains_present: tuple[str, ...] = ("rigid",)
     # Geometry invariants
     max_aspect_ratio: float = 1.0
-    min_clearance_to_voxel_ratio: float = 1.0  # < 0.5 signals sub-voxel thin gap
     char_length_m: float = 0.1
     # Material & coupling invariants
     stiffness_contrast: float = 1.0  # E_max / E_min
@@ -207,8 +206,6 @@ class SceneIntrospector:
         contact_gap_m: float | None = None,
         fluid_density_kg_m3: float = 0.0,
         fluid_volume_m3: float = 0.0,
-        voxel_size_m: float = 0.0,
-        min_gap_m: float | None = None,
         slow_dt_s: float = 0.0,
         fast_dt_s: float = 0.0,
         num_worlds: int = 1,
@@ -241,12 +238,6 @@ class SceneIntrospector:
             stiff_contrast = 1.0
 
         max_nu = max((float(nu) for nu in (poissons_ratios or [0.30])), default=0.30)
-
-        # Sub-voxel clearance ratio delta / dx
-        if min_gap_m is not None and voxel_size_m > 0.0:
-            clearance_ratio = float(min_gap_m) / float(voxel_size_m)
-        else:
-            clearance_ratio = 1.0
 
         masses = np.asarray(body_masses, dtype=np.float64) if body_masses is not None else np.zeros(0)
         dyn_masses = masses[masses > 0.0]
@@ -311,7 +302,6 @@ class SceneIntrospector:
         return SceneDescriptor(
             domains_present=tuple(dict.fromkeys(domains_present)),
             max_aspect_ratio=round(aspect, 4),
-            min_clearance_to_voxel_ratio=round(clearance_ratio, 4),
             char_length_m=round(char_len, 5),
             stiffness_contrast=round(stiff_contrast, 4),
             max_poissons_ratio=round(max_nu, 4),
@@ -351,7 +341,7 @@ class SceneIntrospector:
             if model is None:
                 raise ValueError("SceneIntrospector.inspect requires metadata or a model")
             return cls.inspect_model(model)
-        from .builders import elastic_builder, mpm_builder, rigid_builder, rigid_conditioning, routing, seal_builder  # noqa: PLC0415
+        from .builders import elastic_builder, rigid_builder, rigid_conditioning, routing  # noqa: PLC0415
         from .policy import UserPreference  # noqa: PLC0415
 
         md = metadata
@@ -385,21 +375,15 @@ class SceneIntrospector:
         # Continuum invariants
         f_rho = 0.0
         f_vol = 0.0
-        voxel_size = 0.0
         n_fluid_particles = 0
         for fl in md.fluids:
             f_rho = max(f_rho, float(fl.density_kg_m3))
             dx = max(float(fl.particle_spacing_m), LC.INTROSPECT_SPACING_FLOOR_M)
-            voxel_size = max(voxel_size, LC.INTROSPECT_VOXEL_PER_SPACING * dx)
             bmin = fl.init_box_min
             bmax = fl.init_box_max
             vol_box = max(0.0, (bmax[0] - bmin[0]) * (bmax[1] - bmin[1]) * (bmax[2] - bmin[2]))
             f_vol += vol_box
             n_fluid_particles += int(round(vol_box / max(dx ** 3, LC.INTROSPECT_PARTICLE_VOLUME_FLOOR_M3)))
-        if routing.uses_mpm_grid(md):
-            voxel_size = float(mpm_builder.voxel_size_m(md, pref))
-
-        min_gap = seal_builder.seal_feature_m(md, voxel_size)
 
         # Deformable invariants (authored geometry + material constants)
         def_verts = deformable_geometry_points(md)
@@ -435,8 +419,6 @@ class SceneIntrospector:
             contact_gap_m=rigid_gap_m,
             fluid_density_kg_m3=f_rho,
             fluid_volume_m3=f_vol,
-            voxel_size_m=voxel_size,
-            min_gap_m=min_gap,
             slow_dt_s=float(pref.substep_dt_s),
             fast_dt_s=float(pref.substep_dt_s),
             num_worlds=n_worlds,

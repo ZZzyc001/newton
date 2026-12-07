@@ -41,7 +41,8 @@ def _load_runtime():
     rt = importlib.import_module(f"{PKG}.runtime")
     mods = {
         name: importlib.import_module(f"{PKG}.runtime.builders.{name}")
-        for name in ("legacy_calibration", "routing", "rigid_builder", "elastic_builder", "seal_builder", "mpm_builder", "coupled_builder")
+        for name in ("legacy_calibration", "routing", "rigid_builder", "elastic_builder", "continuum_geometry", "multirate",
+                     "mpm_builder", "coupled_builder")
     }
     return rt, mods
 
@@ -239,7 +240,7 @@ class TestWillSimEngineContract(unittest.TestCase):
             ["discretization", "preconditioner", "coupling", "buffers", "graph_ownership", "rationale", "backend"],
         )
         whitelist = {
-            "DiscretizationPlan": {"elastic_element", "mpm_p2g_mode", "use_analytic_subvoxel_seal"},
+            "DiscretizationPlan": {"elastic_element", "mpm_p2g_mode"},
             "PreconditionerPlan": {"mpm_solver", "elastic_precond", "elastic_sa_omega", "elastic_max_precond_reuse",
                                    "rigid_pgs_mode", "rigid_deterministic_sort", "world_pruning_mode"},
             "CouplingPlan": {"tier", "initial_substeps_M", "mpm_stride", "extrap_beta", "robin_impedance_gain", "anderson_window"},
@@ -266,8 +267,9 @@ class TestWillSimEngineContract(unittest.TestCase):
     def test_legacy_calibration_registry_shape(self):
         LC = self.LC
         reg = LC.registry()
-        # 275 constants ported; Stages 3.1 (46) and 3.2 (55) retired theirs, 3.2 added 4 non-retiring policy entries
-        self.assertGreater(len(reg), 150)
+        # 275 constants ported; Stages 3.1 (46) and 3.2 (55) retired theirs, 3.2 added 4 non-retiring policy entries;
+        # v1.1 retired the 37 "3.3" entries, the 9 rigid + MPM "3.4" ones and 2 non-retiring seal-clearance conventions
+        self.assertEqual(len(reg), 131)
         origin_re = re.compile(r"^(willsim|newton)_adapter\.py:\d+ @cef0c17c$")
         permanent_origin_re = re.compile(r"^[a-z_]+\.py:\d+ @cef0c17c$")
         for name, entry in reg.items():
@@ -284,25 +286,26 @@ class TestWillSimEngineContract(unittest.TestCase):
         # Stages 3.1 and 3.2 retired every rigid / elastic / OGC / Tier C calibration constant
         self.assertEqual([n for n, e in reg.items() if e.retire_in in ("3.1", "3.2")], [])
         expected = {
-            "MPM_LARGE_FSI_PARTICLE_THRESHOLD": 15000, "SEAL_VOLUME_RECOVERY_TARGET": 0.91,
-            "LARGE_FSI_VOLUME_RECOVERY_TARGET": 0.96, "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
+            "TRIMEDIA_MPM_STRIDE_LARGE_BATCH": 4, "TRIMEDIA_MPM_STRIDE_BATCH": 2,
             "TRIMEDIA_LARGE_BATCH_WORLDS": 64, "OGC_NEWTON_TEMPLATES": (2, 4, 6),
-            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0, "MPM_BAFFLE_VOXEL_FLOOR_M": 0.008,
+            "TRIMEDIA_VBD_MIN_ITERATIONS": 32, "TRIMEDIA_ANDERSON_WINDOW": 0,
             "CLOTH_MPM_PROXY_ROUTE": True,
         }
         for name, val in expected.items():
             self.assertEqual(getattr(LC, name), val, name)
             self.assertIs(type(getattr(LC, name)), type(val), name)
-        # Stage 3.3 could not retire the seal activation / MPM budget / volume-recovery constants without regressions:
-        # 3.3-lite keeps them in "3.3" (flagged in the note); grid sizing, capacity and guards became non-retiring
-        for kept in ("MPM_LARGE_FSI_PARTICLE_THRESHOLD", "SEAL_VOLUME_RECOVERY_TARGET", "LARGE_FSI_VOLUME_RECOVERY_TARGET",
-                     "SEAL_SUBVOXEL_FRACTION", "SEAL_VOXEL_SIZE_MAX_M", "MPM_MAX_ITERATIONS_CAP", "MPM_TOLERANCE"):
-            self.assertEqual(reg[kept].retire_in, "3.3", kept)
-            self.assertTrue(reg[kept].note.endswith(LC._KEPT_33), kept)
+        # v1.1 retired every "3.3" entry (seal route, MPM budgets, volume-recovery targets) and the rigid + MPM "3.4" ones;
+        # grid sizing, capacity and guards stay non-retiring
+        self.assertEqual([n for n, e in reg.items() if e.retire_in == "3.3"], [])
+        self.assertFalse(hasattr(LC, "_KEPT_33"))
+        for retired in ("MPM_LARGE_FSI_PARTICLE_THRESHOLD", "SEAL_VOLUME_RECOVERY_TARGET", "LARGE_FSI_VOLUME_RECOVERY_TARGET",
+                        "SEAL_SUBVOXEL_FRACTION", "SEAL_VOXEL_SIZE_MAX_M", "MPM_MAX_ITERATIONS_CAP", "MPM_TOLERANCE",
+                        "MPM_BAFFLE_VOXEL_FLOOR_M", "VERTICAL_AXIS_MIN_FRACTION", "SEAL_RESOLUTION_VOXELS",
+                        "RIGID_MPM_ADDED_MASS_OMEGA", "RIGID_MPM_MAX_SUBSTEPS", "LARGE_FSI_MPM_STRIDE"):
+            self.assertFalse(hasattr(LC, retired), retired)
+            self.assertNotIn(retired, reg)
         for permanent in ("MPM_VOXEL_MAX_M", "MPM_PARTICLES_PER_CELL", "MPM_GRID_PADDING", "QUAT_NORM_EPS"):
             self.assertEqual(reg[permanent].retire_in, LC.NON_RETIRING, permanent)
-        # Seal resolution of the derived recipe used by oriented-seal scenes only
-        self.assertEqual(reg["SEAL_RESOLUTION_VOXELS"].retire_in, LC.NON_RETIRING)
         self.assertEqual(reg["TRIMEDIA_MPM_STRIDE_LARGE_BATCH"].retire_in, "3.4")
         # Stage 3.1 retired its rigid conditioning constants (derived in rigid_conditioning now)
         self.assertNotIn("3.1", LC.CATEGORIES)
@@ -311,10 +314,10 @@ class TestWillSimEngineContract(unittest.TestCase):
             self.assertFalse(hasattr(LC, retired), retired)
             self.assertNotIn(retired, reg)
         self.assertEqual(reg["MUJOCO_NCONMAX_CEIL"].retire_in, LC.NON_RETIRING)
-        # Legacy targets that remain belong to the continuum (3.3) and coupling (3.4) stages only
+        # Legacy targets that remain belong to the tri-media / proxy coupling stage (3.4, v1.1 Step 3) only
         for name in expected:
             if name != "OGC_NEWTON_TEMPLATES":
-                self.assertIn(reg[name].retire_in, ("3.3", "3.4"), name)
+                self.assertEqual(reg[name].retire_in, "3.4", name)
         # Stage 3.2 retired every elastic / OGC / Tier C calibration constant (derived in ogc_physics now)
         for retired in ("OGC_HORIZONTAL_PLANE_MIN_NZ", "OGC_NEWTON_ITERS_CONTACT_FREE_HEX8", "OGC_NEWTON_ITERS_CONTACT",
                         "OGC_PCG_ITERS_SMALL", "OGC_SAFETY_GAMMA", "TIER_C_COUPLED_ITERS", "TIER_C_BARRIER_FORCE_N",
@@ -421,28 +424,47 @@ class TestWillSimEngineContract(unittest.TestCase):
         self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference()), 0.01)
         self.assertAlmostEqual(mpm.voxel_size_m(tank, rt.UserPreference(resolution_scale=0.1)), LC.MPM_VOXEL_MAX_M)
         rec = mpm.mpm_recipe(tank, rt.UserPreference(max_iters=10), 0.05)
-        self.assertEqual((rec["grid_type"], rec["max_iterations"], rec["volume_recovery_time"]), ("sparse", 50, 0.05))
+        # Krylov pressure budget: L_f = 0.2 m (n = 20 cells), v_ref = sqrt(2 g 0.1), r0 = v_ref dt / dx, tol = 1e-3
+        n_cells, v_ref = 20.0, math.sqrt(2.0 * 9.81 * 0.1)
+        r0 = min(1.0, v_ref / 240.0 / 0.01)
+        k = math.ceil(0.5 * (2.0 * n_cells / math.pi) * math.log(2.0 * r0 / 1.0e-3))
+        self.assertEqual((rec["grid_type"], rec["max_iterations"], rec["volume_recovery_time"]), ("sparse", k, 0.05))
+        self.assertAlmostEqual(rec["tolerance"], 1.0e-3)
 
-    def test_seal_and_suspended_container_geometry(self):
+    def test_continuum_geometry_and_suspended_container(self):
         rt, m = self.rt, self.m
         vessel = _prim(rt, "open_box", (0, 0, 0), {"inner_size_m": [0.1, 0.1, 0.3], "wall_thickness_m": 0.01}, static=True)
         piston = _prim(rt, "box", (0, 0, 0.15), {"half_extents_m": [0.0498, 0.0498, 0.02]}, static=False, body=0)
         prism = rt.JointMeta(kind="prismatic", joint_index=0, parent_body=-1, child_body=0, axis=(0.0, 0.0, 1.0),
                              limits=None, stiffness=0.0, damping=0.0, restitution=0.0, parent_primitive=-1, child_primitive=1)
         md = self._md(primitives=[vessel, piston], joints=[prism], fluids=[_liquid(rt, (-0.05, -0.05, 0.0), (0.05, 0.05, 0.1))])
-        seal = m["seal_builder"]
-        self.assertAlmostEqual(seal.estimate_subvoxel_clearance_m(md), 0.0002, places=9)
-        kw = seal.analytic_seal_kwargs(md, 0.01)
-        self.assertIsNotNone(kw)
-        self.assertEqual((kw["piston_body_idx"], kw["piston_side"], kw["seal_bottom"]), (0, "top", True))
-        self.assertAlmostEqual(kw["margin"], self.LC.SEAL_MARGIN_MIN_M)
-        self.assertIsNone(seal.analytic_seal_kwargs(dataclasses.replace(md, fluids=[]), 0.01))
+        geo = m["continuum_geometry"]
+        self.assertAlmostEqual(geo.min_continuum_clearance_m(md, 0.01), 0.0002, places=9)
+        self.assertTrue(geo.confined_piston(md, 0.01))
+        self.assertEqual(len(geo.fluid_cavity_bounds(md, 0.01)), 1)
+        # Rigid narrow-phase gap bound: half the clearance (no speculative wall-to-piston contact across it)
+        self.assertAlmostEqual(rt.continuum_clearance_gap_m(md, rt.UserPreference()), 0.0001, places=9)
+        self.assertIsNone(geo.min_continuum_clearance_m(dataclasses.replace(md, fluids=[]), 0.01))
+        # A static body inside the vessel exchanges no contact impulse with it; touching walls are ignored (the snug
+        # piston keeps only its 0.13 m clearance to the floor)
+        static_piston = dataclasses.replace(piston, is_static=True, body_index=-1, mass_kg=None)
+        self.assertIsNone(geo.min_continuum_clearance_m(dataclasses.replace(md, primitives=[vessel, static_piston]), 0.01))
+        snug = dataclasses.replace(piston, dims={"half_extents_m": [0.05, 0.05, 0.02]})
+        self.assertAlmostEqual(geo.min_continuum_clearance_m(dataclasses.replace(md, primitives=[vessel, snug]), 0.01), 0.13)
 
         cup = _prim(rt, "open_box", (0, 0, 0.1), {"inner_size_m": [0.3, 0.3, 0.1], "wall_thickness_m": 0.005},
                     static=False, body=0)
         hung = self._md(primitives=[cup], joints=[_spring(rt, 0, 0, k=1000.0)], deformables=[_cloth(rt)])
-        z_eq = m["coupled_builder"].suspended_container_min_equilibrium_bottom_z(hung)
+        coupled = m["coupled_builder"]
+        z_eq = coupled.suspended_container_min_equilibrium_bottom_z(hung)
         self.assertAlmostEqual(z_eq, 0.1 - (200.0 * 0.4 * 0.4 * 0.001 * 9.81) / 1000.0 - 0.005)
+        # Load projection instead of an axis threshold: a horizontal spring carries no load, a tilted one its projection
+        flat = self._md(primitives=[cup], joints=[_spring(rt, 0, 0, k=1000.0, axis=(1.0, 0.0, 0.0))], deformables=[_cloth(rt)])
+        self.assertIsNone(coupled.suspended_container_min_equilibrium_bottom_z(flat))
+        c45 = math.sqrt(0.5)
+        tilted = self._md(primitives=[cup], joints=[_spring(rt, 0, 0, k=1000.0, axis=(c45, 0.0, c45))], deformables=[_cloth(rt)])
+        z_t = coupled.suspended_container_min_equilibrium_bottom_z(tilted)
+        self.assertAlmostEqual(z_t, 0.1 - 0.5 * (200.0 * 0.4 * 0.4 * 0.001 * 9.81) / 1000.0 - 0.005)
 
     def test_engine_api_surface(self):
         rt = self.rt

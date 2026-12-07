@@ -39,6 +39,7 @@ from .introspector import (
     estimate_packing_fraction,
     estimate_pca_aspect_ratio,
 )
+from .builders.mpm_builder import inflow_pool_box
 from .metadata import (
     DeformableEntityMeta,
     FluidEntityMeta,
@@ -88,6 +89,7 @@ __all__ = [
     "continuum_clearance_gap_m",
     "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
+    "inflow_pool_box",
     "plan_scene",
     "prepare_builder",
 ]

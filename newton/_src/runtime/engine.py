@@ -423,6 +423,15 @@ class WillSimEngine:
             mjw_data=getattr(self.solver, "mjw_data", None),
         )
 
+    def emitted_particle_counts(self) -> Dict[int, int]:
+        """Particles each inflow emitter has released per world, keyed by its first pool particle.
+
+        The released particles are the prefix ``[begin, begin + count)`` of the pool. Host read of two integers per
+        emitter: for measurement between steps (never called while stepping).
+        """
+        mpm = self.readback_view().mpm_solver
+        return {int(em.begin): int(em.released_count()) for em in getattr(mpm, "particle_emitters", ())}
+
     def diagnostics_report(self, metrics: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         """Layer 4 ``AgentDiagnosticsReport`` (as a dict) for the current run."""
         timing_brk = TimeBreakdownMs(

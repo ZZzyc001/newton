@@ -477,6 +477,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
     )
     mpm_s = newton.solvers.SolverImplicitMPM(model=m, config=mc)
     mpm_builder.set_projection_particles(engine, mpm_s)
+    mpm_builder.attach_inflow_emitters(engine, mpm_s)
 
     pipe = newton.CollisionPipeline(m, soft_contact_max=0)
     from newton._src.solvers.coupled import MultiRateConfig, SolverCoupledN  # noqa: PLC0415
@@ -831,6 +832,7 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
         mpm_s.setup_collider(**sc_kw_mpm)
     # Liquid particles of every world (rest volumes m_p / rho_0) after the colliders: the IDP budget is re-derived
     mpm_builder.set_projection_particles(engine, mpm_s)
+    mpm_builder.attach_inflow_emitters(engine, mpm_s)
 
     # Per-vertex relaxation of the kinematic liner (centre of the stable range of its lagged node-local iteration) from
     # its continuum share and active support contacts

@@ -30,10 +30,13 @@ from . import routing
 
 __all__ = [
     "V11_CONFIG_FIELDS",
+    "attach_inflow_emitters",
     "continuum_boundary_recipe",
     "fixed_grid_padding_m",
     "fluid_reference_scales",
     "halo_grid_recipe",
+    "inflow_emitter_specs",
+    "inflow_pool_box",
     "instantiate_implicit_mpm",
     "make_config",
     "mpm_recipe",
@@ -309,7 +312,7 @@ def mpm_recipe(
         confined_piston=continuum_geometry.confined_piston(md, dx), z_ratio=z_ratio, rheology_solver=rheology_solver,
     )
 
-    return {
+    out = {
         "voxel_size": dx,
         "ppc": LC.MPM_PARTICLES_PER_CELL,
         "tolerance": float(budget["tolerance"]),
@@ -321,6 +324,10 @@ def mpm_recipe(
         "max_active_cell_count": int(eff_active_cells),
         "volume_recovery_time": eff_vrt,
     }
+    if inflow_emitter_specs(md):
+        # Pool particles not yet released are inactive: only the active particles may allocate cells
+        out["grid_active_points"] = True
+    return out
 
 
 def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
@@ -480,6 +487,69 @@ def set_projection_particles(engine: Any, solver: Any) -> None:
     engine.extra["idp_particle_count"] = int(mask.sum())
 
 
+def inflow_emitter_specs(md: Any) -> List[Dict[str, Any]]:
+    """Inflow nozzles of the scene: liquid entities whose ``params["inflow"]`` describes a continuous emitter.
+
+    Each entry holds the keyword arguments of ``SolverImplicitMPM.add_particle_emitter`` for the entity's world-0
+    particle range (its pre-allocated pool). ``inflow`` keys (SI): ``nozzle_pos_m``, ``nozzle_radius_m``,
+    ``velocity_m_s``, ``volume_rate_m3_s``, optional ``start_time_s`` and ``duration_s``.
+    """
+    out: List[Dict[str, Any]] = []
+    for fl in md.fluids:
+        inf = (fl.params or {}).get("inflow")
+        if not isinstance(inf, dict):
+            continue
+        s, e = int(fl.particle_range[0]), int(fl.particle_range[1])
+        out.append({
+            "begin": s,
+            "count": max(0, e - s),
+            "nozzle_pos": [float(v) for v in inf["nozzle_pos_m"]],
+            "nozzle_radius": float(inf["nozzle_radius_m"]),
+            "velocity": [float(v) for v in inf["velocity_m_s"]],
+            "volume_rate": float(inf["volume_rate_m3_s"]),
+            "rest_density": float(fl.density_kg_m3),
+            "start_time": float(inf.get("start_time_s", 0.0)),
+            "duration": float(inf.get("duration_s", math.inf)),
+        })
+    return out
+
+
+def inflow_pool_box(inflow: Dict[str, Any]) -> Tuple[List[float], List[float]]:
+    """Seeding box of an inflow nozzle's particle pool: a cube holding exactly the volume the nozzle delivers.
+
+    The volume is ``Q * duration`` (``volume_rate_m3_s``, finite ``duration_s``); the cube (side ``V^(1/3)``) sits upstream of
+    the exit, touching its centre, so the pool's rest volume ``m_p / rho_0`` per particle times the pool size is the
+    delivered volume. Its particles are released through the nozzle by the emitter; the box itself is never simulated.
+    """
+    volume = float(inflow["volume_rate_m3_s"]) * float(inflow["duration_s"])
+    if not (volume > 0.0 and math.isfinite(volume)):
+        raise ValueError("inflow pool needs a positive rate and a finite duration")
+    side = volume ** (1.0 / 3.0)
+    v = np.asarray(inflow["velocity_m_s"], dtype=np.float64)
+    centre = np.asarray(inflow["nozzle_pos_m"], dtype=np.float64) - 0.5 * side * v / np.linalg.norm(v)
+    return [float(c - 0.5 * side) for c in centre], [float(c + 0.5 * side) for c in centre]
+
+
+def attach_inflow_emitters(engine: Any, solver: Any) -> None:
+    """Register the scene's inflow nozzles on the MPM solver (after construction; every world gets its own pool)."""
+    specs = inflow_emitter_specs(engine.metadata)
+    if not specs:
+        return
+    if not callable(getattr(solver, "add_particle_emitter", None)):
+        raise RuntimeError("the MPM solver has no particle emitter (continuous inflow unsupported in this build)")
+    md = engine.metadata
+    nworld = max(1, int(md.num_worlds))
+    n = int(getattr(engine.model, "particle_count", 0) or 0)
+    ppw = int(md.particles_per_world) if int(md.particles_per_world) > 0 else n // nworld
+    described = []
+    for sp in specs:
+        if sp["count"] <= 0:
+            continue
+        em = solver.add_particle_emitter(**sp, world_count=nworld, world_stride=ppw)
+        described.append(em.describe())
+    engine.extra["inflow_emitters"] = described
+
+
 def instantiate_implicit_mpm(engine: Any) -> Any:
     """Standalone ``SolverImplicitMPM`` with the v1.1 boundary treatment (``continuum_boundary_recipe``)."""
     import newton  # noqa: PLC0415
@@ -496,4 +566,5 @@ def instantiate_implicit_mpm(engine: Any) -> Any:
     mc = make_config(engine, recipe)
     solver = newton.solvers.SolverImplicitMPM(engine.model, config=mc)
     set_projection_particles(engine, solver)
+    attach_inflow_emitters(engine, solver)
     return solver, None

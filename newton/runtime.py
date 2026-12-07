@@ -32,6 +32,7 @@ from ._src.runtime import (
     WillSimEngine,
     estimate_packing_fraction,
     estimate_pca_aspect_ratio,
+    inflow_pool_box,
     plan_scene,
     prepare_builder,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "WillSimEngine",
     "estimate_packing_fraction",
     "estimate_pca_aspect_ratio",
+    "inflow_pool_box",
     "plan_scene",
     "prepare_builder",
 ]

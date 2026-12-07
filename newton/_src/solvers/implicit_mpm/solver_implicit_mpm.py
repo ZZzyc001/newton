@@ -47,6 +47,7 @@ from .density_measurement import (
     point_density_offset,
 )
 from .implicit_mpm_model import ImplicitMPMModel
+from .particle_emitter import EmitterSpec, ParticleEmitter
 from .particle_surface_colliders import extrapolate_surface_sdf_into_colliders
 from .phase_fraction_idp import PhaseFractionIDP
 from .rasterized_collisions import (
@@ -1934,6 +1935,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             exact=bool(getattr(config, "exact_grid_reuse", False)),
         )
         self._grid_active_points = bool(getattr(config, "grid_active_points", False))
+        self._particle_emitters: list[ParticleEmitter] = []
         self._active_point_mask: wp.array | None = None
         self._active_point_counts: wp.array | None = None
         self.use_colored_p2g = bool(config.use_colored_p2g)
@@ -2066,6 +2068,62 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if self._idp is None or not self._idp.projection_enabled:
             return
         self._idp.set_projection_mask(mask, rest_volumes)
+
+    def add_particle_emitter(
+        self,
+        begin: int,
+        count: int,
+        nozzle_pos: Sequence[float],
+        nozzle_radius: float,
+        velocity: Sequence[float],
+        volume_rate: float,
+        rest_density: float,
+        *,
+        start_time: float = 0.0,
+        duration: float = math.inf,
+        world_count: int = 1,
+        world_stride: int = 0,
+    ) -> ParticleEmitter:
+        """Turn the model particles ``[begin, begin + count)`` (per world) into the pool of a continuous inflow nozzle.
+
+        The pool particles leave every particle mask now (no mass, no transfers, no collisions, no grid cells) and are
+        released at the beginning of :meth:`step` at the volume rate ``volume_rate`` [m^3/s] through the exit disk
+        (centre ``nozzle_pos`` [m], radius ``nozzle_radius`` [m]) with exit velocity ``velocity`` [m/s], see
+        :mod:`.particle_emitter`. Each particle carries its rest volume ``m_p / rest_density``; the pool must be seeded
+        with one particle mass. Call after construction and before stepping (reads the particle masses on the host);
+        stepping stays allocation- and synchronization-free and graph-capturable.
+
+        Returns:
+            The emitter (device clock and release counters, host-side ``released_count()``).
+        """
+        begin, count = int(begin), int(count)
+        if count <= 0:
+            raise ValueError("emitter pool must hold at least one particle")
+        masses = self.model.particle_mass.numpy()[begin : begin + count].astype(np.float64)
+        m_p = float(np.mean(masses))
+        if not np.allclose(masses, m_p, rtol=1.0e-5, atol=0.0):
+            raise ValueError("emitter pool particles must share one mass (uniform release volume)")
+        spec = EmitterSpec(
+            begin=begin,
+            count=count,
+            nozzle_pos=tuple(float(x) for x in nozzle_pos),
+            nozzle_radius=float(nozzle_radius),
+            velocity=tuple(float(x) for x in velocity),
+            volume_rate=float(volume_rate),
+            particle_volume=m_p / float(rest_density),
+            start_time=float(start_time),
+            duration=float(duration),
+            world_count=max(1, int(world_count)),
+            world_stride=int(world_stride),
+        )
+        emitter = ParticleEmitter(self, spec)
+        self._particle_emitters.append(emitter)
+        return emitter
+
+    @property
+    def particle_emitters(self) -> tuple[ParticleEmitter, ...]:
+        """Inflow emitters registered with :meth:`add_particle_emitter`."""
+        return tuple(self._particle_emitters)
 
     def collect_wall_impulses(self) -> tuple[wp.array | None, wp.array | None]:
         """Wall impulses of the swept push-back (:attr:`Config.particle_wall_pushback`) of the last step.
@@ -2634,6 +2692,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         model = self.model
 
         with wp.ScopedDevice(model.device):
+            # Inflow nozzles release the particles due in this step (device-side, graph-capturable)
+            for emitter in self._particle_emitters:
+                emitter.emit(state_in, dt)
             last_step_data = self._last_step_data
             # Overlap history belongs to the state it was produced for, or the
             # last reset state; fresh history is already invalid.

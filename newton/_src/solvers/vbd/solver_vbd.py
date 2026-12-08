@@ -52,6 +52,13 @@ from .joint_mimic_kernels import (
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
 )
+from .avbd_soft_contact import (
+    avbd_count_particle_records,
+    avbd_soft_contact_begin,
+    avbd_soft_contact_dual_update,
+    avbd_soft_contact_reset_carry,
+)
+from .schedules import rigid_iteration_due
 from .particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -451,6 +458,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         *,
         # Common parameters
         iterations: int | None = None,
+        rigid_iterations: int | None = None,
+        particle_iterations: int | None = None,
+        soft_contact_avbd: bool = False,
         friction_epsilon: float = 1e-2,
         soft_contact_damping_bidirectional: bool = True,
         dat_conservative_bound_relaxation: float = 0.85,
@@ -509,6 +519,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             iterations: Number of VBD iterations per step. If ``None``, use the registered
                 ``newton:maxSolverIterations`` scene value, or ``10`` if absent or ``-1``.
                 Explicit values override the scene.
+            rigid_iterations: Opt-in number of iterations (of ``iterations``) that run the rigid-body block, spread
+                evenly and always including the last one (:func:`.schedules.rigid_iteration_due`); the particle block
+                runs every iteration. ``None`` (default) runs both blocks every iteration.
+            particle_iterations: Opt-in number of iterations (of ``iterations``) that run the particle block, spread
+                evenly and always including the last one; with ``rigid_iterations`` it decouples the two blocks (the
+                loop runs ``iterations`` times). ``None`` (default) runs the particle block every iteration.
+            soft_contact_avbd: Opt-in augmented-Lagrangian (AVBD) particle-vs-body contacts: per-record normal duals
+                warm-started across steps (decayed by ``rigid_avbd_gamma``) and penalties ramped up to the body /
+                particle inertia ratio (:mod:`.schedules`). ``False`` (default) keeps the penalty contact law.
             friction_epsilon: Small sliding-speed threshold [m/s]. Regularizes
                 particle and rigid-soft friction.
                 Does not affect compliant-ALM rigid-rigid contacts.
@@ -1019,6 +1038,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         # Common parameters
         self.iterations = iterations
+        self.rigid_iterations = None if rigid_iterations is None else max(1, min(int(rigid_iterations), int(iterations)))
+        self.particle_iterations = (
+            None if particle_iterations is None else max(1, min(int(particle_iterations), int(iterations)))
+        )
+        self.soft_contact_avbd = bool(soft_contact_avbd)
+        self._avbd_body_q = None
+        self._avbd_carry_lambda = None
+        self._avbd_carry_k = None
+        self._avbd_record_count = None
+        self._avbd_inv_dt2 = 0.0
+        self._avbd_record_arrays = None
         if tri_constitutive_model not in ("neo_hookean", "stvk"):
             raise ValueError(
                 f"tri_constitutive_model must be 'neo_hookean' or 'stvk', got {tri_constitutive_model!r}."
@@ -2053,6 +2083,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     def _init_body_particle_contact_state(self, soft_contact_max: int) -> None:
         """Allocate body-particle material arrays sized to the given soft contact capacity."""
+        if self.soft_contact_avbd:
+            # AVBD per-record state: base body point, penalty start / cap / current, normal dual
+            self._avbd_record_arrays = {
+                "base_pos": wp.zeros(soft_contact_max, dtype=wp.vec3, device=self.device),
+                "k_start": wp.zeros(soft_contact_max, dtype=float, device=self.device),
+                "k_max": wp.zeros(soft_contact_max, dtype=float, device=self.device),
+                "k": wp.zeros(soft_contact_max, dtype=float, device=self.device),
+                "lam": wp.zeros(soft_contact_max, dtype=float, device=self.device),
+            }
+            if self._avbd_carry_lambda is None:
+                self._avbd_carry_lambda = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+                self._avbd_carry_k = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+                self._avbd_record_count = wp.zeros(self.model.particle_count, dtype=int, device=self.device)
         self.body_particle_contact_material_ke = wp.zeros(soft_contact_max, dtype=float, device=self.device)
         self.body_particle_contact_material_kd = wp.zeros(soft_contact_max, dtype=float, device=self.device)
         self.body_particle_contact_material_mu = wp.zeros(soft_contact_max, dtype=float, device=self.device)
@@ -2791,6 +2834,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
                 self.tendon_segment_lambda.zero_()
 
+        # AVBD soft contacts read the body frames of the current iterate (the rigid predictor writes state_in)
+        self._avbd_body_q = state_in.body_q if getattr(state_in, "body_q", None) is not None else None
+        self._avbd_inv_dt2 = 1.0 / (dt * dt) if dt > 0.0 else 0.0
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
         self._initialize_particles(state_in, state_out, contacts, dt)
         if self.model.attachment_particle_body_count > 0:
@@ -2837,8 +2883,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 residual_out = residual_history[iter_num]
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
-            self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            if self._rigid_iteration_due(iter_num):
+                self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
+            if self._particle_iteration_due(iter_num):
+                self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+                self._avbd_dual_update(state_in, contacts, iter_num == self.iterations - 1)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -3833,6 +3882,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             dim=soft_contact_launch_dim,
             device=self.device,
         )
+        self._avbd_begin(contacts, soft_contact_launch_dim)
 
         if model.particle_count > 0:
             if self._particle_contact_use_gather:
@@ -3851,6 +3901,120 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         device=self.device,
                     )
             self._particle_contact_adjacency_initialized = True
+
+    def _avbd_begin(self, contacts: Contacts, launch_dim: int) -> None:
+        """Initialize the AVBD state of freshly built soft-contact records from the per-particle carry."""
+        if not self.soft_contact_avbd or self._avbd_record_arrays is None or launch_dim == 0:
+            return
+        if self._avbd_body_q is None:
+            return
+        rec = self._avbd_record_arrays
+        self._avbd_record_count.zero_()
+        wp.launch(
+            kernel=avbd_count_particle_records,
+            dim=launch_dim,
+            inputs=[contacts.soft_contact_count, launch_dim, contacts.soft_contact_indices],
+            outputs=[self._avbd_record_count],
+            device=self.device,
+        )
+        wp.launch(
+            kernel=avbd_soft_contact_begin,
+            dim=launch_dim,
+            inputs=[
+                contacts.soft_contact_count,
+                launch_dim,
+                contacts.soft_contact_indices,
+                contacts.soft_contact_shape,
+                contacts.soft_contact_normal,
+                self.model.shape_body,
+                self._avbd_body_q,
+                self.model.particle_mass,
+                self._avbd_record_count,
+                self._avbd_carry_lambda,
+                self._avbd_carry_k,
+                float(self.rigid_avbd_gamma),
+                float(self._avbd_inv_dt2),
+            ],
+            outputs=[
+                self.body_particle_contact_material_ke,
+                contacts.soft_contact_body_pos,
+                rec["base_pos"],
+                rec["k_start"],
+                rec["k_max"],
+                rec["k"],
+                rec["lam"],
+            ],
+            device=self.device,
+        )
+        # The warm start consumed the carry: a particle without a single record at the end of this step carries nothing
+        wp.launch(
+            kernel=avbd_soft_contact_reset_carry,
+            dim=self.model.particle_count,
+            inputs=[self._avbd_carry_lambda, self._avbd_carry_k],
+            device=self.device,
+        )
+
+    def _avbd_dual_update(self, state: State, contacts: Contacts | None, last_iteration: bool) -> None:
+        """AVBD dual ascent and penalty ramp after an iteration (particle records); the last iteration of the step
+        stores the final dual / penalty of single-record particles for the next step's warm start."""
+        if (
+            not self.soft_contact_avbd
+            or contacts is None
+            or contacts.soft_contact_max == 0
+            or self._avbd_record_arrays is None
+            or self._avbd_body_q is None
+        ):
+            return
+        rec = self._avbd_record_arrays
+        launch_dim = min(int(contacts.soft_contact_max), int(rec["k"].shape[0]))
+        wp.launch(
+            kernel=avbd_soft_contact_reset_carry,
+            dim=self.model.particle_count,
+            inputs=[self._avbd_carry_lambda, self._avbd_carry_k],
+            device=self.device,
+        )
+        wp.launch(
+            kernel=avbd_soft_contact_dual_update,
+            dim=launch_dim,
+            inputs=[
+                contacts.soft_contact_count,
+                launch_dim,
+                contacts.soft_contact_indices,
+                contacts.soft_contact_shape,
+                contacts.soft_contact_normal,
+                self.model.shape_body,
+                self.model.shape_margin,
+                self._avbd_body_q,
+                state.particle_q,
+                self.model.particle_radius,
+                rec["base_pos"],
+                rec["k_start"],
+                rec["k_max"],
+                rec["k"],
+                rec["lam"],
+                self._avbd_record_count,
+                int(last_iteration),
+            ],
+            outputs=[
+                self.body_particle_contact_material_ke,
+                contacts.soft_contact_body_pos,
+                self._avbd_carry_lambda,
+                self._avbd_carry_k,
+            ],
+            device=self.device,
+        )
+
+    def _particle_iteration_due(self, iter_num: int) -> bool:
+        """Decoupled particle iterations (``particle_iterations``): even spread, last iteration included."""
+        if self.particle_iterations is None:
+            return True
+        return rigid_iteration_due(iter_num, int(self.particle_iterations), int(self.iterations))
+
+    def _rigid_iteration_due(self, iter_num: int) -> bool:
+        """Decoupled rigid iterations (``rigid_iterations``): even spread, last iteration included."""
+        if self.rigid_iterations is None:
+            return True
+        return rigid_iteration_due(iter_num, int(self.rigid_iterations), int(self.iterations))
 
     def _mesh_recovery_data(self, contacts: Contacts) -> MeshRecoveryData:
         recovery = contacts._mesh_recovery_contacts

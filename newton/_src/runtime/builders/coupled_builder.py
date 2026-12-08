@@ -44,6 +44,8 @@ __all__ = [
     "trimedia_cloth_collider_margin_m",
     "trimedia_contact_stiffness",
     "trimedia_coupling_recipe",
+    "trimedia_cloth_iterations",
+    "trimedia_cloth_wave_speed",
     "trimedia_vbd_iterations",
 ]
 
@@ -240,6 +242,34 @@ def trimedia_vbd_iterations(base_iterations: int, tris: Any) -> int:
     resting on a container, fluid weight on a sag) reaches every vertex of the sheet within ``D`` iterations.
     """
     return max(int(base_iterations), mesh_edge_diameter(tris) if tris is not None else 0)
+
+
+def trimedia_cloth_wave_speed(md: Any) -> float:
+    """Fastest in-plane stretch-wave speed [m/s] of the cloth entities: ``c = sqrt(E / (rho (1 - nu^2)))`` (membrane)."""
+    speeds = []
+    for df in md.deformables:
+        if not df.is_cloth_family:
+            continue
+        e, rho, nu = float(df.youngs_modulus_pa), float(df.density_kg_m3), float(df.poissons_ratio)
+        if e > 0.0 and rho > 0.0 and -1.0 < nu < 1.0:
+            speeds.append(math.sqrt(e / (rho * (1.0 - nu * nu))))
+    return max(speeds, default=0.0)
+
+
+def trimedia_cloth_iterations(base_iterations: int, wave_speed_m_s: float, dt_s: float, min_edge_m: float) -> int:
+    """VBD iterations of the tri-media fast domain: the budget, at least the stretch-wave CFL of one step in hops.
+
+    A colored Gauss-Seidel sweep moves information one edge further; physically a stretch wave crosses
+    ``c dt / l_min`` edges in a step, so ``ceil(c dt / l_min)`` sweeps resolve every load change the step can carry
+    (the hop diameter of :func:`trimedia_vbd_iterations` imposes an unbounded propagation speed instead).
+    Reported only (``vbd_wave_cfl_iterations``): v1.3 R2 / R3 (ARC 9625232 / 9626207) ran the particle block at this count
+    and a spring-suspended basin hung 16-22 % low, so the tri-media solve keeps the hop diameter. The AVBD soft-contact
+    duals (``SolverVBD(soft_contact_avbd=True)``) exploded batched tri-media worlds (9624396) and stay opt-in.
+    """
+    hops = 0
+    if wave_speed_m_s > 0.0 and dt_s > 0.0 and min_edge_m > 0.0:
+        hops = int(math.ceil(wave_speed_m_s * dt_s / min_edge_m))
+    return max(int(base_iterations), hops)
 
 
 def trimedia_cloth_collider_margin_m(md: Any) -> float:
@@ -670,7 +700,26 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
     _apply_vbd_contact_materials(m, ke_soft, avg_def_mu)
 
     vc = vbd_recipe(md, pref)
-    vbd_iters = trimedia_vbd_iterations(int(vc["iterations"]), tri_arr)
+    base_iters = int(vc["iterations"])
+    dt_fast = float(pref.substep_dt_s) / float(cc["initial_substeps"])
+    min_edge = 0.0
+    if tri_arr is not None and len(tri_arr):
+        cloth_pts = m.particle_q.numpy()[cloth_particles]
+        edges = np.concatenate([tri_arr[:, [0, 1]], tri_arr[:, [1, 2]], tri_arr[:, [2, 0]]], axis=0)
+        lengths = np.linalg.norm(cloth_pts[edges[:, 0]] - cloth_pts[edges[:, 1]], axis=1)
+        lengths = lengths[lengths > 0.0]
+        min_edge = float(np.min(lengths)) if lengths.size else 0.0
+    wave_speed = trimedia_cloth_wave_speed(md)
+    # Both VBD blocks keep the v1.2 sweep count (the cloth hop diameter). v1.3 P1.3 measured (ARC 9625232 / 9626207):
+    # the rigid block is the cost of the fast domain (c_wall ~ 3.4 + 0.145 per rigid + 0.005 per particle sweep in a
+    # draped-basin pour), and cutting the particle block to the stretch-wave CFL leaves a spring-suspended basin 16-22 %
+    # low. The
+    # split SolverVBD(rigid_iterations=base, particle sweeps at this count) is the Phase 2 candidate (never run on GPU).
+    # The stretch-wave budget is reported only.
+    vbd_iters = trimedia_vbd_iterations(base_iters, tri_arr)
+    wave_iters = trimedia_cloth_iterations(base_iters, wave_speed, dt_fast, min_edge)
+    extra["trimedia_cloth_hop_diameter"] = int(trimedia_vbd_iterations(0, tri_arr))
+    extra["trimedia_cloth_wave_hops"] = int(math.ceil(wave_speed * dt_fast / min_edge)) if min_edge > 0.0 else 0
     vbd_kw: Dict[str, Any] = {
         "iterations": vbd_iters,
         "soft_contact_damping_bidirectional": False,
@@ -897,6 +946,7 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
         "mpm_tolerance": float(mc.tolerance),
         "mpm_max_iterations": int(mc.max_iterations),
         "vbd_iterations": int(vbd_iters),
+        "vbd_wave_cfl_iterations": int(wave_iters),
         "cloth_collider_margin_m": float(cloth_margin),
         "soft_contact_ke": None if ke_soft is None else round(float(ke_soft), 6),
     }

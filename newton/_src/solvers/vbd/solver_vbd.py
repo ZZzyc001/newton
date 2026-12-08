@@ -53,6 +53,7 @@ from .joint_mimic_kernels import (
     update_joint_mimic_duals,
 )
 from .avbd_soft_contact import (
+    avbd_count_body_records,
     avbd_count_particle_records,
     avbd_soft_contact_begin,
     avbd_soft_contact_dual_update,
@@ -1047,6 +1048,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._avbd_carry_lambda = None
         self._avbd_carry_k = None
         self._avbd_record_count = None
+        self._avbd_body_record_count = None
         self._avbd_inv_dt2 = 0.0
         self._avbd_record_arrays = None
         if tri_constitutive_model not in ("neo_hookean", "stvk"):
@@ -1971,6 +1973,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     contacts.soft_contact_body_vel,
                     contacts.soft_contact_normal,
                     self.model.shape_margin,
+                    self._avbd_lambda(),
                     out_particle_f,
                 ],
                 device=self.device,
@@ -2096,6 +2099,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._avbd_carry_lambda = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
                 self._avbd_carry_k = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
                 self._avbd_record_count = wp.zeros(self.model.particle_count, dtype=int, device=self.device)
+                self._avbd_body_record_count = wp.zeros(max(1, self.model.body_count), dtype=int, device=self.device)
         self.body_particle_contact_material_ke = wp.zeros(soft_contact_max, dtype=float, device=self.device)
         self.body_particle_contact_material_kd = wp.zeros(soft_contact_max, dtype=float, device=self.device)
         self.body_particle_contact_material_mu = wp.zeros(soft_contact_max, dtype=float, device=self.device)
@@ -2883,11 +2887,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 residual_out = residual_history[iter_num]
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
-            if self._rigid_iteration_due(iter_num):
+            rigid_ran = self._rigid_iteration_due(iter_num)
+            if rigid_ran:
                 self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
             if self._particle_iteration_due(iter_num):
                 self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
-                self._avbd_dual_update(state_in, contacts, iter_num == self.iterations - 1)
+                # Duals ascend only where both blocks updated their primal (decoupled schedules: a rigid-idle
+                # iteration would pump the duals against a body that has not moved); the last iteration runs both
+                if rigid_ran:
+                    self._avbd_dual_update(state_in, contacts, iter_num == self.iterations - 1)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -3917,6 +3925,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             outputs=[self._avbd_record_count],
             device=self.device,
         )
+        self._avbd_body_record_count.zero_()
+        wp.launch(
+            kernel=avbd_count_body_records,
+            dim=launch_dim,
+            inputs=[
+                contacts.soft_contact_count,
+                launch_dim,
+                contacts.soft_contact_indices,
+                contacts.soft_contact_shape,
+                self.model.shape_body,
+            ],
+            outputs=[self._avbd_body_record_count],
+            device=self.device,
+        )
         wp.launch(
             kernel=avbd_soft_contact_begin,
             dim=launch_dim,
@@ -3929,6 +3951,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.model.shape_body,
                 self._avbd_body_q,
                 self.model.particle_mass,
+                self.model.body_mass,
+                self.model.body_inv_mass,
+                self._avbd_body_record_count,
                 self._avbd_record_count,
                 self._avbd_carry_lambda,
                 self._avbd_carry_k,
@@ -4003,6 +4028,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             ],
             device=self.device,
         )
+
+    def _avbd_lambda(self) -> wp.array:
+        """Normal duals of the soft-contact records for the force law (empty without AVBD: zero dual)."""
+        if self.soft_contact_avbd and self._avbd_record_arrays is not None:
+            return self._avbd_record_arrays["lam"]
+        if getattr(self, "_avbd_no_lambda", None) is None:
+            self._avbd_no_lambda = wp.zeros(0, dtype=float, device=self.device)
+        return self._avbd_no_lambda
 
     def _particle_iteration_due(self, iter_num: int) -> bool:
         """Decoupled particle iterations (``particle_iterations``): even spread, last iteration included."""
@@ -4424,6 +4457,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self._particle_contact_next,
                             *contact_material_and_body_inputs,
                             contact_filter,
+                            self._avbd_lambda(),
                         ],
                         outputs=[
                             self.particle_forces,
@@ -4453,6 +4487,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             contacts.soft_contact_max,
                             self._particle_contact_worker_count,
                             *contact_material_and_body_inputs,
+                            self._avbd_lambda(),
                         ],
                         outputs=[
                             self.particle_forces,
@@ -4859,6 +4894,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.body_particle_contact_counts,
                         self.body_particle_contact_indices,
                         contact_filter,
+                        self._avbd_lambda(),
                     ],
                     outputs=[
                         self.body_forces,
@@ -5221,6 +5257,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 contacts.soft_contact_normal,
                 contacts.soft_contact_barycentric,
                 model.shape_margin,
+                self._avbd_lambda(),
             ],
             outputs=[contact_f],
             device=self.device,

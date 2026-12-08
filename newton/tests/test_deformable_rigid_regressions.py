@@ -1976,7 +1976,7 @@ def test_mesh_vertex_fallback_sign(test, device):
                 contacts.soft_contact_body_vel,
                 contacts.soft_contact_normal,
                 contacts.soft_contact_barycentric,
-                model.shape_margin,
+                model.shape_margin, None,
             ],
             outputs=[forces],
             device=device,

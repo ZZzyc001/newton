@@ -20,7 +20,12 @@ from .particle_vbd_kernels import (
     evaluate_edge_edge_contact_2_vertices,
     evaluate_vertex_triangle_collision_force_hessian_4_vertices,
 )
-from .rigid_vbd_kernels import _NUM_CONTACT_THREADS_PER_BODY, _eval_body_particle_contact, _eval_soft_ef_contact
+from .rigid_vbd_kernels import (
+    _NUM_CONTACT_THREADS_PER_BODY,
+    _eval_body_particle_contact,
+    _eval_soft_ef_contact,
+    _record_lambda,
+)
 
 wp.set_module_options({"enable_backward": False})
 
@@ -365,6 +370,7 @@ def _harvest_vbd_proxy_particle_body_contact_forces_kernel(
     body_particle_contact_body_vel: wp.array[wp.vec3],
     body_particle_contact_normal: wp.array[wp.vec3],
     shape_margin: wp.array[float],
+    contact_lambda: wp.array[float],
     out_particle_f: wp.array[wp.vec3],
 ):
     contact_idx = wp.tid()
@@ -412,6 +418,7 @@ def _harvest_vbd_proxy_particle_body_contact_forces_kernel(
         dt,
         rigid_body_particle_contact_use_log_barrier,
         contact_damping_bidirectional,
+        _record_lambda(contact_lambda, contact_idx),
     )
     _vbd_add_proxy_particle_force(particle_idx, body_contact_force, particle_local_to_proxy_global, out_particle_f)
 

@@ -5,10 +5,11 @@
 
 Each step's contact records (rebuilt by the collision pass) are initialized from their particle's carried dual and
 penalty (the previous step's final values, for particles with a single record in both steps; the carry is cleared
-after the warm start, so a released contact carries nothing); the dual enters the shared force law as an outward shift ``lambda / k`` of the body-side contact point (in the
-body frame) and the penalty as the record's material stiffness, so every evaluation (particle block, rigid block,
-force export) applies the same ``max(0, k C + lambda)``. Edge / face records keep the plain penalty. Graph-capturable,
-no host synchronization.
+after the warm start, so a released contact carries nothing). The dual is an explicit term of the shared force law
+(``rigid_vbd_kernels._dual_distance``: normal force ``max(0, k C + lambda)``, Hessian ``k n n^T``) and the penalty is
+the record's material stiffness, so every evaluation (particle block, rigid block, force export, harvest) applies the
+same law while the body-side contact point, the friction arm and the relative motion stay geometric. Edge / face
+records keep the plain penalty. Graph-capturable, no host synchronization.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import warp as wp
 
 __all__ = [
+    "avbd_count_body_records",
     "avbd_count_particle_records",
     "avbd_soft_contact_begin",
     "avbd_soft_contact_dual_update",
@@ -52,6 +54,30 @@ def avbd_count_particle_records(
 
 
 @wp.kernel(enable_backward=False)
+def avbd_count_body_records(
+    contact_count: wp.array[int],
+    contact_max: int,
+    contact_indices: wp.array[wp.vec3i],
+    contact_shape: wp.array[int],
+    shape_body: wp.array[int],
+    body_record_count: wp.array[int],
+):
+    """Particle-vs-body records per body this step (the contact degree that shares the body's inertia)."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], contact_max):
+        return
+    corners = contact_indices[c]
+    if corners[1] >= 0 or corners[0] < 0:
+        return
+    shape = contact_shape[c]
+    if shape < 0:
+        return
+    body = shape_body[shape]
+    if body >= 0:
+        wp.atomic_add(body_record_count, body, 1)
+
+
+@wp.kernel(enable_backward=False)
 def avbd_soft_contact_begin(
     contact_count: wp.array[int],
     contact_max: int,
@@ -61,6 +87,9 @@ def avbd_soft_contact_begin(
     shape_body: wp.array[int],
     body_q: wp.array[wp.transform],
     particle_mass: wp.array[float],
+    body_mass: wp.array[float],
+    body_inv_mass: wp.array[float],
+    body_record_count: wp.array[int],
     record_count: wp.array[int],
     carry_lambda: wp.array[float],
     carry_k: wp.array[float],
@@ -88,23 +117,26 @@ def avbd_soft_contact_begin(
         lam[c] = 0.0
         return
     p = corners[0]
-    _body, X = _record_frame(contact_shape[c], shape_body, body_q)
-    # Penalty cap: the light side's inertial stiffness (schedules.avbd_k_max); a particle is always the light side
-    kmax = wp.max(ke, particle_mass[p] * inv_dt2)
+    body, X = _record_frame(contact_shape[c], shape_body, body_q)
+    # Penalty cap (schedules.avbd_k_max): the smaller of the particle's inertial stiffness and the body's, shared by its
+    # records this step (a dynamic body carrying n records sees their sum: n k <= m_b / dt^2); static bodies: particle
+    inertia = particle_mass[p]
+    if body >= 0:
+        if body_inv_mass[body] > 0.0:
+            inertia = wp.min(inertia, body_mass[body] / float(wp.max(1, body_record_count[body])))
+    # k_max: the inertial bound of the dual step (may be below the material penalty, which the ramp never lowers)
+    kmax = inertia * inv_dt2
     lam_c = float(0.0)
     k_c = ke
     if record_count[p] == 1:
         # Warm start from the particle's previous single record (the carry holds that step's final dual)
         lam_c = wp.max(0.0, gamma * carry_lambda[p])
         if carry_k[p] > 0.0:
-            k_c = wp.min(wp.max(gamma * carry_k[p], ke), kmax)
+            k_c = wp.min(wp.max(gamma * carry_k[p], ke), wp.max(ke, kmax))
     k_max[c] = kmax
     k[c] = k_c
     lam[c] = lam_c
     material_ke[c] = k_c
-    if k_c > 0.0 and lam_c > 0.0:
-        shift = (lam_c / k_c) * contact_normal[c]
-        body_pos[c] = base_pos[c] + wp.transform_vector(wp.transform_inverse(X), shift)
 
 
 @wp.kernel(enable_backward=False)
@@ -157,16 +189,20 @@ def avbd_soft_contact_dual_update(
     bx = wp.transform_point(X, base_pos[c])
     pen = r_c - wp.dot(n, particle_q[p] - bx)
     k_c = k[c]
-    lam_c = wp.max(0.0, k_c * pen + lam[c])
-    if pen > 0.0 and r_c > 0.0:
-        k_c = wp.min(k_c + (k_start[c] / r_c) * pen, k_max[c])
+    # Dual ascent with the step bounded by the inertial stiffness of the lighter side (one Gauss-Seidel sweep per
+    # update: a step above it overshoots and pumps the dual, schedules.avbd_dual_update)
+    lam_c = wp.min(k_c, k_max[c]) * pen + lam[c]
+    if lam_c > 0.0:
+        if pen > 0.0 and r_c > 0.0:
+            k_c = wp.min(k_c + (k_start[c] / r_c) * pen, wp.max(k_start[c], k_max[c]))
+    else:
+        # Separated (the force law max(0, k C + lambda) vanishes): the dual and the penalty restart
+        # (schedules.avbd_dual_update)
+        lam_c = 0.0
+        k_c = k_start[c]
     k[c] = k_c
     lam[c] = lam_c
     material_ke[c] = k_c
-    shift = wp.vec3(0.0)
-    if k_c > 0.0:
-        shift = (lam_c / k_c) * n
-    body_pos[c] = base_pos[c] + wp.transform_vector(wp.transform_inverse(X), shift)
     if write_carry != 0 and record_count[p] == 1:
         carry_lambda[p] = lam_c
         carry_k[p] = k_c

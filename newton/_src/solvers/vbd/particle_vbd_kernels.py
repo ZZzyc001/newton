@@ -20,6 +20,7 @@ from newton._src.math import orthonormal_basis
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
     _attachment_auto_rho,
     _eval_body_particle_contact,
+    _record_lambda,
     _eval_soft_ef_contact,
     _reset_world_selected,
     dat_separation_epsilon,
@@ -2234,6 +2235,7 @@ def gather_particle_body_contact_force_and_hessian(
     shape_margin: wp.array[float],
     contact_barycentric: wp.array[wp.vec3],
     contact_filter: _SoftContactFilterData,
+    contact_lambda: wp.array[float],
     # outputs
     particle_forces: wp.array[wp.vec3],
     particle_hessians: wp.array[wp.mat33],
@@ -2296,6 +2298,7 @@ def gather_particle_body_contact_force_and_hessian(
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
                 contact_damping_bidirectional,
+                _record_lambda(contact_lambda, contact_index),
             )
             force += contact_force
             hessian += contact_hessian
@@ -2370,6 +2373,7 @@ def scatter_particle_body_contact_force_and_hessian(
     contact_normal: wp.array[wp.vec3],
     shape_margin: wp.array[float],
     contact_barycentric: wp.array[wp.vec3],
+    contact_lambda: wp.array[float],
     # outputs
     particle_forces: wp.array[wp.vec3],
     particle_hessians: wp.array[wp.mat33],
@@ -2422,6 +2426,7 @@ def scatter_particle_body_contact_force_and_hessian(
                     dt,
                     rigid_body_particle_contact_use_log_barrier,
                     contact_damping_bidirectional,
+                    _record_lambda(contact_lambda, contact_index),
                 )
                 wp.atomic_add(particle_forces, particle_index, contact_force)
                 wp.atomic_add(particle_hessians, particle_index, contact_hessian)

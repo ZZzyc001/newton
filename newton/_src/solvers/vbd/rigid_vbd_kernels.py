@@ -2170,6 +2170,25 @@ def _compute_body_particle_contact_force(
 
 
 @wp.func
+def _record_lambda(contact_lambda: wp.array[float], contact_index: int):
+    """AVBD normal dual of a soft-contact record (zero without AVBD state: empty array)."""
+    if contact_index < contact_lambda.shape[0]:
+        return contact_lambda[contact_index]
+    return 0.0
+
+
+@wp.func
+def _dual_distance(distance: float, ke: float, contact_lambda: float):
+    """Distance at which the penalty law reads the AVBD normal force ``max(0, k C + lambda)``: ``distance - lambda / k``.
+
+    Only the normal law sees it (force and Hessian ``k n n^T``); the contact point, its relative motion and the friction
+    arm keep the geometric contact."""
+    if contact_lambda > 0.0 and ke > 0.0:
+        return distance - contact_lambda / ke
+    return distance
+
+
+@wp.func
 def _eval_body_particle_contact(
     particle_index: int,
     particle_pos: wp.vec3,
@@ -2193,9 +2212,11 @@ def _eval_body_particle_contact(
     dt: float,
     use_log_barrier: bool,
     contact_damping_bidirectional: bool,
+    contact_lambda: float,
 ):
     """Particle-rigid contact force/Hessian - resolves geometry from arrays then
-    delegates to ``_compute_body_particle_contact_force``.
+    delegates to ``_compute_body_particle_contact_force``. ``contact_lambda``: the record's AVBD normal dual (zero
+    without AVBD), added to the normal force (see :func:`_dual_distance`).
 
     Prefer calling ``_compute_body_particle_contact_force`` directly when the
     caller already has the contact geometry and relative displacement.
@@ -2213,7 +2234,7 @@ def _eval_body_particle_contact(
     n = contact_normal[contact_index]
 
     margin = shape_margin[shape_index] if shape_margin.shape[0] > 0 else 0.0
-    distance = wp.dot(n, particle_pos - bx)
+    distance = _dual_distance(wp.dot(n, particle_pos - bx), body_particle_contact_ke, contact_lambda)
     collision_radius = particle_radius[particle_index] + margin
     penetration_depth = collision_radius - distance
     if penetration_depth > 0.0:
@@ -2419,6 +2440,7 @@ def _eval_body_particle_contact_mixed_mu(
         dt,
         False,
         contact_damping_bidirectional,
+        0.0,
     )
 
 
@@ -5909,6 +5931,7 @@ def accumulate_body_particle_contacts_per_body(
     body_particle_contact_counts: wp.array[wp.int32],
     body_particle_contact_indices: wp.array[wp.int32],
     contact_filter: _SoftContactFilterData,
+    contact_lambda: wp.array[float],
     # Outputs
     body_forces: wp.array[wp.vec3],
     body_torques: wp.array[wp.vec3],
@@ -5996,7 +6019,12 @@ def accumulate_body_particle_contacts_per_body(
             radius = particle_radius[particle_idx]
             s_idx = body_particle_contact_shape[contact_idx]
             margin = shape_margin[s_idx] if s_idx >= 0 and shape_margin.shape[0] > 0 else 0.0
-            distance = wp.dot(n, particle_pos - cp_world)
+            # AVBD records add their normal dual (_dual_distance); the contact point stays geometric
+            distance = _dual_distance(
+                wp.dot(n, particle_pos - cp_world),
+                body_particle_contact_material_ke[contact_idx],
+                _record_lambda(contact_lambda, contact_idx),
+            )
             collision_radius = radius + margin
             penetration_depth = collision_radius - distance
             if penetration_depth <= 0.0:
@@ -6098,6 +6126,7 @@ def compute_body_particle_contact_forces(
     body_particle_contact_normal: wp.array[wp.vec3],
     soft_contact_barycentric: wp.array[wp.vec3],
     shape_margin: wp.array[float],
+    contact_lambda: wp.array[float],
     # Output (length >= soft_contact_max)
     contact_force: wp.array[wp.spatial_vector],
 ):
@@ -6161,6 +6190,7 @@ def compute_body_particle_contact_forces(
             dt,
             rigid_body_particle_contact_use_log_barrier,
             contact_damping_bidirectional,
+            _record_lambda(contact_lambda, tid),
         )
         cp_world = wp.transform_point(X_wb, body_particle_contact_body_pos[tid])
     else:

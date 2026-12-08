@@ -264,7 +264,9 @@ def trimedia_cloth_iterations(base_iterations: int, wave_speed_m_s: float, dt_s:
     (the hop diameter of :func:`trimedia_vbd_iterations` imposes an unbounded propagation speed instead).
     Reported only (``vbd_wave_cfl_iterations``): v1.3 R2 / R3 (ARC 9625232 / 9626207) ran the particle block at this count
     and a spring-suspended basin hung 16-22 % low, so the tri-media solve keeps the hop diameter. The AVBD soft-contact
-    duals (``SolverVBD(soft_contact_avbd=True)``) exploded batched tri-media worlds (9624396) and stay opt-in.
+    duals (``SolverVBD(soft_contact_avbd=True)``) exploded batched tri-media worlds in v1.3 P1.3 (9624396); with the
+    Phase 1.5 force law (explicit multiplier, two-sided penalty cap, duals on synchronous iterations) they run in the
+    tri-media solve (9634367: the batched spring-basin and batch-scaling scenes PASS).
     """
     hops = 0
     if wave_speed_m_s > 0.0 and dt_s > 0.0 and min_edge_m > 0.0:
@@ -710,12 +712,11 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
         lengths = lengths[lengths > 0.0]
         min_edge = float(np.min(lengths)) if lengths.size else 0.0
     wave_speed = trimedia_cloth_wave_speed(md)
-    # Both VBD blocks keep the v1.2 sweep count (the cloth hop diameter). v1.3 P1.3 measured (ARC 9625232 / 9626207):
-    # the rigid block is the cost of the fast domain (c_wall ~ 3.4 + 0.145 per rigid + 0.005 per particle sweep in a
-    # draped-basin pour), and cutting the particle block to the stretch-wave CFL leaves a spring-suspended basin 16-22 %
-    # low. The
-    # split SolverVBD(rigid_iterations=base, particle sweeps at this count) is the Phase 2 candidate (never run on GPU).
-    # The stretch-wave budget is reported only.
+    # Decoupled blocks: the particle block sweeps the cloth hop diameter (a support load crosses the sheet one edge
+    # per colored sweep), the rigid block runs the recipe budget, the count a rigid body needs to settle its own block.
+    # v1.3 P1.3 measured (ARC 9625232 / 9626207): the rigid block is the cost of the fast domain (c_wall ~ 3.4 + 0.145
+    # per rigid + 0.005 per particle sweep in a draped-basin pour), while cutting the particle block to the stretch-wave
+    # CFL leaves a spring-suspended basin 16-22 % low, so the stretch-wave budget is reported only.
     vbd_iters = trimedia_vbd_iterations(base_iters, tri_arr)
     wave_iters = trimedia_cloth_iterations(base_iters, wave_speed, dt_fast, min_edge)
     extra["trimedia_cloth_hop_diameter"] = int(trimedia_vbd_iterations(0, tri_arr))
@@ -729,7 +730,14 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
             LC.TRIMEDIA_SOFT_CONTACT_BUFFER_PER_PARTICLE * max(1, nworld * n_cloth_w),
         ),
         "tri_constitutive_model": "stvk",
+        # AVBD particle-body contact duals: the multiplier carries the contact force across the rigid iterations, so
+        # the rigid block at the recipe budget (below) still settles a spring-suspended basin (Phase 1.5 C, ARC
+        # 9632218 / 9634367: a batched spring-suspended basin scored 76.0 without the duals, 100 with them)
+        "soft_contact_avbd": True,
     }
+    if vbd_iters > base_iters:
+        vbd_kw["rigid_iterations"] = base_iters
+    extra["trimedia_vbd_rigid_iterations"] = int(min(base_iters, vbd_iters))
     if bool(vc["particle_enable_self_contact"]):
         vbd_kw["particle_enable_self_contact"] = True
         vbd_kw["particle_self_contact_margin"] = float(vc["particle_self_contact_margin"])
@@ -946,6 +954,7 @@ def instantiate_coupled_trimedia(engine: Any) -> Tuple[Any, Any]:
         "mpm_tolerance": float(mc.tolerance),
         "mpm_max_iterations": int(mc.max_iterations),
         "vbd_iterations": int(vbd_iters),
+        "vbd_rigid_iterations": int(min(base_iters, vbd_iters)),
         "vbd_wave_cfl_iterations": int(wave_iters),
         "cloth_collider_margin_m": float(cloth_margin),
         "soft_contact_ke": None if ke_soft is None else round(float(ke_soft), 6),

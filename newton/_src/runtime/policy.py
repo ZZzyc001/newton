@@ -50,6 +50,9 @@ class UserPreference:
         capacity_override: Explicit capacity requests (``max_contacts``, ``max_particles``,
             ``max_constraints``, ``nconmax``, ``njmax``).
         iteration_scale: Multiplier on the engine-chosen rigid iteration count (>= 1 refines).
+        pressure_vcycle: Opt-in contact-aware pressure V-cycle on the MPM Gauss-Seidel route (every scale). Off by
+            default: v1.3 P1.2 R3 (ARC 9623191) measured exact same-seed repeats and a corrected slosh with it, but
+            two rigid-liquid coupling scenes exploded (KNOWN_ISSUES A6 / C2).
     """
 
     priority: PriorityMode = "balanced"
@@ -64,17 +67,18 @@ class UserPreference:
     capacity_scale: float = 1.0
     capacity_override: Optional[Dict[str, Any]] = None
     iteration_scale: float = 1.0
+    pressure_vcycle: bool = False
 
 
 @dataclass(frozen=True)
 class DiscretizationPlan:
     elastic_element: str  # "sri_hex8" | "p1_tet" | "discrete_shell" | "none"
-    mpm_p2g_mode: str  # "colored_8_block_gather" | "atomic_pic" | "none"
+    mpm_p2g_mode: str  # "fem_gather" | "none"
 
 
 @dataclass(frozen=True)
 class PreconditionerPlan:
-    mpm_solver: str  # "coarse_voxel_vcycle_pcg" | "colored_gs" | "none"
+    mpm_solver: str  # "coarse_voxel_vcycle_pcg" | "colored_gs" | "colored_gs_vcycle" (opt-in) | "none"
     elastic_precond: str  # "morton_sa_amg_gpu" | "mas_rbm_gpu" | "none"
     elastic_sa_omega: float
     elastic_max_precond_reuse: int
@@ -155,25 +159,33 @@ class PolicySynthesizer:
             el_elem = "none"
 
         if "mpm" in domains:
-            if p.require_determinism or desc.num_particles >= 100_000:
-                p2g_mode = "colored_8_block_gather"
-                rationale["discretization.mpm_p2g"] = (
-                    "Determinism requested or N_p >= 100k -> conflict-free 8-color Block-Gather P2G."
-                )
-            else:
-                p2g_mode = "atomic_pic"
-                rationale["discretization.mpm_p2g"] = "Small non-deterministic particle cloud -> standard PIC."
+            # One transfer route at every scale (no particle-count switch): warp.fem integrates the P2G linear forms
+            # per grid node over its particles (a gather, no float atomics), so transfers are order-independent.
+            p2g_mode = "fem_gather"
+            rationale["discretization.mpm_p2g"] = (
+                "warp.fem per-node gather P2G (order-independent); with the IDP cell sums in Q32.32 fixed point the "
+                "liquid step is order-independent (same-seed repeats identical)."
+            )
         else:
             p2g_mode = "none"
 
-        # 2. Native-hierarchy preconditioner selection
+        # 2. Native-hierarchy preconditioner selection (the label selects the iteration-cap formula of the Gauss-Seidel
+        #    route; the particle-count switch is KNOWN_ISSUES C2, kept until the opt-in V-cycle replaces it)
         if "mpm" in domains:
-            mpm_solver = "coarse_voxel_vcycle_pcg" if (desc.num_particles >= 10_000 or p.priority == "high_fidelity") else "colored_gs"
-            rationale["preconditioner.mpm"] = (
-                "Coarse-Voxel 2-Level V-Cycle PCG exploits native 1^3->2^3 voxel hierarchy."
-                if mpm_solver == "coarse_voxel_vcycle_pcg"
-                else "Small grid -> local Colored GS smoother."
-            )
+            if p.pressure_vcycle:
+                mpm_solver = "colored_gs_vcycle"
+                rationale["preconditioner.mpm"] = (
+                    "Opt-in: projected colored Gauss-Seidel + contact-aware pressure V-cycle (2x2x2 aggregation of the "
+                    "P0 strain cells, levels from the fluid extent) at every scale."
+                )
+            else:
+                large = desc.num_particles >= 10_000 or p.priority == "high_fidelity"
+                mpm_solver = "coarse_voxel_vcycle_pcg" if large else "colored_gs"
+                rationale["preconditioner.mpm"] = (
+                    "Coarse-Voxel 2-Level V-Cycle PCG exploits native 1^3->2^3 voxel hierarchy."
+                    if mpm_solver == "coarse_voxel_vcycle_pcg"
+                    else "Small grid -> local Colored GS smoother."
+                )
         else:
             mpm_solver = "none"
 

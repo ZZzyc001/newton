@@ -41,6 +41,7 @@ __all__ = [
     "make_config",
     "mpm_recipe",
     "pressure_iteration_budget",
+    "pressure_vcycle_levels",
     "set_projection_particles",
     "stencil_halo_cells",
     "voxel_size_m",
@@ -106,6 +107,15 @@ def fluid_reference_scales(md: Any, dx: float) -> Tuple[float, float]:
     return float(np.max(hi - lo)), float(v_ref)
 
 
+def pressure_vcycle_levels(n_cells: float) -> int:
+    """Levels of the pressure V-cycle: 2 x 2 x 2 aggregation until one aggregate spans the fluid extent of ``n_cells``
+    cells (``ceil(log2 n) + 1``; 0 below two cells, where there is nothing to coarsen)."""
+    n = float(n_cells)
+    if not math.isfinite(n) or n < 2.0:
+        return 0
+    return int(math.ceil(math.log2(n))) + 1
+
+
 def pressure_iteration_budget(
     md: Any,
     pref: Any,
@@ -139,7 +149,12 @@ def pressure_iteration_budget(
       small scenes on this path (v1.1 A/B job 9609433: a floating box in a 10-cell tank sank at the Krylov cap and
       floated at the Gauss-Seidel one);
     - the two-level coarse-voxel correction (``"coarse_voxel_vcycle_pcg"``) removes the low modes at the coarse level,
-      so the per-sweep contraction is mesh-independent and the Krylov-rate bound above is kept.
+      so the per-sweep contraction is mesh-independent and the Krylov-rate bound above is kept;
+    - ``"colored_gs_vcycle"`` (opt-in, ``UserPreference.pressure_vcycle``): the contact-aware pressure V-cycle in
+      every batch of sweeps removes the smooth pressure modes on its aggregation hierarchy (``pressure_vcycle_levels``),
+      so the sweeps only resolve local modes and the active set; the Krylov-rate bound is kept at every scale. Its
+      coarse operator holds collider nodes as fixed walls, so the rigid mode of a dynamic piston confining the column
+      (``confined_piston``) is not corrected: such scenes keep the Gauss-Seidel rate (with its ``1 + Z`` factor).
     """
     if z_ratio is None:
         z_ratio = float(getattr(desc, "impedance_ratio_Z", 0.0) or 0.0)
@@ -153,13 +168,17 @@ def pressure_iteration_budget(
     if confined_piston:
         sqrt_kappa *= math.sqrt(1.0 + z_ratio)
     r0 = min(1.0, v_ref * float(dt_mpm) / float(dx))
-    if rheology_solver == "colored_gs":
+    # The V-cycle's coarse operator holds collider nodes as fixed walls: it cannot correct the rigid mode of a dynamic
+    # piston confining the column, which therefore keeps the Gauss-Seidel rate (confined scenes only)
+    gs_rate = rheology_solver == "colored_gs" or (rheology_solver == "colored_gs_vcycle" and confined_piston)
+    if gs_rate:
         k = math.ceil((0.5 * sqrt_kappa) ** 2 * math.log(max(1.0, r0 / tol_p)))
     else:
         k = math.ceil(0.5 * sqrt_kappa * math.log(max(1.0, 2.0 * r0 / tol_p)))
     k = max(1, int(math.ceil(k * max(1.0, float(pref.iteration_scale)))))
+    levels = pressure_vcycle_levels(n_cells) if rheology_solver == "colored_gs_vcycle" else 0
     return {"tolerance": float(tol_p), "max_iterations": k, "n_cells": n_cells, "r0": r0, "v_ref": v_ref,
-            "rheology_solver": rheology_solver}
+            "rheology_solver": rheology_solver, "pressure_levels": levels}
 
 
 def fixed_grid_padding_m(dx: float) -> float:
@@ -372,8 +391,15 @@ def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
         mc.grid_active_points = bool(recipe.get("grid_active_points", False))
     mc.lazy_vdb_halo = int(plan.buffers.lazy_vdb_halo) if plan is not None else LC.MPM_LAZY_VDB_HALO_DEFAULT
     mc.domain_max_coord = LC.MPM_DOMAIN_MAX_COORD_M
+    levels = int((recipe.get("pressure_budget") or {}).get("pressure_levels", 0) or 0)
+    if hasattr(mc, "pressure_multigrid_levels"):
+        mc.pressure_multigrid_levels = levels
+        extra["mpm_pressure_vcycle_levels"] = levels
+    elif levels:
+        extra.setdefault("mpm_config_fields_missing_in_venv", []).append("pressure_multigrid_levels")
     if plan is not None:
-        want_colored_p2g = str(plan.discretization.mpm_p2g_mode) == "colored_8_block_gather"
+        # ColoredBlockGatherP2G needs a dense grid and is not on the step path; the fem gather is order-independent
+        want_colored_p2g = False
         want_coarse_precond = str(plan.preconditioner.mpm_solver) == "coarse_voxel_vcycle_pcg"
         if hasattr(mc, "use_colored_p2g"):
             mc.use_colored_p2g = bool(want_colored_p2g)

@@ -100,7 +100,7 @@ class AgentDiagnosticsContract:
 
         knobs = {
             "priority_options": ["realtime", "balanced", "high_fidelity"],
-            "require_determinism": "bool (enables 8-color deterministic P2G + per-world contact sort)",
+            "require_determinism": "bool (per-world rigid contact sort; MPM transfers are order-independent at every scale)",
             "conservation_tol": "float (triggers Tier A -> Tier B/C escalation when exceeded)",
             "recommended_actions": suggestions,
         }

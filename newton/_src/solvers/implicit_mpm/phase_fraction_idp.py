@@ -144,6 +144,34 @@ _MAX_DISPLACEMENT_CELLS = 0.5
 """User rule: an IDP step moves a particle by at most half a cell."""
 
 _DOT_TILE = 256
+
+#: Q32.32 fixed point of the order-independent cell sums (phase fractions, fluid moments, capacities, residual sums):
+#: every float32 contribution is scaled by 2^32 (a power of two: exact) and summed in int64, so a sum no longer depends on
+#: the order of the atomics and repeated runs give identical projections. Cell sums stay far below 2^31 (volume fractions
+#: and moments [m] of one cell; residual sums over a component of one grid); contributions below 2^-32 round to the
+#: nearest multiple (a 2.3e-10 absolute floor, far below the one-particle volume-fraction tolerance).
+_FIXED_ONE = 4294967296.0
+_FIXED_SCALE = wp.constant(_FIXED_ONE)
+
+
+@wp.func
+def _fixed(x: float):
+    return wp.int64(wp.round(x * _FIXED_SCALE))
+
+
+@wp.kernel
+def fixed_to_float(fixed: wp.array[wp.int64], out: wp.array[float]):
+    i = wp.tid()
+    out[i] = float(wp.float64(fixed[i]) / wp.float64(_FIXED_SCALE))
+
+
+@wp.kernel
+def fixed_to_vec3(fixed: wp.array2d[wp.int64], out: wp.array[wp.vec3]):
+    i = wp.tid()
+    s = wp.float64(_FIXED_SCALE)
+    out[i] = wp.vec3(
+        float(wp.float64(fixed[i, 0]) / s), float(wp.float64(fixed[i, 1]) / s), float(wp.float64(fixed[i, 2]) / s)
+    )
 """Threads per reduction tile of the CG dot products (launch configuration)."""
 
 _FLOAT32_EPSILON = wp.constant(1.1920929e-07)
@@ -1016,8 +1044,8 @@ def make_fluid_deposit_kernels(grid):
         flags: wp.array[int],
         environments: wp.array[int],
         h: float,
-        alpha_raw: wp.array[float],
-        moment: wp.array[wp.vec3],
+        alpha_raw: wp.array[wp.int64],
+        moment: wp.array2d[wp.int64],
     ):
         p = wp.tid()
         if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or volumes[p] == 0.0:
@@ -1038,8 +1066,12 @@ def make_fluid_deposit_kernels(grid):
                 cell = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
                 if cell >= 0 and cell < alpha_raw.shape[0]:
                     a = weight * volumes[p] / (h * h * h)
-                    wp.atomic_add(alpha_raw, cell, a)
-                    wp.atomic_add(moment, cell, a * (x - containing_center - h * relative))
+                    m = a * (x - containing_center - h * relative)
+                    # Fixed-point sums: the deposit does not depend on the particle order (deterministic)
+                    wp.atomic_add(alpha_raw, cell, _fixed(a))
+                    wp.atomic_add(moment, cell, 0, _fixed(m[0]))
+                    wp.atomic_add(moment, cell, 1, _fixed(m[1]))
+                    wp.atomic_add(moment, cell, 2, _fixed(m[2]))
 
     @cache.dynamic_kernel(suffix=grid.name)
     def same_side_deposit(
@@ -1053,7 +1085,7 @@ def make_fluid_deposit_kernels(grid):
         h: float,
         alpha_raw: wp.array[float],
         moment: wp.array[wp.vec3],
-        alpha_fluid: wp.array[float],
+        alpha_fluid: wp.array[wp.int64],
     ):
         p = wp.tid()
         if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or volumes[p] == 0.0:
@@ -1082,7 +1114,7 @@ def make_fluid_deposit_kernels(grid):
                     if wp.length(reference - x) > surface_distance:
                         same_side = not _segment_blocked(x, reference, collider_environment, collider, body_q)
                     if same_side:
-                        wp.atomic_add(alpha_fluid, cell, weight * volumes[p] / (h * h * h))
+                        wp.atomic_add(alpha_fluid, cell, _fixed(weight * volumes[p] / (h * h * h)))
 
     return fluid_deposit, same_side_deposit
 
@@ -1240,8 +1272,8 @@ def make_capacity_kernel(grid):
     recomputed, same-side rays) only for cells still below their fluid fraction: a cell whose partial capacity already
     reaches ``alpha_f`` has ``r = max(0, alpha_f - capacity) = 0`` whatever the remaining (non-negative) terms add, and
     a cell that ends below ``alpha_f`` skipped no term, so ``r`` is exact in every cell (the capacity itself is then a
-    lower bound where ``r = 0``). The skip reads the capacity while other stage-1 threads of the cell add to it; any
-    order gives the same ``r`` since the sum only grows.
+    lower bound where ``r = 0``). Both stages add to the fixed-point sum ``capacity_fixed`` (order-independent); the
+    stage-1 skip reads the float capacity of stage 0, which only skips cells whose ``r`` is already zero.
     """
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
@@ -1261,6 +1293,7 @@ def make_capacity_kernel(grid):
         h: float,
         stage: int,
         capacity: wp.array[float],
+        capacity_fixed: wp.array[wp.int64],
     ):
         cell, k = wp.tid()
         fluid = alpha_fluid[cell]
@@ -1305,7 +1338,7 @@ def make_capacity_kernel(grid):
                 mask, center + h * relative, neighbor_sdf, reference, collider_environment, collider, body_q, h
             )
         if mask != wp.uint32(0):
-            wp.atomic_add(capacity, cell, free_kernel_midpoint_mass(-relative, mask))
+            wp.atomic_add(capacity_fixed, cell, _fixed(free_kernel_midpoint_mass(-relative, mask)))
 
     return capacity_kernel
 
@@ -1501,7 +1534,7 @@ def world_residual_bound(
     alpha_fluid: wp.array[float],
     capacity: wp.array[float],
     cell_world: wp.array[int],
-    world_bound_sq: wp.array[float],
+    world_bound_sq: wp.array[wp.int64],
 ):
     """Per world ``sum max(0, alpha_f - capacity)^2`` over the cells holding fluid: a bound of the CG's initial residual."""
     cell = wp.tid()
@@ -1510,7 +1543,7 @@ def world_residual_bound(
         return
     r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
     if r > 0.0:
-        wp.atomic_add(world_bound_sq, world, r * r)
+        wp.atomic_add(world_bound_sq, world, _fixed(r * r))
 
 
 @wp.kernel
@@ -1581,7 +1614,7 @@ def component_residuals(
     residual: wp.array[float],
     component: wp.array[int],
     component_dirichlet: wp.array[int],
-    component_residual_sum: wp.array[float],
+    component_residual_sum: wp.array[wp.int64],
     component_unknown_count: wp.array[int],
 ):
     """Per connected component (at its root cell): Dirichlet contact, residual sum and unknown count."""
@@ -1599,7 +1632,7 @@ def component_residuals(
                 dirichlet = 1
     if dirichlet != 0:
         wp.atomic_max(component_dirichlet, root, 1)
-    wp.atomic_add(component_residual_sum, root, residual[cell])
+    wp.atomic_add(component_residual_sum, root, _fixed(residual[cell]))
     wp.atomic_add(component_unknown_count, root, 1)
 
 
@@ -2461,6 +2494,11 @@ class PhaseFractionIDP:
                 self.alpha_raw = wp.zeros(capacity, dtype=float)
                 self.fluid_moment = wp.zeros(capacity, dtype=wp.vec3)
                 self.capacity = wp.zeros(capacity, dtype=float)
+                # Fixed-point accumulators of the cell sums above (deterministic atomics; see _FIXED_SCALE)
+                self.alpha_fluid_fixed = wp.zeros(capacity, dtype=wp.int64)
+                self.alpha_raw_fixed = wp.zeros(capacity, dtype=wp.int64)
+                self.fluid_moment_fixed = wp.zeros((capacity, 3), dtype=wp.int64)
+                self.capacity_fixed = wp.zeros(capacity, dtype=wp.int64)
                 self.residual = wp.zeros(capacity, dtype=float)
                 self.diagonal = wp.zeros(capacity, dtype=float)
                 self.unknown = wp.zeros(capacity, dtype=int)
@@ -2490,6 +2528,7 @@ class PhaseFractionIDP:
                 self.component = wp.full(capacity, -1, dtype=int)
                 self.component_dirichlet = wp.zeros(capacity, dtype=int)
                 self.component_residual_sum = wp.zeros(capacity, dtype=float)
+                self.component_residual_sum_fixed = wp.zeros(capacity, dtype=wp.int64)
                 self.component_unknown_count = wp.zeros(capacity, dtype=int)
                 self._cell_capacity = capacity
             self.world_dirichlet = wp.zeros(world_count, dtype=int)
@@ -2497,6 +2536,7 @@ class PhaseFractionIDP:
             self.world_unknown_count = wp.zeros(world_count, dtype=int)
             self.world_max_residual = wp.zeros(world_count, dtype=float)
             self.world_bound_sq = wp.zeros(world_count, dtype=float)
+            self.world_bound_sq_fixed = wp.zeros(world_count, dtype=wp.int64)
             self.cg_rr = wp.zeros(world_count, dtype=float)
             self.cg_rz = wp.zeros(world_count, dtype=float)
             self.cg_rz_new = wp.zeros(world_count, dtype=float)
@@ -2636,14 +2676,18 @@ class PhaseFractionIDP:
                 if int(self.component_changed.numpy()[0]) == 0:
                     break
         self.component_dirichlet.zero_()
-        self.component_residual_sum.zero_()
+        self.component_residual_sum_fixed.zero_()
         self.component_unknown_count.zero_()
         wp.launch(
             component_residuals,
             dim=capacity,
             inputs=[self.unknown, self.face_beta, self.face_neighbor, self.residual, self.component],
-            outputs=[self.component_dirichlet, self.component_residual_sum, self.component_unknown_count],
+            outputs=[self.component_dirichlet, self.component_residual_sum_fixed, self.component_unknown_count],
             device=device,
+        )
+        wp.launch(
+            fixed_to_float, dim=capacity, inputs=[self.component_residual_sum_fixed],
+            outputs=[self.component_residual_sum], device=device,
         )
 
     def _solve(self):
@@ -2728,24 +2772,28 @@ class PhaseFractionIDP:
             if self._volume_source is not mpm_model.material_particle_volume:
                 self._update_projection_volumes()
             fluid_deposit, same_side_deposit = kernels["deposit"]
-            self.alpha_raw.zero_()
-            self.fluid_moment.zero_()
-            self.alpha_fluid.zero_()
+            cap = self._cell_capacity
+            self.alpha_raw_fixed.zero_()
+            self.fluid_moment_fixed.zero_()
+            self.alpha_fluid_fixed.zero_()
             particle_inputs = [geo_arg, positions, self.projection_volumes, mpm_model.material_particle_flags, environments]
             wp.launch(
                 fluid_deposit,
                 dim=positions.shape[0],
                 inputs=[*particle_inputs, h],
-                outputs=[self.alpha_raw, self.fluid_moment],
+                outputs=[self.alpha_raw_fixed, self.fluid_moment_fixed],
                 device=device,
             )
+            wp.launch(fixed_to_float, dim=cap, inputs=[self.alpha_raw_fixed], outputs=[self.alpha_raw], device=device)
+            wp.launch(fixed_to_vec3, dim=cap, inputs=[self.fluid_moment_fixed], outputs=[self.fluid_moment], device=device)
             wp.launch(
                 same_side_deposit,
                 dim=positions.shape[0],
                 inputs=[*particle_inputs, collider, body_q_end, h, self.alpha_raw, self.fluid_moment],
-                outputs=[self.alpha_fluid],
+                outputs=[self.alpha_fluid_fixed],
                 device=device,
             )
+            wp.launch(fixed_to_float, dim=cap, inputs=[self.alpha_fluid_fixed], outputs=[self.alpha_fluid], device=device)
         with self._stage("near"):
             # Masks, capacities and faces are only read next to fluid: dilate the fluid cells along x, y, z
             passes = (
@@ -2780,6 +2828,7 @@ class PhaseFractionIDP:
                 )
             with self._stage("capacity"):
                 self.capacity.zero_()
+                self.capacity_fixed.zero_()
                 # Certified terms first; the ray / unallocated terms only for cells still below their fluid fraction
                 for stage in range(2):
                     wp.launch(
@@ -2795,18 +2844,26 @@ class PhaseFractionIDP:
                             *collider_inputs,
                             stage,
                         ],
-                        outputs=[self.capacity],
+                        outputs=[self.capacity, self.capacity_fixed],
+                        device=device,
+                    )
+                    wp.launch(
+                        fixed_to_float, dim=self._cell_capacity, inputs=[self.capacity_fixed], outputs=[self.capacity],
                         device=device,
                     )
             if settle and self.projection_enabled:
                 with self._stage("settle"):
-                    self.world_bound_sq.zero_()
+                    self.world_bound_sq_fixed.zero_()
                     wp.launch(
                         world_residual_bound,
                         dim=cell_count,
                         inputs=[self.alpha_fluid, self.capacity, self.cell_world],
-                        outputs=[self.world_bound_sq],
+                        outputs=[self.world_bound_sq_fixed],
                         device=device,
+                    )
+                    wp.launch(
+                        fixed_to_float, dim=self._world_count, inputs=[self.world_bound_sq_fixed],
+                        outputs=[self.world_bound_sq], device=device,
                     )
                     wp.launch(
                         settle_resolved_worlds,

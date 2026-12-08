@@ -133,8 +133,8 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         plan_c = self.pol.PolicySynthesizer.synthesize(desc_c)
         self.assertEqual(plan_c.coupling.tier, "tier_c_local_schur")
 
-        # Diffuse high-impedance non-smooth fluid-cloth -> Tier B + 8-Color P2G (continuum walls are handled inside the
-        # MPM step since v1.1: the plan carries no seal switch)
+        # Diffuse high-impedance non-smooth fluid-cloth -> Tier B; one order-independent P2G route at every scale
+        # (continuum walls are handled inside the MPM step since v1.1: the plan carries no seal switch)
         desc_b = self.intro.SceneIntrospector.inspect_arrays(
             domains_present=("mpm", "cloth"),
             num_particles=200_000,
@@ -148,8 +148,17 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
         self.assertEqual(plan_b.coupling.tier, "tier_b_robin_anderson")
         self.assertNotIn("use_analytic_subvoxel_seal", plan_b.to_dict()["discretization"])
         self.assertNotIn("min_clearance_to_voxel_ratio", desc_b.to_dict())
-        self.assertEqual(plan_b.discretization.mpm_p2g_mode, "colored_8_block_gather")
+        self.assertEqual(plan_b.discretization.mpm_p2g_mode, "fem_gather")
+        plan_small = self.pol.PolicySynthesizer.synthesize(
+            self.intro.SceneIntrospector.inspect_arrays(
+                domains_present=("mpm",), num_particles=2_000, fluid_density_kg_m3=1000.0, fluid_volume_m3=0.002
+            ),
+            self.pol.UserPreference(),
+        )
+        self.assertEqual(plan_small.discretization.mpm_p2g_mode, "fem_gather")  # no particle-count switch
         self.assertEqual(plan_b.preconditioner.mpm_solver, "coarse_voxel_vcycle_pcg")
+        plan_v = self.pol.PolicySynthesizer.synthesize(desc_b, self.pol.UserPreference(pressure_vcycle=True))
+        self.assertEqual(plan_v.preconditioner.mpm_solver, "colored_gs_vcycle")  # opt-in V-cycle route
 
         # Verify ExecutionPlan JSON serialization round-trip
         parsed = json.loads(plan_b.to_json())

@@ -32,6 +32,7 @@ from .contact_solver_kernels import (
     solve_nodal_friction,
     solve_subgrid_friction,
 )
+from .pressure_multigrid import PressureMultigrid
 from .rheology_solver_kernels import (
     StrainMatrixRows,
     StrainMatrixRowsSoA,
@@ -660,6 +661,15 @@ class RheologyData:
     use_coarse_voxel_precond: bool = False
     coarse_voxel_weight: float = 0.8
     coarse_voxel_iters: int = 1
+    pressure_levels: int = 0
+    """Levels of the contact-aware pressure V-cycle correction (:mod:`pressure_multigrid`); 0 disables it."""
+    node_ijk: wp.array[wp.vec3i] | None = None
+    """Integer cell coordinates of the strain nodes (P0), for the V-cycle aggregation."""
+    node_world: wp.array[int] | None = None
+    """World of every strain node (0 for a shared solve)."""
+    node_active: wp.array[int] | None = None
+    """Active strain nodes (non-empty strain rows) of the fixed-capacity strain partition; ``None``: derived."""
+    world_count: int = 1
 
 
 @dataclass
@@ -2111,7 +2121,37 @@ def _run_solver_loop(
     temporary_store: fem.TemporaryStore,
     environment_status: wp.array[int] | None = None,
     acceleration: _NesterovAcceleration | None = None,
+    coarse_correction: PressureMultigrid | None = None,
 ):
+    def correct():
+        """Pressure V-cycle in the middle of every batch of sweeps: the first half has resolved the contacts and the
+        active set the residual is measured on (a correction before any sweep would pressurize against wall-normal
+        velocities the contact impulses remove, a double count that pumps energy), the second half restores the active
+        set from the corrected iterate, so a solve always ends on Gauss-Seidel sweeps. The extrapolation restarts from
+        the corrected iterate."""
+        if coarse_correction is not None:
+            coarse_correction.correct()
+            if acceleration is not None:
+                acceleration.reset()
+
+    # With the V-cycle, captured and uncaptured loops share one batch: the sweeps of the Gauss-Seidel solver's own
+    # batch (restart checks inside), within the iteration budget, a whole number of restart intervals
+    corrected_batch = 0
+    pre_sweeps = 0
+    if coarse_correction is not None:
+        corrected_batch = min(rheology_solver.solve_granularity, max_iterations)
+        corrected_batch = max(2 * _NESTEROV_RESTART_INTERVAL, corrected_batch - corrected_batch % _NESTEROV_RESTART_INTERVAL)
+        # Pre-smoothing half (whole restart intervals) before the correction, post-smoothing rest after it
+        pre_sweeps = (corrected_batch // _NESTEROV_RESTART_INTERVAL // 2) * _NESTEROV_RESTART_INTERVAL
+
+    def corrected_iterate(count: int, checked_externally: bool):
+        if coarse_correction is None:
+            iterate(count, checked_externally)
+            return
+        iterate(pre_sweeps, checked_externally)
+        correct()
+        iterate(count - pre_sweeps, checked_externally)
+
     def iterate(count: int, checked_externally: bool):
         """Run ``count`` iterations; with acceleration, extrapolate before each and check restarts periodically.
 
@@ -2136,7 +2176,7 @@ def _run_solver_loop(
 
     if use_graph:
         # Momentum restart checks reuse the convergence residual
-        solve_granularity = _GRAPH_SOLVE_GRANULARITY
+        solve_granularity = _GRAPH_SOLVE_GRANULARITY if corrected_batch == 0 else corrected_batch
 
         iteration_and_condition = fem.borrow_temporary(temporary_store, shape=(2,), dtype=int)
         iteration_and_condition.fill_(1)
@@ -2145,9 +2185,9 @@ def _run_solver_loop(
         condition = iteration_and_condition[1:]
 
         def do_iteration_with_condition():
-            iterate(solve_granularity, checked_externally=True)
+            corrected_iterate(solve_granularity, checked_externally=corrected_batch == 0)
             residual = rheology_solver.eval_residual()
-            if acceleration is not None:
+            if acceleration is not None and corrected_batch == 0:
                 acceleration.check_restart(residual)
             if convergence is not None:
                 convergence.update(residual)
@@ -2222,7 +2262,7 @@ def _run_solver_loop(
 
         iteration_and_condition.release()
     else:
-        solve_granularity = rheology_solver.solve_granularity
+        solve_granularity = rheology_solver.solve_granularity if corrected_batch == 0 else corrected_batch
         if acceleration is not None and solve_granularity % _NESTEROV_RESTART_INTERVAL != 0:
             raise RuntimeError("Accelerated batches must end on a restart check")
         host_tolerance_scale = (
@@ -2233,7 +2273,7 @@ def _run_solver_loop(
 
         # Round up like the graph path, so budgets below one batch still iterate.
         for batch in range((max_iterations + solve_granularity - 1) // solve_granularity):
-            iterate(solve_granularity, checked_externally=False)
+            corrected_iterate(solve_granularity, checked_externally=False)
 
             residual = rheology_solver.eval_residual()
             if convergence is not None:
@@ -2462,6 +2502,24 @@ def solve_rheology(
         nesterov = _NesterovAcceleration(momentum, rheology, collision, gates, temporary_store)
         nesterov.reset()
 
+    multigrid = None
+    if (
+        rheology.pressure_levels >= 2
+        and rheology.node_ijk is not None
+        and rheology.node_world is not None
+        and isinstance(rheology_solver, _GaussSeidelSolver)
+    ):
+        multigrid = PressureMultigrid(
+            delassus_operator,
+            collision,
+            rheology.node_ijk,
+            rheology.node_world,
+            rheology.world_count,
+            rheology.pressure_levels,
+            temporary_store,
+            active=rheology.node_active,
+        )
+
     solve_graph = _run_solver_loop(
         rheology_solver,
         contact_solver,
@@ -2473,9 +2531,12 @@ def solve_rheology(
         temporary_store,
         environment_status=environment_status,
         acceleration=nesterov,
+        coarse_correction=multigrid,
     )
     if nesterov is not None:
         nesterov.release()
+    if multigrid is not None:
+        multigrid.release()
 
     # release temporary storage
     rheology_solver.release()

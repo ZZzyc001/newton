@@ -46,6 +46,7 @@ from .density_measurement import (
     make_shielded_contact_kernel,
     point_density_offset,
 )
+from .pressure_multigrid import make_strain_node_coordinates_kernel, strain_row_activity
 from .implicit_mpm_model import ImplicitMPMModel
 from .particle_emitter import EmitterSpec, ParticleEmitter
 from .particle_surface_colliders import extrapolate_surface_sdf_into_colliders
@@ -1050,6 +1051,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         exact_grid_reuse: bool = False
         """Reuse the previous plain sparse grid only when the particles activate exactly its voxels (the grid a rebuild
         would produce; results identical to rebuilding every step). Ignored when :attr:`lazy_vdb_cache` is enabled."""
+        pressure_multigrid_levels: int = 0
+        """Levels of the contact-aware pressure V-cycle correction of the Gauss-Seidel rheology solve
+        (:mod:`pressure_multigrid`, P0 strain with incompressible materials); 0 disables it."""
         grid_active_points: bool = False
         """Non-rebuildable sparse grids (plain and batched): only active, finite particles activate cells (inactive
         particles, e.g. kinematic deformable-collider vertices or particles not yet released, carry no mass and get
@@ -1941,6 +1945,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.use_colored_p2g = bool(config.use_colored_p2g)
         self._colored_p2g: Any | None = None
         self.use_coarse_voxel_precond = bool(config.use_coarse_voxel_precond)
+        self.pressure_multigrid_levels = int(getattr(config, "pressure_multigrid_levels", 0) or 0)
         self.coarse_voxel_weight = float(config.coarse_voxel_weight)
         self.coarse_voxel_iters = max(1, int(config.coarse_voxel_iters))
         self.rigidify_deformable_colliders = bool(config.rigidify_deformable_colliders)
@@ -5083,6 +5088,56 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 ],
             )
 
+    def _pressure_multigrid_nodes(self, scratch: ImplicitMPMScratchpad, rheology_data: RheologyData, basis_transform):
+        """Strain node coordinates and worlds for the pressure V-cycle (``Config.pressure_multigrid_levels``).
+
+        Enabled for P0 strain (one node per cell, no basis transform) with incompressible materials only (no compliant
+        particle): there the pressure is a constraint whose smooth modes the sweeps resolve slowly. Returns the
+        temporaries to release after the solve.
+        """
+        if (
+            self.pressure_multigrid_levels < 2
+            or rheology_data.strain_nodes_per_cell != 1
+            or basis_transform is not None
+            or self._mpm_model.min_young_modulus < INFINITY
+        ):
+            return []
+        device = self.model.device
+        n_strain = int(rheology_data.stress.shape[0])
+        partition = scratch._strain_space_restriction.space_partition
+        node_ijk = fem.borrow_temporary(self.temporary_store, shape=n_strain, dtype=wp.vec3i, device=device)
+        node_world = fem.borrow_temporary(self.temporary_store, shape=n_strain, dtype=int, device=device)
+        node_active = fem.borrow_temporary(self.temporary_store, shape=n_strain, dtype=int, device=device)
+        # The strain partition has a fixed capacity (max_active_cell_count): its unused rows carry no cell, undefined
+        # data and an empty strain row; the V-cycle runs on the non-empty rows only (device mask, no host read)
+        wp.launch(
+            strain_row_activity,
+            dim=n_strain,
+            inputs=[rheology_data.strain_mat.offsets],
+            outputs=[node_active],
+            device=device,
+        )
+        offsets = rheology_data.strain_environment_offsets
+        wp.launch(
+            make_strain_node_coordinates_kernel(scratch.grid),
+            dim=n_strain,
+            inputs=[
+                scratch.grid.cell_arg_value(device),
+                partition.space_node_indices(),
+                node_active,
+                self._mpm_model.voxel_size,
+                offsets is not None,
+            ],
+            outputs=[node_ijk, node_world],
+            device=device,
+        )
+        rheology_data.pressure_levels = self.pressure_multigrid_levels
+        rheology_data.node_ijk = node_ijk
+        rheology_data.node_world = node_world
+        rheology_data.node_active = node_active
+        rheology_data.world_count = int(offsets.shape[0]) - 1 if offsets is not None else 1
+        return [node_ijk, node_world, node_active]
+
     def _solve_rheology(
         self,
         scratch: ImplicitMPMScratchpad,
@@ -5124,6 +5179,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 coarse_voxel_weight=self.coarse_voxel_weight,
                 coarse_voxel_iters=self.coarse_voxel_iters,
             )
+            multigrid_temporaries = self._pressure_multigrid_nodes(scratch, rheology_data, basis_transform)
             contact_temporaries = []
             contact_cell_offsets = None
             contact_cell_rows = None
@@ -5192,6 +5248,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             )
 
         for temporary in contact_temporaries:
+            temporary.release()
+        for temporary in multigrid_temporaries:
             temporary.release()
         self._unapply_strain_basis_transform(scratch, basis_transform)
 

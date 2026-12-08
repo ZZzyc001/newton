@@ -50,9 +50,11 @@ class UserPreference:
         capacity_override: Explicit capacity requests (``max_contacts``, ``max_particles``,
             ``max_constraints``, ``nconmax``, ``njmax``).
         iteration_scale: Multiplier on the engine-chosen rigid iteration count (>= 1 refines).
-        pressure_vcycle: Opt-in contact-aware pressure V-cycle on the MPM Gauss-Seidel route (every scale). Off by
-            default: v1.3 P1.2 R3 (ARC 9623191) measured exact same-seed repeats and a corrected slosh with it, but
-            two rigid-liquid coupling scenes exploded (KNOWN_ISSUES A6 / C2).
+        pressure_vcycle: Opt-in contact-aware pressure V-cycle on the MPM Gauss-Seidel route (every scale). Its step is
+            bounded by the one-sided wall curvature (v1.3 Phase 1.5 Track B: the bilateral wall projection had read
+            almost no curvature along pulling wall modes, and the rigid-liquid scenes of P1.2 R3 exploded with it; none
+            does now). Still off by default: on, a hidden dam-break split falls to FAIL (volume inflation) and the
+            multi-scale floating-body split stays FAIL (Phase 1.5 B R2, ARC 9633898 / 9634211; KNOWN_ISSUES C2).
     """
 
     priority: PriorityMode = "balanced"

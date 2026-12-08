@@ -153,8 +153,9 @@ def pressure_iteration_budget(
     - ``"colored_gs_vcycle"`` (opt-in, ``UserPreference.pressure_vcycle``): the contact-aware pressure V-cycle in
       every batch of sweeps removes the smooth pressure modes on its aggregation hierarchy (``pressure_vcycle_levels``),
       so the sweeps only resolve local modes and the active set; the Krylov-rate bound is kept at every scale. Its
-      coarse operator holds collider nodes as fixed walls, so the rigid mode of a dynamic piston confining the column
-      (``confined_piston``) is not corrected: such scenes keep the Gauss-Seidel rate (with its ``1 + Z`` factor).
+      coarse operator leaves dynamic-body contacts free (their inertia is not in it), so the rigid mode of a dynamic
+      piston confining the column (``confined_piston``) is not corrected: such scenes keep the Gauss-Seidel rate
+      (with its ``1 + Z`` factor).
     """
     if z_ratio is None:
         z_ratio = float(getattr(desc, "impedance_ratio_Z", 0.0) or 0.0)

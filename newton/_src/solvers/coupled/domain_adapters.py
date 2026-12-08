@@ -106,6 +106,26 @@ class MPMDomainAdapter:
         self.graph_mode: GraphMode = infer_solver_graph_mode(solver)
         self.fluid_particle_start = max(0, int(fluid_particle_start))
         self.fluid_particle_end = None if fluid_particle_end is None else int(fluid_particle_end)
+        self._record_buffers: dict = {}
+
+    def _records(self, name: str, dtype: Any, capacity: int, key_count: int, device: Any) -> Any:
+        """Record buffers of a fixed-order keyed sum (grow on demand: host check, allocation outside capture)."""
+        import warp as wp
+        from types import SimpleNamespace
+
+        from ..implicit_mpm.segmented_sum import SegmentedSum
+
+        rec = self._record_buffers.get(name)
+        if rec is None or rec.keys.shape[0] < capacity:
+            n = max(int(capacity), 1)
+            rec = SimpleNamespace(
+                keys=wp.empty(n, dtype=int, device=device),
+                values=wp.empty(n, dtype=dtype, device=device),
+                sum=rec.sum if rec is not None else SegmentedSum(dtype, n, key_count, device=device),
+            )
+            self._record_buffers[name] = rec
+        rec.sum.require(capacity, key_count)
+        return rec
 
     def enrich_state(self, state: Any) -> None:
         if hasattr(self.solver, "enrich_state"):
@@ -149,9 +169,11 @@ class MPMDomainAdapter:
                 if body_q_override is not None
                 else (state_mpm.body_q if state_mpm.body_q is not None else model.body_q)
             )
+            n_nodes = int(collider_ids.shape[0])
+            records = self._records("wrench", wp.spatial_vector, n_nodes, int(raw_body_wrench.shape[0]), model.device)
             wp.launch(
                 harvest_mpm_wrenches_zerocopy_kernel,
-                dim=collider_ids.shape[0],
+                dim=n_nodes,
                 inputs=[
                     1.0 / float(H),
                     collider_ids,
@@ -161,10 +183,12 @@ class MPMDomainAdapter:
                     model.body_com,
                     body_q,
                     model.body_inv_mass,
-                    raw_body_wrench,
                 ],
+                outputs=[records.keys, records.values],
                 device=model.device,
             )
+            # Per-body sums of the node wrenches in a fixed order (bit-identical run to run)
+            records.sum.reduce(records.keys, records.values, raw_body_wrench, count=n_nodes)
         # Swept wall push-back of the MPM step: the particles' reaction on the bodies, booked once per correction by the
         # solver (no overlap with the grid collider impulses above), as a mean wrench over the slow window
         collect = getattr(self.solver, "collect_wall_impulses", None)
@@ -207,9 +231,12 @@ class MPMDomainAdapter:
         if collider is not None and getattr(mpm_model, "deformable_collider_vertex_ranges", None):
             impulses, positions, collider_ids = self.solver.collect_collider_impulses(state_mpm)
             if collider_ids is not None and collider_ids.shape[0] > 0:
+                n_nodes = int(collider_ids.shape[0])
+                n_out = int(raw_particle_f.shape[0])
+                records = self._records("vertex", wp.vec3, 3 * n_nodes, n_out, model.device)
                 wp.launch(
                     harvest_mpm_deformable_forces_zerocopy_kernel,
-                    dim=collider_ids.shape[0],
+                    dim=n_nodes,
                     inputs=[
                         inv_H,
                         collider_ids,
@@ -221,10 +248,13 @@ class MPMDomainAdapter:
                         collider.collider_max_thickness,
                         float(collider.query_max_dist),
                         model.particle_inv_mass,
-                        raw_particle_f,
+                        n_out,
                     ],
+                    outputs=[records.keys, records.values],
                     device=model.device,
                 )
+                # Per-vertex sums of the barycentric node forces in a fixed order (bit-identical run to run)
+                records.sum.reduce(records.keys, records.values, raw_particle_f, count=3 * n_nodes)
         # Swept wall push-back on deformable faces: booked once per correction by the solver on the face vertices
         collect = getattr(self.solver, "collect_wall_impulses", None)
         if callable(collect):

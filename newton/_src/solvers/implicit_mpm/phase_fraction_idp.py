@@ -111,6 +111,7 @@ import newton
 
 from .contact_solver_kernels import solve_coulomb_isotropic
 from .density_measurement import free_kernel_midpoint_mass, make_grid_volume_kernel
+from .segmented_sum import SegmentedSum, segment_bounds
 from .rasterized_collisions import (
     _ALL_COLLIDER_WORLDS,
     _CLOSEST_POINT_NORMAL_EPSILON,
@@ -144,12 +145,12 @@ _MAX_DISPLACEMENT_CELLS = 0.5
 """User rule: an IDP step moves a particle by at most half a cell."""
 
 _DOT_TILE = 256
+"""Threads per reduction tile of the CG dot products (launch configuration)."""
 
-#: Q32.32 fixed point of the order-independent cell sums (phase fractions, fluid moments, capacities, residual sums):
-#: every float32 contribution is scaled by 2^32 (a power of two: exact) and summed in int64, so a sum no longer depends on
-#: the order of the atomics and repeated runs give identical projections. Cell sums stay far below 2^31 (volume fractions
-#: and moments [m] of one cell; residual sums over a component of one grid); contributions below 2^-32 round to the
-#: nearest multiple (a 2.3e-10 absolute floor, far below the one-particle volume-fraction tolerance).
+#: Fixed-point overflow sums of the push-back impulses (a particle reaching more bodies or deformable faces in one step
+#: than its register slots, see swept_wall_pushback): every float32 contribution is scaled by 2^32 (a power of two:
+#: exact) and summed in int64, so the sum does not depend on the order of the integer atomics. Impulses [N s] stay far
+#: below 2^31; contributions below 2^-32 round to the nearest multiple.
 _FIXED_ONE = 4294967296.0
 _FIXED_SCALE = wp.constant(_FIXED_ONE)
 
@@ -158,21 +159,6 @@ _FIXED_SCALE = wp.constant(_FIXED_ONE)
 def _fixed(x: float):
     return wp.int64(wp.round(x * _FIXED_SCALE))
 
-
-@wp.kernel
-def fixed_to_float(fixed: wp.array[wp.int64], out: wp.array[float]):
-    i = wp.tid()
-    out[i] = float(wp.float64(fixed[i]) / wp.float64(_FIXED_SCALE))
-
-
-@wp.kernel
-def fixed_to_vec3(fixed: wp.array2d[wp.int64], out: wp.array[wp.vec3]):
-    i = wp.tid()
-    s = wp.float64(_FIXED_SCALE)
-    out[i] = wp.vec3(
-        float(wp.float64(fixed[i, 0]) / s), float(wp.float64(fixed[i, 1]) / s), float(wp.float64(fixed[i, 2]) / s)
-    )
-"""Threads per reduction tile of the CG dot products (launch configuration)."""
 
 _FLOAT32_EPSILON = wp.constant(1.1920929e-07)
 """Machine epsilon of float32 (2^-23): two ulps of guard on the particle-diameter gap test."""
@@ -606,6 +592,72 @@ def _clip_segment(
 # Swept wall push-back
 
 
+_BODY_SLOTS = wp.constant(3)
+"""Body impulse records per particle and step: two bodies booked by the push-back, the last slot for the mass-split
+exchange of :func:`split_dynamic_wall_response`."""
+
+
+@wp.func
+def _book_body(
+    body_0: int,
+    impulse_0: wp.spatial_vector,
+    body_1: int,
+    impulse_1: wp.spatial_vector,
+    body: int,
+    impulse: wp.spatial_vector,
+    body_overflow: wp.array2d[wp.int64],
+    overflow_count: wp.array[int],
+):
+    """Add a push-back impulse to the particle's register slot of ``body`` (a third body goes to the fixed-point
+    overflow sum)."""
+    if body_0 == -1 or body_0 == body:
+        return body, impulse_0 + impulse, body_1, impulse_1
+    if body_1 == -1 or body_1 == body:
+        return body_0, impulse_0, body, impulse_1 + impulse
+    for k in range(6):
+        wp.atomic_add(body_overflow, body, k, _fixed(impulse[k]))
+    wp.atomic_add(overflow_count, 0, 1)
+    return body_0, impulse_0, body_1, impulse_1
+
+
+@wp.func
+def _book_vertex_overflow(
+    vertex_overflow: wp.array2d[wp.int64],
+    overflow_count: wp.array[int],
+    corners: wp.vec3i,
+    w0: float,
+    w1: float,
+    w2: float,
+    impulse: wp.vec3,
+):
+    """Barycentric impulse on a second deformable face of one particle and step: fixed-point overflow sum."""
+    for c in range(3):
+        w = wp.where(c == 0, w0, wp.where(c == 1, w1, w2))
+        for k in range(3):
+            wp.atomic_add(vertex_overflow, corners[c], k, _fixed(w * impulse[k]))
+    wp.atomic_add(overflow_count, 0, 1)
+
+
+@wp.kernel
+def add_fixed_overflow_spatial(overflow: wp.array2d[wp.int64], out: wp.array[wp.spatial_vector]):
+    i = wp.tid()
+    s = wp.float64(_FIXED_SCALE)
+    v = out[i]
+    for k in range(6):
+        v[k] = v[k] + float(wp.float64(overflow[i, k]) / s)
+    out[i] = v
+
+
+@wp.kernel
+def add_fixed_overflow_vec3(overflow: wp.array2d[wp.int64], out: wp.array[wp.vec3]):
+    i = wp.tid()
+    s = wp.float64(_FIXED_SCALE)
+    v = out[i]
+    for k in range(3):
+        v[k] = v[k] + float(wp.float64(overflow[i, k]) / s)
+    out[i] = v
+
+
 @wp.kernel
 def swept_wall_pushback(
     x_start: wp.array[wp.vec3],
@@ -625,14 +677,18 @@ def swept_wall_pushback(
     positions: wp.array[wp.vec3],
     velocities: wp.array[wp.vec3],
     velocity_gradients: wp.array[wp.mat33],
-    body_wall_impulse: wp.array[wp.spatial_vector],
-    particle_wall_impulse: wp.array[wp.vec3],
+    body_record_key: wp.array[int],
+    body_record_value: wp.array[wp.spatial_vector],
+    vertex_record_key: wp.array[int],
+    vertex_record_value: wp.array[wp.vec3],
+    body_overflow: wp.array2d[wp.int64],
+    vertex_overflow: wp.array2d[wp.int64],
+    overflow_count: wp.array[int],
     wall_contact_count: wp.array[int],
     regime_counts: wp.array[int],
     split_body: wp.array[int],
     split_dv: wp.array[wp.vec3],
-    contact_mass: wp.array[float],
-    contact_arm: wp.array[float],
+    split_contact: wp.array[wp.vec2],
 ):
     """Sweep each particle's step against the colliders of its world, in two regimes (single momentum source).
 
@@ -655,14 +711,27 @@ def swept_wall_pushback(
     separate momentum transfer (nothing is counted twice). Granular and solid continua keep the two regimes.
     ``regime_counts``: corrections as [tunnel, sub-grid proximity, grid-resolved penetration].
 
+    Impulses are booked without atomics (bit-identical sums): each particle accumulates its own corrections in
+    registers, per body in ``_BODY_SLOTS - 1`` body slots and per face vertex for one deformable face, and writes
+    them as records (``body_record_*``, ``vertex_record_*``) that :class:`SegmentedSum` adds per body / vertex in a
+    fixed order. A particle reaching more bodies (or faces) in one step books the extra ones in the fixed-point
+    ``*_overflow`` sums (integer, order-free; counted in ``overflow_count``).
+
     Dynamic bodies (``body_mass > 0``): ``body_qd`` is the body velocity the grid solve converged to (the native
     contact already moved the collider nodes with it, so the particles' G2P velocities are relative to it, see
     :meth:`PhaseFractionIDP.reference_body_velocity`). The velocity change of a particle touching a single dynamic body
-    is not booked here: it is stored (``split_body``, ``split_dv``) with the contact mass and arm of the body
-    (``contact_mass``, ``contact_arm``) and booked by :func:`split_dynamic_wall_response`, scaled by the body's
-    mass-splitting factor (positions keep the full standoff correction).
+    is not booked here: it is stored (``split_body``, ``split_dv``) with its contact mass and arm moment
+    (``split_contact``, summed per body into the contact mass and arm) and booked by
+    :func:`split_dynamic_wall_response` in the last body slot, scaled by the body's mass-splitting factor (positions
+    keep the full standoff correction).
     """
     i = wp.tid()
+    if body_record_key:
+        for s in range(_BODY_SLOTS):
+            body_record_key[i * _BODY_SLOTS + s] = -1
+    if vertex_record_key:
+        for c in range(3):
+            vertex_record_key[i * 3 + c] = -1
     if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0 or particle_mass[i] == 0.0:
         return
 
@@ -687,6 +756,15 @@ def swept_wall_pushback(
     # Velocity change against a single dynamic body, booked after the sweep with the body's mass-splitting factor
     dyn_body = int(-1)
     dyn_dv = wp.vec3(0.0)
+    # Register accumulators of the booked impulses (see docstring)
+    slot_body_0 = int(-1)
+    slot_body_1 = int(-1)
+    slot_impulse_0 = wp.spatial_vector()
+    slot_impulse_1 = wp.spatial_vector()
+    face_vertex = wp.vec3i(-1, -1, -1)
+    face_impulse_0 = wp.vec3(0.0)
+    face_impulse_1 = wp.vec3(0.0)
+    face_impulse_2 = wp.vec3(0.0)
 
     begin, count, shared = _world_collider_range(environment, collider)
     # A particle in a concave corner needs one correction per face meeting there (see _CORNER_PASSES)
@@ -804,15 +882,24 @@ def swept_wall_pushback(
                         vel_grad = 0.5 * (vel_grad - wp.transpose(vel_grad))
                         impulse = -mass * dv  # on the wall
                         if deformable:
-                            if particle_wall_impulse:
+                            if vertex_record_key:
                                 indices = wp.mesh_get(mesh).indices
-                                for corner in range(3):
-                                    weight = wp.where(
-                                        corner == 0, bary_u, wp.where(corner == 1, bary_v, 1.0 - bary_u - bary_v)
-                                    )
-                                    vertex = indices[face * 3 + corner]
-                                    particle = collider.collider_particle_ids[vertex_begin + vertex]
-                                    wp.atomic_add(particle_wall_impulse, particle, weight * impulse)
+                                corners = wp.vec3i(
+                                    collider.collider_particle_ids[vertex_begin + indices[face * 3]],
+                                    collider.collider_particle_ids[vertex_begin + indices[face * 3 + 1]],
+                                    collider.collider_particle_ids[vertex_begin + indices[face * 3 + 2]],
+                                )
+                                w0 = bary_u
+                                w1 = bary_v
+                                w2 = 1.0 - bary_u - bary_v
+                                if face_vertex[0] == -1:
+                                    face_vertex = corners
+                                if face_vertex == corners:
+                                    face_impulse_0 += w0 * impulse
+                                    face_impulse_1 += w1 * impulse
+                                    face_impulse_2 += w2 * impulse
+                                else:
+                                    _book_vertex_overflow(vertex_overflow, overflow_count, corners, w0, w1, w2, impulse)
                         elif body >= 0:
                             deferred = bool(False)
                             if split_body and body_mass:
@@ -825,19 +912,19 @@ def swept_wall_pushback(
                                     elif dyn_body >= 0:
                                         # A second dynamic body: this particle's exchanges are booked unsplit
                                         held = -mass * dyn_dv
-                                        if body_wall_impulse:
-                                            wp.atomic_add(
-                                                body_wall_impulse,
-                                                dyn_body,
+                                        if body_record_key:
+                                            slot_body_0, slot_impulse_0, slot_body_1, slot_impulse_1 = _book_body(
+                                                slot_body_0, slot_impulse_0, slot_body_1, slot_impulse_1, dyn_body,
                                                 wp.spatial_vector(held, wp.cross(x - body_com_end[dyn_body], held)),
+                                                body_overflow, overflow_count,
                                             )
                                         dyn_dv = wp.vec3(0.0)
                                         dyn_body = -2
-                            if body_wall_impulse and not deferred:
-                                wp.atomic_add(
-                                    body_wall_impulse,
-                                    body,
+                            if body_record_key and not deferred:
+                                slot_body_0, slot_impulse_0, slot_body_1, slot_impulse_1 = _book_body(
+                                    slot_body_0, slot_impulse_0, slot_body_1, slot_impulse_1, body,
                                     wp.spatial_vector(impulse, wp.cross(x - arm_origin, impulse)),
+                                    body_overflow, overflow_count,
                                 )
         if not moved:
             break
@@ -852,8 +939,22 @@ def swept_wall_pushback(
                 split_body[i] = dyn_body
                 split_dv[i] = dyn_dv
                 arm = wp.cross(x - body_com_end[dyn_body], wp.normalize(dyn_dv))
-                wp.atomic_add(contact_mass, dyn_body, mass)
-                wp.atomic_add(contact_arm, dyn_body, mass * wp.dot(arm, arm))
+                split_contact[i] = wp.vec2(mass, mass * wp.dot(arm, arm))
+    if body_record_key:
+        if slot_body_0 >= 0:
+            body_record_key[i * _BODY_SLOTS] = slot_body_0
+            body_record_value[i * _BODY_SLOTS] = slot_impulse_0
+        if slot_body_1 >= 0:
+            body_record_key[i * _BODY_SLOTS + 1] = slot_body_1
+            body_record_value[i * _BODY_SLOTS + 1] = slot_impulse_1
+    if vertex_record_key:
+        if face_vertex[0] >= 0:
+            vertex_record_key[i * 3] = face_vertex[0]
+            vertex_record_key[i * 3 + 1] = face_vertex[1]
+            vertex_record_key[i * 3 + 2] = face_vertex[2]
+            vertex_record_value[i * 3] = face_impulse_0
+            vertex_record_value[i * 3 + 1] = face_impulse_1
+            vertex_record_value[i * 3 + 2] = face_impulse_2
 
 
 @wp.kernel
@@ -865,10 +966,10 @@ def split_dynamic_wall_response(
     body_mass: wp.array[float],
     body_inv_inertia: wp.array[wp.mat33],
     body_com_end: wp.array[wp.vec3],
-    contact_mass: wp.array[float],
-    contact_arm: wp.array[float],
+    contact_moments: wp.array[wp.vec2],
     velocities: wp.array[wp.vec3],
-    body_wall_impulse: wp.array[wp.spatial_vector],
+    body_record_key: wp.array[int],
+    body_record_value: wp.array[wp.spatial_vector],
 ):
     """Book the push-back exchanges with dynamic bodies, scaled by the body's Jacobi mass-splitting factor.
 
@@ -876,10 +977,11 @@ def split_dynamic_wall_response(
     velocity shows up as an approach ``delta`` of every contact particle; the inelastic response sends back
     ``sum_p m_p (1/m_b + (r_p x d_p)^T I^-1 (r_p x d_p)) delta <= G delta`` with the bound
     ``G = M_c / m_b + A_c lambda_max(I^-1)`` (``M_c = sum_p m_p`` the contact mass, ``A_c = sum_p m_p |r_p x d_p|^2``
-    its arm, ``d_p`` the direction of the particle's velocity change). Each exchange is scaled by ``s = 1 / (1 + G)``,
-    so the loop gain ``s G = G / (1 + G)`` stays below one for any contact mass (the two-body inelastic law of the
-    body against the contact layer, mass split over its particles). Particle and body take ``+-m_p s dv``
-    (momentum conserving); positions keep the full standoff correction of the sweep.
+    its arm, ``d_p`` the direction of the particle's velocity change; ``contact_moments[b] = (M_c, A_c)``, fixed-order
+    sums). Each exchange is scaled by ``s = 1 / (1 + G)``, so the loop gain ``s G = G / (1 + G)`` stays below one for any
+    contact mass (the two-body inelastic law of the body against the contact layer, mass split over its particles).
+    Particle and body take ``+-m_p s dv`` (momentum conserving, booked in the particle's last body record slot);
+    positions keep the full standoff correction of the sweep.
     """
     i = wp.tid()
     b = split_body[i]
@@ -887,13 +989,16 @@ def split_dynamic_wall_response(
         return
     _q, eig = wp.eig3(body_inv_inertia[b])
     lam = wp.max(eig[0], wp.max(eig[1], eig[2]))
-    gain = contact_mass[b] / body_mass[b] + contact_arm[b] * wp.max(lam, 0.0)
+    moments = contact_moments[b]
+    gain = moments[0] / body_mass[b] + moments[1] * wp.max(lam, 0.0)
     s = 1.0 / (1.0 + gain)
     dv = split_dv[i]
     velocities[i] = velocities[i] + (s - 1.0) * dv
     impulse = -particle_mass[i] * s * dv
-    if body_wall_impulse:
-        wp.atomic_add(body_wall_impulse, b, wp.spatial_vector(impulse, wp.cross(positions[i] - body_com_end[b], impulse)))
+    if body_record_key:
+        slot = i * _BODY_SLOTS + _BODY_SLOTS - 1
+        body_record_key[slot] = b
+        body_record_value[slot] = wp.spatial_vector(impulse, wp.cross(positions[i] - body_com_end[b], impulse))
 
 
 @wp.kernel
@@ -1024,99 +1129,287 @@ def _fluid_reference(cell: int, center: wp.vec3, alpha_raw: wp.array[float], mom
     return center
 
 
-def make_fluid_deposit_kernels(grid):
-    """Same-side fluid fractions, two passes over the particles.
+@wp.func
+def _same_side_deposit(
+    p: int,
+    q: wp.vec3,
+    reference: wp.vec3,
+    positions: wp.array[wp.vec3],
+    volumes: wp.array[float],
+    environments: wp.array[int],
+    surface_distance: wp.array[float],
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    h: float,
+):
+    weight = quadratic_bspline(q[0]) * quadratic_bspline(q[1]) * quadratic_bspline(q[2])
+    if weight <= 0.0:
+        return 0.0
+    x = positions[p]
+    if wp.length(reference - x) > surface_distance[p]:
+        collider_environment = int(_ALL_COLLIDER_WORLDS)
+        if environments:
+            collider_environment = environments[p]
+        if _segment_blocked(x, reference, collider_environment, collider, body_q):
+            return 0.0
+    return weight * volumes[p] / (h * h * h)
 
-    ``fluid_deposit``: B-spline volume fraction and volume-weighted offset of every cell, from both sides of any wall
-    (the reference point of :func:`_fluid_reference`). ``same_side_deposit``: ``alpha_f``, the deposits of the
-    particles that see the reference point of the cell without crossing a collider surface. A thin wall inside the
-    stencil then splits the cell: the fluid beyond it is measured by the cells on its own side, as the capacity
+
+def make_fluid_deposit_kernels(grid):
+    """Same-side fluid fractions, gathered per cell (no atomics, bit-identical run to run).
+
+    ``bin_particles`` keys every IDP particle by its containing cell (stable radix sort: each cell holds a contiguous
+    slice of its particles in index order) and stores its lattice offset ``(x - x_c) / h``. Each cell then sums its 27
+    neighbour slices in a fixed order (offset order, particle order), two passes:
+
+    ``fluid_gather``: B-spline volume fraction and volume-weighted offset of every cell, from both sides of any wall
+    (the reference point of :func:`_fluid_reference`). ``same_side_gather``: ``alpha_f``, the deposits of the particles
+    that see the reference point of the cell without crossing a collider surface. A thin wall inside the stencil then
+    splits the cell: the fluid beyond it is measured by the cells on its own side, as the capacity
     (:func:`make_capacity_kernel`) counts only the free half boxes seen from the same point, so a packed fluid still
-    reads ``alpha_f == capacity``. Away from surfaces (no surface within twice the stencil reach) both passes agree.
+    reads ``alpha_f == capacity``. Away from surfaces (no surface within twice the stencil reach of the particle,
+    :func:`particle_surface_distance`) both passes agree.
+
+    Particles whose containing cell is not allocated (a sparse grid allocated before the advection) are kept in a
+    compact orphan list (index order) that the cells with an unallocated neighbour scan after their slices, so every
+    deposit of the scatter formulation is gathered exactly once.
     """
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
     @cache.dynamic_kernel(suffix=grid.name)
-    def fluid_deposit(
+    def bin_particles(
         geo: grid.CellArg,
         positions: wp.array[wp.vec3],
         volumes: wp.array[float],
         flags: wp.array[int],
         environments: wp.array[int],
         h: float,
-        alpha_raw: wp.array[wp.int64],
-        moment: wp.array2d[wp.int64],
+        cell_capacity: int,
+        keys: wp.array[int],
+        index: wp.array[int],
+        frac: wp.array[wp.vec3],
+        orphan: wp.array[int],
     ):
         p = wp.tid()
-        if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or volumes[p] == 0.0:
-            return
-        environment = int(0)
-        if environments:
-            environment = environments[p]
-        x = positions[p]
-        local_cell, containing_center, found = containing_cell(geo, x, environment, h)
-        if not found:
-            return
-        for k in range(27):
-            offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
-            relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
-            q = (x - containing_center) / h - relative
-            weight = quadratic_bspline(q[0]) * quadratic_bspline(q[1]) * quadratic_bspline(q[2])
-            if weight > 0.0:
-                cell = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
-                if cell >= 0 and cell < alpha_raw.shape[0]:
-                    a = weight * volumes[p] / (h * h * h)
-                    m = a * (x - containing_center - h * relative)
-                    # Fixed-point sums: the deposit does not depend on the particle order (deterministic)
-                    wp.atomic_add(alpha_raw, cell, _fixed(a))
-                    wp.atomic_add(moment, cell, 0, _fixed(m[0]))
-                    wp.atomic_add(moment, cell, 1, _fixed(m[1]))
-                    wp.atomic_add(moment, cell, 2, _fixed(m[2]))
+        key = cell_capacity
+        lost = int(0)
+        if (flags[p] & newton.ParticleFlags.ACTIVE) != 0 and volumes[p] != 0.0:
+            environment = int(0)
+            if environments:
+                environment = environments[p]
+            x = positions[p]
+            local_cell, center, found = containing_cell(geo, x, environment, h)
+            if found:
+                frac[p] = (x - center) / h
+                cell = neighbor_cell(geo, local_cell, center, wp.vec3i(0), environment, h)
+                if cell >= 0 and cell < cell_capacity:
+                    key = cell
+                else:
+                    lost = 1
+        keys[p] = key
+        index[p] = p
+        orphan[p] = lost
+
+    @cache.dynamic_func(suffix=grid.name)
+    def _orphan_offset(
+        geo: grid.CellArg,
+        local_cell: wp.vec3i,
+        position: wp.vec3,
+        environment: int,
+        h: float,
+    ):
+        """Lattice offset of the cell (lattice ``local_cell``) from an orphan's containing cell, and whether it is in its
+        27-stencil (sparse grids only: dense grids have no orphans)."""
+        if wp.static(isinstance(grid, fem.Nanogrid)):
+            local_p, _center_p, found = containing_cell(geo, position, environment, h)
+            offset = local_cell - local_p
+            inside = found and wp.abs(offset[0]) <= 1 and wp.abs(offset[1]) <= 1 and wp.abs(offset[2]) <= 1
+            return offset, inside
+        return wp.vec3i(0), False
 
     @cache.dynamic_kernel(suffix=grid.name)
-    def same_side_deposit(
+    def fluid_gather(
         geo: grid.CellArg,
+        cell_count: int,
+        separate_worlds: bool,
         positions: wp.array[wp.vec3],
         volumes: wp.array[float],
-        flags: wp.array[int],
         environments: wp.array[int],
+        bin_index: wp.array[int],
+        frac: wp.array[wp.vec3],
+        cell_start: wp.array[int],
+        cell_end: wp.array[int],
+        orphans: wp.array[int],
+        orphan_count: wp.array[int],
+        h: float,
+        alpha_raw: wp.array[float],
+        moment: wp.array[wp.vec3],
+    ):
+        cell, lane = wp.tid()
+        a = float(0.0)
+        m = wp.vec3(0.0)
+        valid = cell < cell_count
+        if wp.static(isinstance(grid, fem.Nanogrid)):
+            if valid:
+                valid = cell < wp.volume_voxel_count(geo.cell_grid)
+        boundary = int(0)
+        environment = int(0)
+        local_cell = wp.vec3i(0)
+        if valid:
+            sample = fem.make_free_sample(cell, wp.vec3(0.5))
+            center = grid.cell_position(geo, sample)
+            environment = wp.where(separate_worlds, grid.cell_environment_index(geo, sample), 0)
+            local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+            k = lane
+            while k < 27:
+                offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
+                relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
+                source = neighbor_cell(geo, local_cell, containing_center, -offset, environment, h)
+                if source < 0:
+                    boundary = 1
+                else:
+                    for j in range(cell_start[source], cell_end[source]):
+                        p = bin_index[j]
+                        q = frac[p] - relative
+                        weight = quadratic_bspline(q[0]) * quadratic_bspline(q[1]) * quadratic_bspline(q[2])
+                        if weight > 0.0:
+                            d = weight * volumes[p] / (h * h * h)
+                            a += d
+                            m += (d * h) * q
+                k += wp.block_dim()
+        # A neighbour slice outside the allocated grid: the lanes stride over the orphan list
+        if wp.tile_extract(wp.tile_sum(wp.tile(boundary)), 0) > 0:
+            j = lane
+            while j < orphan_count[0]:
+                p = orphans[j]
+                env_p = int(0)
+                if environments:
+                    env_p = environments[p]
+                if env_p == environment:
+                    offset, inside = _orphan_offset(geo, local_cell, positions[p], environment, h)
+                    if inside:
+                        relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
+                        q = frac[p] - relative
+                        weight = quadratic_bspline(q[0]) * quadratic_bspline(q[1]) * quadratic_bspline(q[2])
+                        if weight > 0.0:
+                            d = weight * volumes[p] / (h * h * h)
+                            a += d
+                            m += (d * h) * q
+                j += wp.block_dim()
+        total_a = wp.tile_sum(wp.tile(a))
+        total_m = wp.tile_sum(wp.tile(m, preserve_type=True))
+        if lane == 0:
+            alpha_raw[cell] = wp.tile_extract(total_a, 0)
+            moment[cell] = wp.tile_extract(total_m, 0)
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def same_side_gather(
+        geo: grid.CellArg,
+        cell_count: int,
+        separate_worlds: bool,
+        positions: wp.array[wp.vec3],
+        volumes: wp.array[float],
+        environments: wp.array[int],
+        bin_index: wp.array[int],
+        frac: wp.array[wp.vec3],
+        cell_start: wp.array[int],
+        cell_end: wp.array[int],
+        orphans: wp.array[int],
+        orphan_count: wp.array[int],
+        surface_distance: wp.array[float],
         collider: Collider,
         body_q: wp.array[wp.transform],
         h: float,
         alpha_raw: wp.array[float],
         moment: wp.array[wp.vec3],
-        alpha_fluid: wp.array[wp.int64],
+        alpha_fluid: wp.array[float],
     ):
-        p = wp.tid()
-        if (flags[p] & newton.ParticleFlags.ACTIVE) == 0 or volumes[p] == 0.0:
-            return
+        cell, lane = wp.tid()
+        a = float(0.0)
+        valid = cell < cell_count
+        if wp.static(isinstance(grid, fem.Nanogrid)):
+            if valid:
+                valid = cell < wp.volume_voxel_count(geo.cell_grid)
+        boundary = int(0)
         environment = int(0)
+        local_cell = wp.vec3i(0)
+        reference = wp.vec3(0.0)
+        if valid:
+            sample = fem.make_free_sample(cell, wp.vec3(0.5))
+            center = grid.cell_position(geo, sample)
+            environment = wp.where(separate_worlds, grid.cell_environment_index(geo, sample), 0)
+            local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+            reference = _fluid_reference(cell, center, alpha_raw, moment)
+            k = lane
+            while k < 27:
+                offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
+                relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
+                source = neighbor_cell(geo, local_cell, containing_center, -offset, environment, h)
+                if source < 0:
+                    boundary = 1
+                else:
+                    for j in range(cell_start[source], cell_end[source]):
+                        p = bin_index[j]
+                        a += _same_side_deposit(
+                            p, frac[p] - relative, reference, positions, volumes, environments, surface_distance,
+                            collider, body_q, h,
+                        )
+                k += wp.block_dim()
+        if wp.tile_extract(wp.tile_sum(wp.tile(boundary)), 0) > 0:
+            j = lane
+            while j < orphan_count[0]:
+                p = orphans[j]
+                env_p = int(0)
+                if environments:
+                    env_p = environments[p]
+                if env_p == environment:
+                    offset, inside = _orphan_offset(geo, local_cell, positions[p], environment, h)
+                    if inside:
+                        relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
+                        a += _same_side_deposit(
+                            p, frac[p] - relative, reference, positions, volumes, environments, surface_distance,
+                            collider, body_q, h,
+                        )
+                j += wp.block_dim()
+        total = wp.tile_sum(wp.tile(a))
+        if lane == 0:
+            alpha_fluid[cell] = wp.tile_extract(total, 0)
+
+    return bin_particles, fluid_gather, same_side_gather
+
+
+@wp.kernel
+def particle_surface_distance(
+    positions: wp.array[wp.vec3],
+    volumes: wp.array[float],
+    flags: wp.array[int],
+    environments: wp.array[int],
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    reach: float,
+    surface_distance: wp.array[float],
+):
+    """Distance of each IDP particle to the nearest collider surface (up to ``reach``, the farthest reference point of
+    its stencil): a segment from the particle shorter than it crosses no surface (no ray test)."""
+    p = wp.tid()
+    d = float(0.0)
+    if (flags[p] & newton.ParticleFlags.ACTIVE) != 0 and volumes[p] != 0.0:
         collider_environment = int(_ALL_COLLIDER_WORLDS)
         if environments:
-            environment = environments[p]
-            collider_environment = environment
-        x = positions[p]
-        local_cell, containing_center, found = containing_cell(geo, x, environment, h)
-        if not found:
-            return
-        # Distance to the nearest surface (up to the farthest reference point): a segment shorter than it crosses none
-        surface_distance = _surface_distance(x, collider_environment, collider, body_q, 2.0 * _STENCIL_REACH * h)
-        for k in range(27):
-            offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
-            relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
-            q = (x - containing_center) / h - relative
-            weight = quadratic_bspline(q[0]) * quadratic_bspline(q[1]) * quadratic_bspline(q[2])
-            if weight > 0.0:
-                cell = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
-                if cell >= 0 and cell < alpha_fluid.shape[0]:
-                    same_side = bool(True)
-                    reference = _fluid_reference(cell, containing_center + h * relative, alpha_raw, moment)
-                    if wp.length(reference - x) > surface_distance:
-                        same_side = not _segment_blocked(x, reference, collider_environment, collider, body_q)
-                    if same_side:
-                        wp.atomic_add(alpha_fluid, cell, _fixed(weight * volumes[p] / (h * h * h)))
+            collider_environment = environments[p]
+        d = _surface_distance(positions[p], collider_environment, collider, body_q, reach)
+    surface_distance[p] = d
 
-    return fluid_deposit, same_side_deposit
+
+@wp.kernel
+def compact_orphans(orphan: wp.array[int], scan: wp.array[int], count: int, orphans: wp.array[int],
+                    orphan_count: wp.array[int]):
+    """Orphan particles (containing cell not allocated) in index order (inclusive scan of the flags)."""
+    p = wp.tid()
+    if orphan[p] != 0:
+        orphans[scan[p] - 1] = p
+    if p == count - 1:
+        orphan_count[0] = scan[p]
 
 
 @wp.func
@@ -1264,25 +1557,27 @@ def make_near_free_box_mask_kernel(grid):
 
 def make_capacity_kernel(grid):
     """``capacity = 1 - alpha_s`` of the cells holding fluid: midpoint quadrature of the cell B-spline over the free
-    half boxes of the 27 neighbours (:func:`density_measurement.free_kernel_midpoint_mass`), one thread per
-    (cell, neighbour). ``capacity`` must be zero.
+    half boxes of the 27 neighbours (:func:`density_measurement.free_kernel_midpoint_mass`), one block per cell (the
+    lanes take the neighbours in a fixed stride, then a tile reduction: deterministic, no atomics).
 
-    Two launches (``stage`` 0, 1). Stage 0 adds the neighbours whose free masks are precomputed (allocated) and whose
-    same-side view needs no ray (:func:`_same_side_certified`). Stage 1 adds the rest (masks of unallocated neighbours
-    recomputed, same-side rays) only for cells still below their fluid fraction: a cell whose partial capacity already
-    reaches ``alpha_f`` has ``r = max(0, alpha_f - capacity) = 0`` whatever the remaining (non-negative) terms add, and
-    a cell that ends below ``alpha_f`` skipped no term, so ``r`` is exact in every cell (the capacity itself is then a
-    lower bound where ``r = 0``). Both stages add to the fixed-point sum ``capacity_fixed`` (order-independent); the
-    stage-1 skip reads the float capacity of stage 0, which only skips cells whose ``r`` is already zero.
+    Two passes inside the block. The first adds the neighbours whose free masks are precomputed (allocated) and whose
+    same-side view needs no ray (:func:`_same_side_certified`). The second adds the rest (masks of unallocated
+    neighbours recomputed, same-side rays) only when the cell is still below its fluid fraction: a cell whose partial
+    capacity already reaches ``alpha_f`` has ``r = max(0, alpha_f - capacity) = 0`` whatever the remaining
+    (non-negative) terms add, and a cell that ends below ``alpha_f`` skipped no term, so ``r`` is exact in every cell
+    (the capacity itself is then a lower bound where ``r = 0``).
     """
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
-    @cache.dynamic_kernel(suffix=grid.name)
-    def capacity_kernel(
+    @cache.dynamic_func(suffix=grid.name)
+    def capacity_term(
         geo: grid.CellArg,
-        alpha_fluid: wp.array[float],
-        alpha_raw: wp.array[float],
-        moment: wp.array[wp.vec3],
+        k: int,
+        center: wp.vec3,
+        environment: int,
+        local_cell: wp.vec3i,
+        containing_center: wp.vec3,
+        reference: wp.vec3,
         masks: wp.array[wp.uint32],
         center_sdf: wp.array[float],
         collider: Collider,
@@ -1291,26 +1586,13 @@ def make_capacity_kernel(grid):
         body_q_prev: wp.array[wp.transform],
         separate_worlds: bool,
         h: float,
-        stage: int,
-        capacity: wp.array[float],
-        capacity_fixed: wp.array[wp.int64],
+        second: bool,
     ):
-        cell, k = wp.tid()
-        fluid = alpha_fluid[cell]
-        if fluid <= 0.0:
-            return
-        if stage != 0 and capacity[cell] >= fluid:
-            return
-        sample = fem.make_free_sample(cell, wp.vec3(0.5))
-        center = grid.cell_position(geo, sample)
-        environment = grid.cell_environment_index(geo, sample)
-        local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
         offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
         relative = wp.vec3(float(offset[0]), float(offset[1]), float(offset[2]))
         neighbor = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
         collider_environment = wp.where(separate_worlds, environment, _ALL_COLLIDER_WORLDS)
         # Same side: only the free half boxes the cell's fluid reaches without crossing a (thin) wall
-        reference = _fluid_reference(cell, center, alpha_raw, moment)
         mask = wp.uint32(0)
         neighbor_sdf = float(0.0)
         deferred = bool(True)
@@ -1320,8 +1602,8 @@ def make_capacity_kernel(grid):
             deferred = not _same_side_certified(
                 mask, center + h * relative, neighbor_sdf, reference, collider.query_max_dist, h
             )
-        if deferred != (stage != 0):
-            return
+        if deferred != second:
+            return 0.0
         if neighbor < 0:
             # Cells outside the grid hold no particles, but their free space still counts
             mask, neighbor_sdf = _free_half_boxes(
@@ -1337,8 +1619,57 @@ def make_capacity_kernel(grid):
             mask = _same_side_mask(
                 mask, center + h * relative, neighbor_sdf, reference, collider_environment, collider, body_q, h
             )
-        if mask != wp.uint32(0):
-            wp.atomic_add(capacity_fixed, cell, _fixed(free_kernel_midpoint_mass(-relative, mask)))
+        if mask == wp.uint32(0):
+            return 0.0
+        return free_kernel_midpoint_mass(-relative, mask)
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def capacity_kernel(
+        geo: grid.CellArg,
+        alpha_fluid: wp.array[float],
+        alpha_raw: wp.array[float],
+        moment: wp.array[wp.vec3],
+        masks: wp.array[wp.uint32],
+        center_sdf: wp.array[float],
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        body_qd: wp.array[wp.spatial_vector],
+        body_q_prev: wp.array[wp.transform],
+        separate_worlds: bool,
+        h: float,
+        capacity: wp.array[float],
+    ):
+        cell, lane = wp.tid()
+        fluid = alpha_fluid[cell]
+        if fluid <= 0.0:
+            if lane == 0:
+                capacity[cell] = 0.0
+            return
+        sample = fem.make_free_sample(cell, wp.vec3(0.5))
+        center = grid.cell_position(geo, sample)
+        environment = grid.cell_environment_index(geo, sample)
+        local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+        reference = _fluid_reference(cell, center, alpha_raw, moment)
+        part = float(0.0)
+        k = lane
+        while k < 27:
+            part += capacity_term(
+                geo, k, center, environment, local_cell, containing_center, reference, masks, center_sdf, collider,
+                body_q, body_qd, body_q_prev, separate_worlds, h, False,
+            )
+            k += wp.block_dim()
+        total = wp.tile_sum(wp.tile(part))
+        if wp.tile_extract(total, 0) < fluid:
+            rest = float(0.0)
+            k = lane
+            while k < 27:
+                rest += capacity_term(
+                    geo, k, center, environment, local_cell, containing_center, reference, masks, center_sdf, collider,
+                    body_q, body_qd, body_q_prev, separate_worlds, h, True,
+                )
+                k += wp.block_dim()
+            total = total + wp.tile_sum(wp.tile(rest))
+        wp.tile_store(capacity, total, offset=cell)
 
     return capacity_kernel
 
@@ -1489,44 +1820,30 @@ def cell_residuals(
     cell_world: wp.array[int],
     unknown: wp.array[int],
     face_beta: wp.array2d[float],
-    face_neighbor: wp.array2d[int],
     residual: wp.array[float],
     diagonal: wp.array[float],
-    world_dirichlet: wp.array[int],
-    world_residual_sum: wp.array[float],
-    world_unknown_count: wp.array[int],
     world_max_residual: wp.array[float],
     max_residual: wp.array[float],
-    sum_residual: wp.array[float],
+    reported: wp.array[float],
 ):
-    """``r = max(0, alpha_f - capacity)`` and the operator diagonal of unknown cells; per-world reductions."""
+    """``r = max(0, alpha_f - capacity)`` and the operator diagonal of unknown cells; per-world maxima (order-free
+    ``atomic_max``) and the reported residual of the cell (summed by a fixed-order reduction, no float atomics)."""
     cell = wp.tid()
     residual[cell] = 0.0
     diagonal[cell] = 0.0
     if unknown[cell] == 0:
         return
     d = float(0.0)
-    dirichlet = int(0)
     for f in range(6):
         beta = face_beta[cell, f]
         if beta > 0.0:
             d += beta
-            neighbor = face_neighbor[cell, f]
-            if neighbor < 0:
-                dirichlet = 1
-            elif unknown[neighbor] == 0:
-                dirichlet = 1
     r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
     residual[cell] = r
     diagonal[cell] = d
-    world = cell_world[cell]
-    if dirichlet != 0:
-        wp.atomic_max(world_dirichlet, world, 1)
-    wp.atomic_add(world_residual_sum, world, r)
-    wp.atomic_add(world_unknown_count, world, 1)
-    wp.atomic_max(world_max_residual, world, r)
+    reported[cell] = r
+    wp.atomic_max(world_max_residual, cell_world[cell], r)
     wp.atomic_max(max_residual, 0, r)
-    wp.atomic_add(sum_residual, 0, r)
 
 
 @wp.kernel
@@ -1534,16 +1851,22 @@ def world_residual_bound(
     alpha_fluid: wp.array[float],
     capacity: wp.array[float],
     cell_world: wp.array[int],
-    world_bound_sq: wp.array[wp.int64],
+    keys: wp.array[int],
+    values: wp.array[float],
 ):
-    """Per world ``sum max(0, alpha_f - capacity)^2`` over the cells holding fluid: a bound of the CG's initial residual."""
+    """Records of the per-world bound ``sum max(0, alpha_f - capacity)^2`` over the cells holding fluid (key: world, -1
+    for no record); the bound of the CG's initial residual, summed by :class:`SegmentedSum`."""
     cell = wp.tid()
     world = cell_world[cell]
-    if world < 0 or alpha_fluid[cell] <= 0.0:
-        return
-    r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
-    if r > 0.0:
-        wp.atomic_add(world_bound_sq, world, _fixed(r * r))
+    key = int(-1)
+    value = float(0.0)
+    if world >= 0 and alpha_fluid[cell] > 0.0:
+        r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
+        if r > 0.0:
+            key = world
+            value = r * r
+    keys[cell] = key
+    values[cell] = value
 
 
 @wp.kernel
@@ -1555,7 +1878,7 @@ def settle_resolved_worlds(
     tolerance_sq: float,
     near: wp.array[int],
     max_residual: wp.array[float],
-    sum_residual: wp.array[float],
+    reported: wp.array[float],
 ):
     """Cells of worlds within the tolerance leave the fluid neighbourhood (see ``PhaseFractionIDP._phase_fractions``)."""
     cell = wp.tid()
@@ -1566,7 +1889,14 @@ def settle_resolved_worlds(
     if alpha_fluid[cell] > 0.0:
         r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
         wp.atomic_max(max_residual, 0, r)
-        wp.atomic_add(sum_residual, 0, r)
+        reported[cell] = r
+
+
+@wp.kernel
+def reported_residual_keys(reported: wp.array[float], keys: wp.array[int]):
+    """Key 0 for the cells whose residual is reported in ``sum_residual`` (one-key fixed-order sum)."""
+    cell = wp.tid()
+    keys[cell] = wp.where(reported[cell] > 0.0, 0, -1)
 
 
 @wp.kernel
@@ -1611,17 +1941,20 @@ def component_residuals(
     unknown: wp.array[int],
     face_beta: wp.array2d[float],
     face_neighbor: wp.array2d[int],
-    residual: wp.array[float],
     component: wp.array[int],
     component_dirichlet: wp.array[int],
-    component_residual_sum: wp.array[wp.int64],
     component_unknown_count: wp.array[int],
+    component_keys: wp.array[int],
 ):
-    """Per connected component (at its root cell): Dirichlet contact, residual sum and unknown count."""
+    """Per connected component (at its root cell): Dirichlet contact and unknown count (integer ``atomic_max`` /
+    ``atomic_add``, exact and order-free), and the record key of the residual sum (root, -1 off the unknowns), summed by
+    a fixed-order :class:`SegmentedSum`."""
     cell = wp.tid()
+    component_keys[cell] = -1
     if unknown[cell] == 0:
         return
     root = component[cell]
+    component_keys[cell] = root
     dirichlet = int(0)
     for f in range(6):
         if face_beta[cell, f] > 0.0:
@@ -1632,7 +1965,6 @@ def component_residuals(
                 dirichlet = 1
     if dirichlet != 0:
         wp.atomic_max(component_dirichlet, root, 1)
-    wp.atomic_add(component_residual_sum, root, _fixed(residual[cell]))
     wp.atomic_add(component_unknown_count, root, 1)
 
 
@@ -2204,7 +2536,19 @@ class PhaseFractionIDP:
             self.body_wall_impulse = (
                 wp.zeros(body_count, dtype=wp.spatial_vector) if self.pushback_enabled and body_count > 0 else None
             )
+            # Push-back impulse records (per particle, summed per body / vertex in a fixed order) and the fixed-point
+            # overflow sums of particles reaching more bodies or faces in one step (see swept_wall_pushback)
+            records = self.pushback_enabled and body_count > 0
+            self.body_record_key = wp.full(particle_count * _BODY_SLOTS if records else 0, -1, dtype=int)
+            self.body_record_value = wp.zeros(particle_count * _BODY_SLOTS if records else 0, dtype=wp.spatial_vector)
+            self.body_overflow = wp.zeros((body_count if records else 0, 6), dtype=wp.int64)
+            self.impulse_overflow_count = wp.zeros(1, dtype=int)
+            self._body_sum = SegmentedSum(wp.spatial_vector, particle_count * _BODY_SLOTS, body_count) if records else None
             self.particle_wall_impulse = None
+            self.vertex_record_key = None
+            self.vertex_record_value = None
+            self.vertex_overflow = None
+            self._vertex_sum = None
             # Converged body velocity of the grid solve (push-back wall velocity and end frames)
             self.body_qd_ref = wp.zeros(body_count, dtype=wp.spatial_vector) if body_count > 0 else None
             self._rigid_dq = None
@@ -2213,8 +2557,10 @@ class PhaseFractionIDP:
             split = self.pushback_enabled and body_count > 0
             self.split_body = wp.full(particle_count if split else 0, -1, dtype=int)
             self.split_dv = wp.zeros(particle_count if split else 0, dtype=wp.vec3)
-            self.contact_mass = wp.zeros(body_count if split else 0, dtype=float)
-            self.contact_arm = wp.zeros(body_count if split else 0, dtype=float)
+            # Per split particle (m_p, m_p |r_p x d_p|^2), summed per body into (contact mass, contact arm)
+            self.split_contact = wp.zeros(particle_count if split else 0, dtype=wp.vec2)
+            self.contact_moments = wp.zeros(body_count if split else 0, dtype=wp.vec2)
+            self._contact_sum = SegmentedSum(wp.vec2, particle_count, body_count) if split else None
             self.wall_contact_count = wp.zeros(1, dtype=int)
             # Push-back corrections of the last step: [tunnel, sub-grid proximity, grid-resolved penetration]
             self.pushback_regime_counts = wp.zeros(3, dtype=int)
@@ -2227,6 +2573,8 @@ class PhaseFractionIDP:
             self.clamped_count = wp.zeros(1, dtype=int)
             self.target = wp.zeros(particle_count if self.projection_enabled else 0, dtype=wp.vec3)
             self.moved = wp.zeros(particle_count if self.projection_enabled else 0, dtype=int)
+            self.orphan_count = wp.zeros(1, dtype=int)
+            self.bin_keys = wp.zeros(0, dtype=int)
 
         self.profile: dict | None = None
         """Set to a dict to accumulate synchronized per-stage wall times [ms] (eager steps only)."""
@@ -2242,6 +2590,8 @@ class PhaseFractionIDP:
         self._cg_graph = None
         self._kernels = None
         self._configure_budget()
+        if self.projection_enabled:
+            self._require_bin_buffers(particle_count)
         if self.pushback_enabled:
             self._require_particle_impulse()
         grid = getattr(solver._scratchpad, "grid", None)
@@ -2285,11 +2635,29 @@ class PhaseFractionIDP:
         if self.projection_enabled:
             self._update_projection_volumes()
 
+    def _require_bin_buffers(self, particle_count: int):
+        """Particles binned by containing cell for the gathered phase fractions (radix sort keys / values hold twice
+        the particle count), their lattice offsets, surface distances and the orphan list (host allocation)."""
+        with wp.ScopedDevice(self.device):
+            self.bin_keys = wp.zeros(2 * particle_count, dtype=int)
+            self.bin_index = wp.zeros(2 * particle_count, dtype=int)
+            self.bin_frac = wp.zeros(particle_count, dtype=wp.vec3)
+            self.bin_surface = wp.zeros(particle_count, dtype=float)
+            self.orphan_flag = wp.zeros(particle_count, dtype=int)
+            self.orphan_scan = wp.zeros(particle_count, dtype=int)
+            self.orphan_list = wp.zeros(particle_count, dtype=int)
+
     def _require_particle_impulse(self):
         collider = self._solver._mpm_model.collider
         ids = collider.collider_particle_ids
         if ids is not None and ids.shape[0] > 0 and self.particle_wall_impulse is None:
-            self.particle_wall_impulse = wp.zeros(self._solver.model.particle_count, dtype=wp.vec3, device=self.device)
+            n = self._solver.model.particle_count
+            with wp.ScopedDevice(self.device):
+                self.particle_wall_impulse = wp.zeros(n, dtype=wp.vec3)
+                self.vertex_record_key = wp.full(3 * n, -1, dtype=int)
+                self.vertex_record_value = wp.zeros(3 * n, dtype=wp.vec3)
+                self.vertex_overflow = wp.zeros((n, 3), dtype=wp.int64)
+                self._vertex_sum = SegmentedSum(wp.vec3, 3 * n, n)
 
     # -- per step -------------------------------------------------------------------------------------------------
 
@@ -2344,14 +2712,15 @@ class PhaseFractionIDP:
             self._require_particle_impulse()
             if self.body_wall_impulse is not None:
                 self.body_wall_impulse.zero_()
+                self.body_overflow.zero_()
             if self.particle_wall_impulse is not None:
                 self.particle_wall_impulse.zero_()
+                self.vertex_overflow.zero_()
+            self.impulse_overflow_count.zero_()
             self.wall_contact_count.zero_()
             self.pushback_regime_counts.zero_()
             if self.split_body.shape[0] > 0:
                 self.split_body.fill_(-1)
-                self.contact_mass.zero_()
-                self.contact_arm.zero_()
         if self.transfer_mask_enabled:
             self.transfer_masked_count.zero_()
         if self.projection_enabled:
@@ -2434,18 +2803,24 @@ class PhaseFractionIDP:
                 state_out.particle_q,
                 state_out.particle_qd,
                 state_out.mpm.particle_qd_grad,
-                self.body_wall_impulse,
-                self.particle_wall_impulse,
+                self.body_record_key if self._body_sum is not None else None,
+                self.body_record_value if self._body_sum is not None else None,
+                self.vertex_record_key,
+                self.vertex_record_value,
+                self.body_overflow,
+                self.vertex_overflow,
+                self.impulse_overflow_count,
                 self.wall_contact_count,
                 self.pushback_regime_counts,
                 self.split_body if split else None,
                 self.split_dv if split else None,
-                self.contact_mass if split else None,
-                self.contact_arm if split else None,
+                self.split_contact if split else None,
             ],
             device=self.device,
         )
         if split:
+            # Contact mass and arm per body (fixed-order sums of the split particles)
+            self._contact_sum.reduce(self.split_body, self.split_contact, self.contact_moments)
             wp.launch(
                 split_dynamic_wall_response,
                 dim=state_out.particle_q.shape[0],
@@ -2457,10 +2832,27 @@ class PhaseFractionIDP:
                     mpm_model.collider_body_mass,
                     mpm_model.collider_body_inv_inertia,
                     self.body_com_end,
-                    self.contact_mass,
-                    self.contact_arm,
+                    self.contact_moments,
                 ],
-                outputs=[state_out.particle_qd, self.body_wall_impulse],
+                outputs=[state_out.particle_qd, self.body_record_key, self.body_record_value],
+                device=self.device,
+            )
+        if self._body_sum is not None and self.body_wall_impulse is not None:
+            self._body_sum.reduce(self.body_record_key, self.body_record_value, self.body_wall_impulse)
+            wp.launch(
+                add_fixed_overflow_spatial,
+                dim=self.body_wall_impulse.shape[0],
+                inputs=[self.body_overflow],
+                outputs=[self.body_wall_impulse],
+                device=self.device,
+            )
+        if self._vertex_sum is not None:
+            self._vertex_sum.reduce(self.vertex_record_key, self.vertex_record_value, self.particle_wall_impulse)
+            wp.launch(
+                add_fixed_overflow_vec3,
+                dim=self.particle_wall_impulse.shape[0],
+                inputs=[self.vertex_overflow],
+                outputs=[self.particle_wall_impulse],
                 device=self.device,
             )
 
@@ -2494,11 +2886,12 @@ class PhaseFractionIDP:
                 self.alpha_raw = wp.zeros(capacity, dtype=float)
                 self.fluid_moment = wp.zeros(capacity, dtype=wp.vec3)
                 self.capacity = wp.zeros(capacity, dtype=float)
-                # Fixed-point accumulators of the cell sums above (deterministic atomics; see _FIXED_SCALE)
-                self.alpha_fluid_fixed = wp.zeros(capacity, dtype=wp.int64)
-                self.alpha_raw_fixed = wp.zeros(capacity, dtype=wp.int64)
-                self.fluid_moment_fixed = wp.zeros((capacity, 3), dtype=wp.int64)
-                self.capacity_fixed = wp.zeros(capacity, dtype=wp.int64)
+                # Particle slice of every cell (gathered phase fractions), records of the fixed-order cell sums
+                self.cell_start = wp.zeros(capacity, dtype=int)
+                self.cell_end = wp.zeros(capacity, dtype=int)
+                self.cell_keys = wp.zeros(capacity, dtype=int)
+                self.cell_values = wp.zeros(capacity, dtype=float)
+                self.reported = wp.zeros(capacity, dtype=float)
                 self.residual = wp.zeros(capacity, dtype=float)
                 self.diagonal = wp.zeros(capacity, dtype=float)
                 self.unknown = wp.zeros(capacity, dtype=int)
@@ -2528,15 +2921,11 @@ class PhaseFractionIDP:
                 self.component = wp.full(capacity, -1, dtype=int)
                 self.component_dirichlet = wp.zeros(capacity, dtype=int)
                 self.component_residual_sum = wp.zeros(capacity, dtype=float)
-                self.component_residual_sum_fixed = wp.zeros(capacity, dtype=wp.int64)
                 self.component_unknown_count = wp.zeros(capacity, dtype=int)
+                self._cell_sum = SegmentedSum(float, capacity, capacity)
                 self._cell_capacity = capacity
-            self.world_dirichlet = wp.zeros(world_count, dtype=int)
-            self.world_residual_sum = wp.zeros(world_count, dtype=float)
-            self.world_unknown_count = wp.zeros(world_count, dtype=int)
             self.world_max_residual = wp.zeros(world_count, dtype=float)
             self.world_bound_sq = wp.zeros(world_count, dtype=float)
-            self.world_bound_sq_fixed = wp.zeros(world_count, dtype=wp.int64)
             self.cg_rr = wp.zeros(world_count, dtype=float)
             self.cg_rz = wp.zeros(world_count, dtype=float)
             self.cg_rz_new = wp.zeros(world_count, dtype=float)
@@ -2548,6 +2937,8 @@ class PhaseFractionIDP:
             self.component_changed = wp.zeros(1, dtype=int)
             self.batch_offsets = wp.zeros(world_count + 1, dtype=int)
         self._tile = tile
+        # Cell blocks (gathers, capacity): one lane per neighbour cell (a warp); CPU blocks are single threads
+        self._capacity_tile = 32 if self.device.is_cuda else 1
         self._world_count = world_count
         self._layout = layout
         self._cg_graph = None  # the captured loop holds the buffers
@@ -2676,19 +3067,16 @@ class PhaseFractionIDP:
                 if int(self.component_changed.numpy()[0]) == 0:
                     break
         self.component_dirichlet.zero_()
-        self.component_residual_sum_fixed.zero_()
         self.component_unknown_count.zero_()
         wp.launch(
             component_residuals,
             dim=capacity,
-            inputs=[self.unknown, self.face_beta, self.face_neighbor, self.residual, self.component],
-            outputs=[self.component_dirichlet, self.component_residual_sum_fixed, self.component_unknown_count],
+            inputs=[self.unknown, self.face_beta, self.face_neighbor, self.component],
+            outputs=[self.component_dirichlet, self.component_unknown_count, self.cell_keys],
             device=device,
         )
-        wp.launch(
-            fixed_to_float, dim=capacity, inputs=[self.component_residual_sum_fixed],
-            outputs=[self.component_residual_sum], device=device,
-        )
+        # Residual sum of every component at its root: fixed-order keyed sum (no float atomics)
+        self._cell_sum.reduce(self.cell_keys, self.residual, self.component_residual_sum, count=capacity)
 
     def _solve(self):
         """Jacobi-preconditioned CG, one batch per world, from zero, to the absolute tolerance ``q`` per world.
@@ -2771,29 +3159,66 @@ class PhaseFractionIDP:
         with self._stage("alpha_f"):
             if self._volume_source is not mpm_model.material_particle_volume:
                 self._update_projection_volumes()
-            fluid_deposit, same_side_deposit = kernels["deposit"]
+            bin_particles, fluid_gather, same_side_gather = kernels["deposit"]
             cap = self._cell_capacity
-            self.alpha_raw_fixed.zero_()
-            self.fluid_moment_fixed.zero_()
-            self.alpha_fluid_fixed.zero_()
-            particle_inputs = [geo_arg, positions, self.projection_volumes, mpm_model.material_particle_flags, environments]
+            n_particles = positions.shape[0]
+            flags = mpm_model.material_particle_flags
+            if self.bin_keys.shape[0] < 2 * n_particles:
+                self._require_bin_buffers(n_particles)
+            # Bin the particles by containing cell: each cell's particles form one slice of the stable sort
             wp.launch(
-                fluid_deposit,
-                dim=positions.shape[0],
-                inputs=[*particle_inputs, h],
-                outputs=[self.alpha_raw_fixed, self.fluid_moment_fixed],
+                bin_particles,
+                dim=n_particles,
+                inputs=[geo_arg, positions, self.projection_volumes, flags, environments, h, cap],
+                outputs=[self.bin_keys, self.bin_index, self.bin_frac, self.orphan_flag],
                 device=device,
             )
-            wp.launch(fixed_to_float, dim=cap, inputs=[self.alpha_raw_fixed], outputs=[self.alpha_raw], device=device)
-            wp.launch(fixed_to_vec3, dim=cap, inputs=[self.fluid_moment_fixed], outputs=[self.fluid_moment], device=device)
+            wp.utils.radix_sort_pairs(self.bin_keys, self.bin_index, n_particles, end_bit=int(cap).bit_length())
+            self.cell_start.zero_()
+            self.cell_end.zero_()
             wp.launch(
-                same_side_deposit,
-                dim=positions.shape[0],
-                inputs=[*particle_inputs, collider, body_q_end, h, self.alpha_raw, self.fluid_moment],
-                outputs=[self.alpha_fluid_fixed],
+                segment_bounds,
+                dim=n_particles,
+                inputs=[self.bin_keys, n_particles, cap],
+                outputs=[self.cell_start, self.cell_end],
                 device=device,
             )
-            wp.launch(fixed_to_float, dim=cap, inputs=[self.alpha_fluid_fixed], outputs=[self.alpha_fluid], device=device)
+            wp.utils.array_scan(self.orphan_flag, self.orphan_scan, inclusive=True)
+            wp.launch(
+                compact_orphans,
+                dim=n_particles,
+                inputs=[self.orphan_flag, self.orphan_scan, n_particles],
+                outputs=[self.orphan_list, self.orphan_count],
+                device=device,
+            )
+            binned = [self.projection_volumes, environments, self.bin_index, self.bin_frac, self.cell_start,
+                      self.cell_end, self.orphan_list, self.orphan_count]
+            # One block per cell, lanes over the neighbour slices (the per-cell loops alone leave the GPU idle)
+            wp.launch(
+                fluid_gather,
+                dim=(cap, self._capacity_tile),
+                inputs=[geo_arg, cell_count, separate, positions, *binned, h],
+                outputs=[self.alpha_raw, self.fluid_moment],
+                block_dim=self._capacity_tile,
+                device=device,
+            )
+            wp.launch(
+                particle_surface_distance,
+                dim=n_particles,
+                inputs=[positions, self.projection_volumes, flags, environments, collider, body_q_end,
+                        2.0 * _STENCIL_REACH * h],
+                outputs=[self.bin_surface],
+                device=device,
+            )
+            wp.launch(
+                same_side_gather,
+                dim=(cap, self._capacity_tile),
+                inputs=[geo_arg, cell_count, separate, positions, *binned, self.bin_surface, collider, body_q_end, h,
+                        self.alpha_raw, self.fluid_moment],
+                outputs=[self.alpha_fluid],
+                block_dim=self._capacity_tile,
+                device=device,
+            )
         with self._stage("near"):
             # Masks, capacities and faces are only read next to fluid: dilate the fluid cells along x, y, z
             passes = (
@@ -2828,43 +3253,35 @@ class PhaseFractionIDP:
                 )
             with self._stage("capacity"):
                 self.capacity.zero_()
-                self.capacity_fixed.zero_()
-                # Certified terms first; the ray / unallocated terms only for cells still below their fluid fraction
-                for stage in range(2):
-                    wp.launch(
-                        kernels["capacity"],
-                        dim=(cell_count, 27),
-                        inputs=[
-                            geo_arg,
-                            self.alpha_fluid,
-                            self.alpha_raw,
-                            self.fluid_moment,
-                            self.masks,
-                            self.center_sdf,
-                            *collider_inputs,
-                            stage,
-                        ],
-                        outputs=[self.capacity, self.capacity_fixed],
-                        device=device,
-                    )
-                    wp.launch(
-                        fixed_to_float, dim=self._cell_capacity, inputs=[self.capacity_fixed], outputs=[self.capacity],
-                        device=device,
-                    )
+                # One block per cell: certified terms first, the ray / unallocated terms only for cells still below
+                # their fluid fraction (tile reductions, see make_capacity_kernel)
+                wp.launch(
+                    kernels["capacity"],
+                    dim=(cell_count, self._capacity_tile),
+                    inputs=[
+                        geo_arg,
+                        self.alpha_fluid,
+                        self.alpha_raw,
+                        self.fluid_moment,
+                        self.masks,
+                        self.center_sdf,
+                        *collider_inputs,
+                    ],
+                    outputs=[self.capacity],
+                    block_dim=self._capacity_tile,
+                    device=device,
+                )
+            self.reported.zero_()
             if settle and self.projection_enabled:
                 with self._stage("settle"):
-                    self.world_bound_sq_fixed.zero_()
                     wp.launch(
                         world_residual_bound,
                         dim=cell_count,
                         inputs=[self.alpha_fluid, self.capacity, self.cell_world],
-                        outputs=[self.world_bound_sq_fixed],
+                        outputs=[self.cell_keys, self.cell_values],
                         device=device,
                     )
-                    wp.launch(
-                        fixed_to_float, dim=self._world_count, inputs=[self.world_bound_sq_fixed],
-                        outputs=[self.world_bound_sq], device=device,
-                    )
+                    self._cell_sum.reduce(self.cell_keys, self.cell_values, self.world_bound_sq, count=cell_count)
                     wp.launch(
                         settle_resolved_worlds,
                         dim=cell_count,
@@ -2875,7 +3292,7 @@ class PhaseFractionIDP:
                             self.world_bound_sq,
                             self.tolerance * self.tolerance,
                         ],
-                        outputs=[self.near_fluid, self.max_residual, self.sum_residual],
+                        outputs=[self.near_fluid, self.max_residual, self.reported],
                         device=device,
                     )
             with self._stage("faces"):
@@ -2916,9 +3333,6 @@ class PhaseFractionIDP:
             if cell_count < self._cell_capacity:
                 # Cells past a smaller grid keep no unknown from earlier steps (the solver reads the full buffers)
                 self.unknown[cell_count : self._cell_capacity].zero_()
-            self.world_dirichlet.zero_()
-            self.world_residual_sum.zero_()
-            self.world_unknown_count.zero_()
             self.world_max_residual.zero_()
             wp.launch(
                 cell_residuals,
@@ -2929,20 +3343,20 @@ class PhaseFractionIDP:
                     self.cell_world,
                     self.unknown,
                     self.face_beta,
-                    self.face_neighbor,
                 ],
                 outputs=[
                     self.residual,
                     self.diagonal,
-                    self.world_dirichlet,
-                    self.world_residual_sum,
-                    self.world_unknown_count,
                     self.world_max_residual,
                     self.max_residual,
-                    self.sum_residual,
+                    self.reported,
                 ],
                 device=device,
             )
+            # Reported residual sum (diagnostics): one-key fixed-order sum
+            wp.launch(reported_residual_keys, dim=cell_count, inputs=[self.reported], outputs=[self.cell_keys],
+                      device=device)
+            self._cell_sum.reduce(self.cell_keys, self.reported, self.sum_residual, count=cell_count)
 
     def _compact_unknowns(self):
         """Solver slots: the unknown cells, contiguous by world (inclusive scan for one world, stable radix sort of
@@ -3117,6 +3531,9 @@ class PhaseFractionIDP:
             "wall_contact_count": self.wall_contact_count,
             "pushback_regime_counts": self.pushback_regime_counts,
             "transfer_masked_count": self.transfer_masked_count,
+            # Particles past their register slots (fixed-point overflow sums) / outside the allocated cells (orphans)
+            "impulse_overflow_count": self.impulse_overflow_count,
+            "orphan_count": self.orphan_count,
             "tolerance": self.tolerance,
             "max_iterations": self.max_iterations,
         }

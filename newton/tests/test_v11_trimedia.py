@@ -1012,7 +1012,10 @@ class TestDeformableSweepKernelWarp(unittest.TestCase):
         pos = f3(np.concatenate([x1, sheet.x]))
         vel_p = f3(np.concatenate([v0, sheet.v]))
         grads = wp.zeros(n_p, dtype=wp.mat33, device=device)
-        wall = wp.zeros(n_p, dtype=wp.vec3, device=device)
+        # v1.5 Track A: the sweep writes per-particle vertex records (fixed-order sums) and fixed-point overflow sums
+        vkey = wp.full(3 * n_p, -1, dtype=int, device=device)
+        vval = wp.zeros(3 * n_p, dtype=wp.vec3, device=device)
+        voverflow = wp.zeros((n_p, 3), dtype=wp.int64, device=device)
         count = wp.zeros(1, dtype=int, device=device)
         empty_t = wp.empty(0, dtype=wp.transform, device=device)
         wp.launch(
@@ -1020,13 +1023,18 @@ class TestDeformableSweepKernelWarp(unittest.TestCase):
             dim=n_p,
             inputs=[f3(np.concatenate([x0, sheet.x])), ia(flags), fa(np.concatenate([masses, np.full(n_v, 1.0e-3)])),
                     fa(np.full(n_p, RADIUS)), None, None, col, empty_t, empty_t,
-                    wp.empty(0, dtype=wp.spatial_vector, device=device), wp.empty(0, dtype=wp.vec3, device=device), dt,
+                    wp.empty(0, dtype=wp.spatial_vector, device=device), wp.empty(0, dtype=wp.vec3, device=device), None, dt,
                     # cell size: the liner is a deformable collider, always in the sub-grid regime
                     4.0 * RADIUS],
-            outputs=[pos, vel_p, grads, None, wall, count, wp.zeros(3, dtype=int, device=device)],
+            outputs=[pos, vel_p, grads, None, None, vkey, vval, wp.zeros((0, 6), dtype=wp.int64, device=device),
+                     voverflow, wp.zeros(1, dtype=int, device=device), count, wp.zeros(3, dtype=int, device=device),
+                     None, None, None],
             device=device,
         )
-        got_x, got_v, got_J = pos.numpy()[:n_f], vel_p.numpy()[:n_f], wall.numpy()
+        keys, vals = vkey.numpy(), vval.numpy().astype(np.float64)
+        got_J = voverflow.numpy().astype(np.float64) / 2.0**32
+        np.add.at(got_J, keys[keys >= 0], vals[keys >= 0])
+        got_x, got_v = pos.numpy()[:n_f], vel_p.numpy()[:n_f]
         np.testing.assert_allclose(got_x, ref_x, atol=2.0e-6)
         np.testing.assert_allclose(got_v, ref_v, atol=2.0e-4)
         np.testing.assert_allclose(got_J[ids], ref_J, atol=2.0e-7)
@@ -1613,16 +1621,17 @@ class TestCapacityTwoStageWarp(unittest.TestCase):
         reference = wp.zeros_like(idp.capacity)
         no_skip = wp.array(np.where(alpha > 0.0, np.inf, 0.0).astype(np.float32), dtype=float, device=device)
         try:
-            for stage, alpha_arg in ((0, idp.alpha_fluid), (1, no_skip)):
-                wp.launch(
-                    kernels["capacity"],
-                    dim=(n, 27),
-                    inputs=[grid.cell_arg_value(device), alpha_arg, idp.alpha_raw, idp.fluid_moment, idp.masks,
-                            idp.center_sdf, collider, idp._end_frames(s1), None, None, solver._separate_worlds, h,
-                            stage],
-                    outputs=[reference],
-                    device=device,
-                )
+            # Both passes in every fluid cell (its alpha reads +inf, so the second pass never skips)
+            tile = idp._capacity_tile
+            wp.launch(
+                kernels["capacity"],
+                dim=(n, tile),
+                inputs=[grid.cell_arg_value(device), no_skip, idp.alpha_raw, idp.fluid_moment, idp.masks,
+                        idp.center_sdf, collider, idp._end_frames(s1), None, None, solver._separate_worlds, h],
+                outputs=[reference],
+                block_dim=tile,
+                device=device,
+            )
         finally:
             collider.query_max_dist = old
         full = reference.numpy()

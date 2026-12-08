@@ -163,8 +163,9 @@ class PolicySynthesizer:
             # per grid node over its particles (a gather, no float atomics), so transfers are order-independent.
             p2g_mode = "fem_gather"
             rationale["discretization.mpm_p2g"] = (
-                "warp.fem per-node gather P2G (order-independent); with the IDP cell sums in Q32.32 fixed point the "
-                "liquid step is order-independent (same-seed repeats identical)."
+                "warp.fem per-node gather P2G (order-independent); with the IDP sums gathered per cell and every "
+                "fluid-rigid sum in a fixed order (no float atomics) the liquid and rigid-liquid steps are "
+                "order-independent (same-seed repeats identical)."
             )
         else:
             p2g_mode = "none"

@@ -762,16 +762,19 @@ def _get_delassus_cv_kernels():
     @wp.kernel(enable_backward=False)
     def restrict_vec6_pressure_kernel(
         x: wp.array[vec6],
-        fine_to_coarse: wp.array[wp.int32],
+        block_start: wp.array[int],
+        block_end: wp.array[int],
+        sorted_fine: wp.array[int],
         r_coarse: wp.array[float],
     ):
-        """Restrict fine hydrostatic pressure residual (vec6[0]) to 2x2x2 coarse NanoVDB blocks."""
-        tau_i = wp.tid()
-        cidx = fine_to_coarse[tau_i]
-        if cidx >= 0:
-            val = x[tau_i][0]
-            if val != 0.0:
-                wp.atomic_add(r_coarse, cidx, val)
+        """Restrict fine hydrostatic pressure residual (vec6[0]) to 2x2x2 coarse NanoVDB blocks: each block sums its fine
+        nodes in the order of the stable sort of the block map, done once per map (fixed order, no float atomics:
+        bit-identical; a block holds at most 8 cells' strain nodes)."""
+        cidx = wp.tid()
+        acc = float(0.0)
+        for i in range(block_start[cidx], block_end[cidx]):
+            acc += x[sorted_fine[i]][0]
+        r_coarse[cidx] = acc
 
     @wp.kernel(enable_backward=False)
     def compute_l1_scale_27pt_kernel(
@@ -985,6 +988,12 @@ class CoarseVoxelDelassusPreconditioner:
             device=device,
         )
 
+        # Restriction P^T: fixed-order per-block sums over the fine nodes, sorted once per map (deterministic)
+        from .segmented_sum import SegmentedSum
+
+        self._restrict_sum = SegmentedSum(float, self.n_strain, n_coarse, device=device)
+        self._restrict_sum.prepare(self.fine_to_coarse, n_coarse, self.n_strain)
+
         # Extract EXACT 27-point Galerkin coarse matrix A_c = P^T A P in 27 parallel probes!
         probe_temps: list[Any] = []
 
@@ -1010,13 +1019,7 @@ class CoarseVoxelDelassusPreconditioner:
                             device=device,
                         )
                         matvec_fn(x_probe, y_zero, y_probe, 1.0, 0.0)
-                        self.r_coarse.zero_()
-                        wp.launch(
-                            self.k["restrict"],
-                            dim=self.n_strain,
-                            inputs=[y_probe, self.fine_to_coarse, self.r_coarse],
-                            device=device,
-                        )
+                        self._restrict(y_probe)
                         wp.launch(
                             self.k["store_probe"],
                             dim=(self.cnx, self.cny, self.cnz),
@@ -1083,13 +1086,7 @@ class CoarseVoxelDelassusPreconditioner:
         if not self.active or self.coarse_weight <= 0.0:
             return
 
-        self.r_coarse.zero_()
-        wp.launch(
-            self.k["restrict"],
-            dim=self.n_strain,
-            inputs=[x, self.fine_to_coarse, self.r_coarse],
-            device=self.device,
-        )
+        self._restrict(x)
         # Coalesced 100%-occupancy SPD Chebyshev polynomial smoother on S_c^-1 A_c in (0, 1]
         e_cur = self.e_coarse
         e_nxt = self.e_coarse_tmp
@@ -1121,6 +1118,19 @@ class CoarseVoxelDelassusPreconditioner:
             self.k["prolongate"],
             dim=self.n_strain,
             inputs=[self.fine_to_coarse, e_cur, float(alpha) * self.coarse_weight, z],
+            device=self.device,
+        )
+
+    def _restrict(self, x: Any) -> None:
+        """``r_coarse = P^T x[:, 0]`` (fixed-order sum over the sorted fine nodes of each coarse block, one launch)."""
+        import warp as wp
+
+        s = self._restrict_sum
+        wp.launch(
+            self.k["restrict"],
+            dim=self.n_coarse,
+            inputs=[x, s.start, s.end, s.sort_index],
+            outputs=[self.r_coarse],
             device=self.device,
         )
 

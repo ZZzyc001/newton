@@ -18,10 +18,13 @@ def harvest_mpm_wrenches_zerocopy_kernel(
     body_com: wp.array[wp.vec3],
     body_q: wp.array[wp.transform],
     body_inv_mass: wp.array[float],
-    out_raw_wrench: wp.array[wp.spatial_vector],
+    record_body: wp.array[int],
+    record_wrench: wp.array[wp.spatial_vector],
 ):
-    """Zero-copy linear & angular wrench harvesting from MPM collider impulses."""
+    """Zero-copy linear & angular wrench records of the MPM collider impulses, one per collider node (key: the dynamic
+    body, -1 for none), summed per body in a fixed order by :class:`SegmentedSum` (no float atomics: bit-identical)."""
     i = wp.tid()
+    record_body[i] = -1
     cid = collider_ids[i]
     if cid < 0 or cid >= collider_body_index.shape[0]:
         return
@@ -38,7 +41,8 @@ def harvest_mpm_wrenches_zerocopy_kernel(
     com_world = wp.transform_point(xform, body_com[bid])
     arm = positions[i] - com_world
     torque = wp.cross(arm, force)
-    wp.atomic_add(out_raw_wrench, bid, wp.spatial_vector(force, torque))
+    record_body[i] = bid
+    record_wrench[i] = wp.spatial_vector(force, torque)
 
 
 @wp.kernel
@@ -58,7 +62,8 @@ def harvest_mpm_wall_impulses_kernel(
         if not wp.isfinite(j[k]):
             finite = False
     if finite:
-        wp.atomic_add(out_raw_wrench, b, j * inv_H)
+        # One thread per body after the fixed-order node sums: no atomics
+        out_raw_wrench[b] = out_raw_wrench[b] + j * inv_H
 
 
 @wp.kernel
@@ -182,10 +187,15 @@ def harvest_mpm_deformable_forces_zerocopy_kernel(
     collider_max_thickness: wp.array[float],
     query_max_dist: float,
     particle_inv_mass: wp.array[float],
-    out_raw_particle_f: wp.array[wp.vec3],
+    n_out: int,
+    record_particle: wp.array[int],
+    record_force: wp.array[wp.vec3],
 ):
-    """Zero-copy barycentric MPM deformable-collider impulse harvest into cloth/elastic nodal forces."""
+    """Zero-copy barycentric force records of the MPM deformable-collider impulses (three per collider node, key: the
+    face vertex, -1 for none), summed per vertex in a fixed order by :class:`SegmentedSum` (no float atomics)."""
     i = wp.tid()
+    for c in range(3):
+        record_particle[3 * i + c] = -1
     cid = collider_ids[i]
     if cid < 0 or cid + 1 >= collider_particle_offsets.shape[0]:
         return
@@ -217,14 +227,19 @@ def harvest_mpm_deformable_forces_zerocopy_kernel(
     w_i = query.u
     w_j = query.v
     w_k = 1.0 - w_i - w_j
-    n_out = out_raw_particle_f.shape[0]
 
-    if dst_i >= 0 and dst_i < n_out and particle_inv_mass[dst_i] > 0.0 and w_i > 0.0:
-        wp.atomic_add(out_raw_particle_f, dst_i, w_i * force)
-    if dst_j >= 0 and dst_j < n_out and particle_inv_mass[dst_j] > 0.0 and w_j > 0.0:
-        wp.atomic_add(out_raw_particle_f, dst_j, w_j * force)
-    if dst_k >= 0 and dst_k < n_out and particle_inv_mass[dst_k] > 0.0 and w_k > 0.0:
-        wp.atomic_add(out_raw_particle_f, dst_k, w_k * force)
+    if dst_i >= 0 and dst_i < n_out and w_i > 0.0:
+        if particle_inv_mass[dst_i] > 0.0:
+            record_particle[3 * i] = dst_i
+            record_force[3 * i] = w_i * force
+    if dst_j >= 0 and dst_j < n_out and w_j > 0.0:
+        if particle_inv_mass[dst_j] > 0.0:
+            record_particle[3 * i + 1] = dst_j
+            record_force[3 * i + 1] = w_j * force
+    if dst_k >= 0 and dst_k < n_out and w_k > 0.0:
+        if particle_inv_mass[dst_k] > 0.0:
+            record_particle[3 * i + 2] = dst_k
+            record_force[3 * i + 2] = w_k * force
 
 
 @wp.kernel
@@ -442,3 +457,4 @@ def scatter_world_cloth_particles_kernel(
     gi = w * particles_per_world + lc
     dst_q[gi] = src_q[tid]
     dst_qd[gi] = src_qd[tid]
+

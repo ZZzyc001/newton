@@ -2959,9 +2959,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             return
         body_q = state.body_q if state.body_q is not None else self.model.body_q
 
+        n_nodes = int(collider_ids.shape[0])
+        keys, values, summer = self._coupling_records("proxy_wrench", wp.spatial_vector, n_nodes, out_body_f.shape[0])
         wp.launch(
             _harvest_mpm_proxy_wrenches_kernel,
-            dim=collider_ids.shape[0],
+            dim=n_nodes,
             inputs=[
                 float(dt),
                 collider_ids,
@@ -2973,10 +2975,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 self.model.body_flags,
                 self.model.body_com,
                 body_q,
-                out_body_f,
+                int(out_body_f.shape[0]),
             ],
+            outputs=[keys, values],
             device=self.model.device,
         )
+        # Fixed-order per-body sums (bit-identical run to run)
+        summer.reduce(keys, values, out_body_f, count=n_nodes)
 
     def coupling_rewind_proxy_particle(
         self,
@@ -3062,9 +3067,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if collider_ids.shape[0] == 0:
             return
 
+        n_nodes = int(collider_ids.shape[0])
+        n_out = int(out_particle_f.shape[0])
+        keys, values, summer = self._coupling_records("proxy_particle_f", wp.vec3, 3 * n_nodes, n_out)
         wp.launch(
             _harvest_mpm_proxy_particle_forces_kernel,
-            dim=collider_ids.shape[0],
+            dim=n_nodes,
             inputs=[
                 float(dt),
                 collider_ids,
@@ -3074,10 +3082,37 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 particle_local_to_proxy_global,
                 int(newton.ParticleFlags.PROXY),
                 self._mpm_model.particle_flags,
-                out_particle_f,
             ],
+            outputs=[keys, values],
             device=self.model.device,
         )
+        # Fixed-order per-particle sums (bit-identical run to run), added to the forces already harvested
+        summed = self._coupling_records_out("proxy_particle_f", n_out)
+        summer.reduce(keys, values, summed, count=3 * n_nodes)
+        wp.launch(_add_vec3_kernel, dim=n_out, inputs=[summed], outputs=[out_particle_f], device=self.model.device)
+
+    def _coupling_records(self, name: str, dtype, capacity: int, key_count: int):
+        """Record buffers and fixed-order keyed sum of a coupling harvest (grow on demand, outside capture)."""
+        from .segmented_sum import SegmentedSum  # noqa: PLC0415
+
+        cache = self.__dict__.setdefault("_coupling_record_cache", {})
+        entry = cache.get(name)
+        if entry is None or entry[0].shape[0] < capacity:
+            n = max(int(capacity), 1)
+            summer = entry[2] if entry is not None else SegmentedSum(dtype, n, key_count, device=self.model.device)
+            entry = (wp.empty(n, dtype=int, device=self.model.device), wp.empty(n, dtype=dtype, device=self.model.device),
+                     summer)
+            cache[name] = entry
+        entry[2].require(capacity, key_count)
+        return entry
+
+    def _coupling_records_out(self, name: str, n: int):
+        cache = self.__dict__.setdefault("_coupling_record_out", {})
+        out = cache.get(name)
+        if out is None or out.shape[0] != n:
+            out = wp.zeros(max(int(n), 1), dtype=wp.vec3, device=self.model.device)[: int(n)]
+            cache[name] = out
+        return out
 
     def collect_collider_impulses(self, state: newton.State | None) -> tuple[wp.array, wp.array, wp.array]:
         """Collect current collider impulses and their application positions.
@@ -6008,9 +6043,14 @@ def _harvest_mpm_proxy_particle_forces_kernel(
     particle_local_to_proxy_global: wp.array[int],
     proxy_flag: int,
     particle_flags: wp.array[wp.int32],
-    out_particle_f: wp.array[wp.vec3],
+    record_key: wp.array[int],
+    record_force: wp.array[wp.vec3],
 ):
+    """Barycentric proxy-particle force records of the collider node impulses (three per node, key: the proxy particle,
+    -1 for none), summed per particle in a fixed order (no float atomics)."""
     i = wp.tid()
+    for c in range(3):
+        record_key[3 * i + c] = -1
     cid = collider_ids[i]
 
     if cid < 0 or cid + 1 >= collider.collider_particle_offsets.shape[0]:
@@ -6045,15 +6085,24 @@ def _harvest_mpm_proxy_particle_forces_kernel(
     if dst_i >= 0 and dst_i < particle_local_to_proxy_global.shape[0]:
         proxy_global_i = particle_local_to_proxy_global[dst_i]
         if proxy_global_i >= 0 and (particle_flags[dst_i] & proxy_flag) != 0 and w_i > 0.0:
-            wp.atomic_add(out_particle_f, proxy_global_i, w_i * f)
+            record_key[3 * i] = proxy_global_i
+            record_force[3 * i] = w_i * f
     if dst_j >= 0 and dst_j < particle_local_to_proxy_global.shape[0]:
         proxy_global_j = particle_local_to_proxy_global[dst_j]
         if proxy_global_j >= 0 and (particle_flags[dst_j] & proxy_flag) != 0 and w_j > 0.0:
-            wp.atomic_add(out_particle_f, proxy_global_j, w_j * f)
+            record_key[3 * i + 1] = proxy_global_j
+            record_force[3 * i + 1] = w_j * f
     if dst_k >= 0 and dst_k < particle_local_to_proxy_global.shape[0]:
         proxy_global_k = particle_local_to_proxy_global[dst_k]
         if proxy_global_k >= 0 and (particle_flags[dst_k] & proxy_flag) != 0 and w_k > 0.0:
-            wp.atomic_add(out_particle_f, proxy_global_k, w_k * f)
+            record_key[3 * i + 2] = proxy_global_k
+            record_force[3 * i + 2] = w_k * f
+
+
+@wp.kernel(enable_backward=False)
+def _add_vec3_kernel(src: wp.array[wp.vec3], dst: wp.array[wp.vec3]):
+    i = wp.tid()
+    dst[i] = dst[i] + src[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -6111,9 +6160,14 @@ def _harvest_mpm_proxy_wrenches_kernel(
     body_flags: wp.array[wp.int32],
     body_com: wp.array[wp.vec3],
     body_q: wp.array[wp.transform],
-    out_body_f: wp.array[wp.spatial_vector],
+    n_out: int,
+    record_key: wp.array[int],
+    record_wrench: wp.array[wp.spatial_vector],
 ):
+    """Proxy-body wrench records of the collider node impulses (key: the proxy body, -1 for none), summed per body in a
+    fixed order (no float atomics)."""
     i = wp.tid()
+    record_key[i] = -1
     cid = collider_ids[i]
 
     if cid < 0 or cid >= collider_body_ids.shape[0]:
@@ -6124,10 +6178,11 @@ def _harvest_mpm_proxy_wrenches_kernel(
         return
 
     proxy_global = body_local_to_proxy_global[local_body]
-    if proxy_global < 0 or proxy_global >= out_body_f.shape[0] or (body_flags[local_body] & proxy_flag) == 0:
+    if proxy_global < 0 or proxy_global >= n_out or (body_flags[local_body] & proxy_flag) == 0:
         return
 
     f_world = collider_impulses[i] / dt
     center = wp.transform_point(body_q[local_body], body_com[local_body])
     r = collider_impulse_pos[i] - center
-    wp.atomic_add(out_body_f, proxy_global, wp.spatial_vector(f_world, wp.cross(r, f_world)))
+    record_key[i] = proxy_global
+    record_wrench[i] = wp.spatial_vector(f_world, wp.cross(r, f_world))

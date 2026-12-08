@@ -28,10 +28,13 @@ from .builders import legacy_calibration as LC
 from .builders import rigid_conditioning as RC
 from .builders.rigid_device import SLICE_HOLD_FAST, SLICE_HOLD_SLOW, SLICE_NONE
 from .diagnostics import AgentDiagnosticsContract, TimeBreakdownMs
+from .exports import ExportOptions, ExportRecorder, FrameSample
 from .governor import RuntimeGovernor, RuntimeTelemetrySample
 from .introspector import SceneDescriptor, SceneIntrospector
 from .metadata import ModelMetadata
 from .policy import ExecutionPlan, PolicySynthesizer, UserPreference
+from .snapshot import EngineSnapshot, apply_param_overrides, restore_state, take_snapshot
+from .validation import SceneValidationError, classify_error, validate_metadata
 
 __all__ = [
     "PlannedScene",
@@ -156,6 +159,12 @@ class WillSimEngine:
         metadata: Neutral scene IR (``ModelMetadata``).
         device: Device override (defaults to ``model.device``).
         volume_recovery_time_s: User-requested continuum volume-recovery time [s] (``None`` disables).
+        exports: On-demand Agent exports (:class:`ExportOptions`; all off by default: no sampling, no host reads).
+
+    Raises:
+        SceneValidationError: The metadata fails compile-time validation (missing fields, unit conflicts, severe initial
+            penetration); nothing is built.
+        UnsupportedChannelError: The media mix needs a coupler the engine does not implement.
 
     Attributes:
         descriptor, plan, backend, legacy_arch: Layer 1-2 decisions (``backend`` reflects runtime fallbacks).
@@ -176,6 +185,7 @@ class WillSimEngine:
         *,
         device: Any = None,
         volume_recovery_time_s: Optional[float] = None,
+        exports: Optional[ExportOptions] = None,
     ) -> None:
         self.model = model
         self.metadata = metadata
@@ -183,6 +193,11 @@ class WillSimEngine:
         self.device = device if device is not None else getattr(model, "device", None)
         self.volume_recovery_time_s = volume_recovery_time_s
 
+        # Compile-time validation: stop with an attributed error before any solver is built
+        issues = validate_metadata(metadata)
+        if any(i.severity == "error" for i in issues):
+            raise SceneValidationError(issues)
+        # A media mix without a coupler raises UnsupportedChannelError (routing.base_architecture)
         planned = plan_scene(metadata, self.preference)
         self.descriptor: SceneDescriptor = planned.descriptor
         self.plan: ExecutionPlan = planned.plan
@@ -235,6 +250,12 @@ class WillSimEngine:
         self._graph_failed: bool = False
         self._stage_ms: Dict[str, float] = {"collision": 0.0, "solve": 0.0}
         self._started = False
+        self.validation_warnings: List[Dict[str, Any]] = [i.to_dict() for i in issues]
+        self.last_error: Optional[BaseException] = None
+        self._crashed_ever = False
+        self.exports = ExportOptions()
+        self._recorder: Optional[ExportRecorder] = None
+        self.configure_exports(exports)
 
         self.solver, self.pipe = self._instantiate()
         if self.backend == "steel":
@@ -464,14 +485,192 @@ class WillSimEngine:
                 met["coupled_fast_graph_captures"] = float(tel.fast_graph_captures)
         if metrics:
             met.update(metrics)
+        detail: Dict[str, Any] = {}
+        if self.last_error is not None:
+            lines = str(self.last_error).splitlines()
+            detail["error"] = f"{type(self.last_error).__name__}: {lines[0] if lines else ''}"
+        if self.validation_warnings:
+            detail["validation_warnings"] = self.validation_warnings
         report = AgentDiagnosticsContract.build_report(
             self.descriptor,
             self.plan,
             timing=timing_brk,
             governor_signals=list(self.governor.signals_log),
             metrics=met,
+            error_source=self.error_source(),
+            error_detail=detail,
         )
         return report.to_dict()
+
+    # ------------------------------------------------------------------
+    # Agent interface: on-demand exports, snapshots and forks, error attribution
+    # ------------------------------------------------------------------
+
+    def configure_exports(self, options: Optional[ExportOptions]) -> None:
+        """(Re)configure the on-demand exports (:class:`ExportOptions`); ``None`` or all-off removes the recorder."""
+        self.exports = options or ExportOptions()
+        self._recorder = ExportRecorder(self.exports) if self.exports.any_enabled else None
+        if self.exports.time_breakdown:
+            # Stage timers synchronize around each stage: only when this export is requested
+            self.profile_stages = True
+
+    def export_report(self) -> Dict[str, Any]:
+        """JSON-serializable exports recorded so far (empty dict when every export is off)."""
+        if self._recorder is None:
+            return {}
+        return self._recorder.report(self.stage_breakdown_ms() if self.exports.time_breakdown else None)
+
+    def export_trajectory(self, npz_path: Optional[str] = None) -> Dict[str, Any]:
+        """``trajectory_4d`` arrays (frame axis first); written to ``npz_path`` when given."""
+        if self._recorder is None or not self.exports.trajectory_4d:
+            return {}
+        if npz_path:
+            self._recorder.save_trajectory(npz_path)
+        return self._recorder.trajectory()
+
+    def _continuum_cavities(self) -> List[Optional[Tuple[Any, Any]]]:
+        """Inner volume of the static open container each continuum entity starts in (overflow events)."""
+        import numpy as np  # noqa: PLC0415
+
+        boxes = []
+        for p in self.metadata.primitives:
+            if not (p.is_static and p.kind == "open_box"):
+                continue
+            d = p.dims or {}
+            ins = d.get("inner_size_m")
+            if not ins:
+                continue
+            lx, ly, lz = (float(v) for v in ins[:3])
+            z0 = float(p.pos[2]) if bool(d.get("origin_bottom", True)) else float(p.pos[2]) - 0.5 * lz
+            lo = np.array([float(p.pos[0]) - 0.5 * lx, float(p.pos[1]) - 0.5 * ly, z0])
+            hi = np.array([float(p.pos[0]) + 0.5 * lx, float(p.pos[1]) + 0.5 * ly, z0 + lz])
+            boxes.append((lo, hi))
+        out: List[Optional[Tuple[Any, Any]]] = []
+        for fl in self.metadata.fluids:
+            c = 0.5 * (np.asarray(fl.init_box_min[:3], dtype=float) + np.asarray(fl.init_box_max[:3], dtype=float))
+            out.append(next(((lo, hi) for lo, hi in boxes if np.all(c >= lo) and np.all(c <= hi)), None))
+        return out
+
+    def _export_sample(self) -> FrameSample:
+        """Host frame of the latest state for the recorder (export path only: synchronizes once)."""
+        import numpy as np  # noqa: PLC0415
+
+        s = self.state_0
+        m = self.model
+
+        def host(arr):
+            return None if arr is None else np.asarray(arr.numpy())
+
+        g = self.metadata.gravity
+        sample = FrameSample(t=float(self.sim_time), gravity=np.asarray(g[:3], dtype=np.float64))
+        if getattr(s, "body_q", None) is not None and len(s.body_q) > 0:
+            sample.body_q = host(s.body_q)
+            sample.body_qd = host(getattr(s, "body_qd", None))
+            sample.body_mass = host(getattr(m, "body_mass", None))
+        if getattr(s, "particle_q", None) is not None and len(s.particle_q) > 0:
+            sample.particle_q = host(s.particle_q)
+            sample.particle_qd = host(getattr(s, "particle_qd", None))
+            sample.particle_mass = host(getattr(m, "particle_mass", None))
+            flags = host(getattr(m, "particle_flags", None))
+            sample.particle_active = None if flags is None else (flags & 1) != 0
+            mpm_state = getattr(s, "mpm", None)
+            stress = getattr(mpm_state, "particle_stress", None) if mpm_state is not None else None
+            if stress is not None and len(stress) == len(s.particle_q):
+                st = host(stress).reshape(len(s.particle_q), -1)
+                sample.particle_stress_norm = np.linalg.norm(st, axis=1)
+        for i, df in enumerate(self.metadata.deformables):
+            a, b = int(df.particle_range[0]), int(df.particle_range[1])
+            tris = None if df.tris is None else np.asarray(df.tris, dtype=np.int64).reshape(-1, 3)
+            if tris is not None and tris.size and int(tris.max()) >= b - a:
+                tris = tris - a  # global indices -> local
+            sample.deformables.append((f"deformable[{i}]", a, b, tris))
+        for i, (fl, cav) in enumerate(zip(self.metadata.fluids, self._continuum_cavities())):
+            a, b = int(fl.particle_range[0]), int(fl.particle_range[1])
+            sample.continua.append((f"continuum[{i}]", a, b, float(fl.density_kg_m3), cav))
+        if self.backend in ("steel", "mujoco") and (self.exports.spatial_hotspots or self.exports.event_timeline):
+            try:
+                recs = self.extract_contacts()
+            except Exception:
+                recs = None
+            if recs is not None:
+                sample.contacts = [dict(r) for r in recs]
+        return sample
+
+    def _snapshot_roots(self) -> Dict[str, Any]:
+        return {
+            "state_0": self.state_0,
+            "state_1": self.state_1,
+            "control": self.control,
+            "contacts": self.contacts,
+            "model": self.model,
+            "solver": self.solver,
+            "solver_fast": self.solver_fast,
+        }
+
+    def save_snapshot(self) -> EngineSnapshot:
+        """Host copy of the full mutable state (states, control, contacts, model arrays and solver internals)."""
+        if not self._started:
+            self.start()
+        return take_snapshot(self._snapshot_roots(), sim_time=self.sim_time, step_index=self.step_index, backend=self.backend)
+
+    def restore_snapshot(self, snapshot: EngineSnapshot) -> Dict[str, List[str]]:
+        """Write a snapshot back in place (same backend); captured step graphs are rebuilt on the next step.
+
+        Returns the restored and skipped keys (arrays reallocated since the snapshot are skipped).
+        """
+        if snapshot.backend != self.backend:
+            raise ValueError(f"snapshot of backend {snapshot.backend!r} cannot restore a {self.backend!r} engine")
+        if not self._started:
+            self.start()
+        out = restore_state(self._snapshot_roots(), snapshot)
+        self.sim_time = float(snapshot.sim_time)
+        self.step_index = int(snapshot.step_index)
+        self._step_graph = None
+        self._step_graph_s0_id = 0
+        self._step_graph_steps = 0
+        self._steel_graphs = {}
+        return out
+
+    def fork_from_snapshot(self, snapshot: EngineSnapshot, param_overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Continue from a snapshot with changed parameters (in place; save the parent's results first).
+
+        ``param_overrides`` keys: ``"model.<array>"`` (broadcast into a model array, the solver is notified with the
+        model's update flags) and ``"preference.<field>"`` (:class:`UserPreference`; the plan and the solver stack are
+        rebuilt before the snapshot is restored, internals of changed shape are skipped). Returns the restore report.
+        """
+        overrides = dict(param_overrides or {})
+        unknown = [k for k in overrides if not (k.startswith("model.") or k.startswith("preference."))]
+        if unknown:
+            raise KeyError(f"unsupported override keys {unknown}: use 'model.<array>' or 'preference.<field>'")
+        pref_over = {k.split(".", 1)[1]: v for k, v in overrides.items() if k.startswith("preference.")}
+        if pref_over:
+            self.preference = dataclasses.replace(self.preference, **pref_over)
+            planned = plan_scene(self.metadata, self.preference)
+            self.descriptor, self.plan, self.backend = planned.descriptor, planned.plan, planned.backend
+            self.solver, self.pipe = self._instantiate()
+            if self.backend == "steel":
+                self._init_fast_solver()
+            self.legacy_arch = routing.BACKEND_TO_LEGACY[self.backend]
+            self.contacts = None
+            self._started = False
+            self._ensure_states()
+            self.start()
+        out = self.restore_snapshot(snapshot)
+        changed = apply_param_overrides(self.model, {k: v for k, v in overrides.items() if k.startswith("model.")})
+        notify = getattr(self.solver, "notify_model_changed", None)
+        if changed and callable(notify):
+            flags = 0
+            get_flags = getattr(self.model, "get_attribute_update_flags", None)
+            for name in changed:
+                flags |= int(get_flags(name)) if callable(get_flags) else -1
+            notify(flags)
+        out["model_overrides"] = changed
+        out["preference_overrides"] = sorted(pref_over)
+        return out
+
+    def error_source(self) -> str:
+        """Failure attribution of the run so far (:data:`validation.ERROR_SOURCES`)."""
+        return classify_error(self.last_error, crashed=self._crashed_ever)
 
     # ------------------------------------------------------------------
     # Contact capacity (RuntimeGovernor watermark)
@@ -592,6 +791,8 @@ class WillSimEngine:
         self.report.polled = True
 
     def _record_crash(self, exc: BaseException) -> None:
+        self.last_error = exc
+        self._crashed_ever = True
         rep = self.report
         rep.crashed = True
         rep.crash_reason = str(exc)
@@ -627,30 +828,35 @@ class WillSimEngine:
     def _swap(self) -> None:
         self.state_0, self.state_1 = self.state_1, self.state_0
 
+    @staticmethod
+    def _sync_device() -> None:
+        """Device synchronization of the stage timers (a no-op on hosts without Warp)."""
+        try:
+            import warp as wp  # noqa: PLC0415
+        except ImportError:
+            return
+        wp.synchronize_device()
+
     def _solver_step(self, s_in: Any, s_out: Any, dt: float, observables: Any = None, solver: Any = None) -> None:
         solver = self.solver if solver is None else solver
         if self.profile_stages:
-            import warp as wp  # noqa: PLC0415
-
-            wp.synchronize_device()
+            self._sync_device()
             t0 = time.perf_counter()
         if observables is not None:
             solver.step(s_in, s_out, self.control, self.contacts, dt, observables=observables)
         else:
             solver.step(s_in, s_out, self.control, self.contacts, dt)
         if self.profile_stages:
-            wp.synchronize_device()
+            self._sync_device()
             self._stage_ms["solve"] += 1000.0 * (time.perf_counter() - t0)
 
     def _collide(self, state: Any) -> None:
         if self.profile_stages:
-            import warp as wp  # noqa: PLC0415
-
-            wp.synchronize_device()
+            self._sync_device()
             t0 = time.perf_counter()
         self.pipe.collide(state, self.contacts)
         if self.profile_stages:
-            wp.synchronize_device()
+            self._sync_device()
             self._stage_ms["collision"] += 1000.0 * (time.perf_counter() - t0)
 
     def step(self, n_steps: int, hooks: Optional[StepHooks] = None, *, timing_mode: bool = False) -> StepReport:
@@ -673,6 +879,9 @@ class WillSimEngine:
                 self._step_steel(n, hooks, timing_mode)
             else:
                 self._step_generic(n, hooks, timing_mode)
+        rec = self._recorder
+        if rec is not None and not timing_mode and self.exports.any_sampled and rec.due(self.sim_time):
+            rec.observe(self._export_sample())
         rep = self.consume_report()
         rep.steps = max(0, n)
         return rep

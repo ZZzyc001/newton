@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..validation import UnsupportedChannelError
 from . import legacy_calibration as LC
 
 __all__ = [
@@ -91,8 +92,8 @@ def base_architecture(md: Any) -> str:
     """Single-medium / pairwise architecture implied by the media mix (tri-media handled first).
 
     Raises:
-        ValueError: The media mix has no coupler (volumetric solid + continuum, or tri-media
-            combinations outside the rigid + cloth + fluid class).
+        UnsupportedChannelError: The media mix has no coupler (volumetric solid + continuum, or tri-media
+            combinations outside the rigid + cloth + fluid class); a ``ValueError``.
     """
     if is_trimedia(md):
         return "willsim_coupled_trimedia"
@@ -104,9 +105,9 @@ def base_architecture(md: Any) -> str:
     explicit_tri = ("rigid" in set(md.declared_media)) and has_vbd and has_mpm
     if has_vbd and has_mpm:
         if has_dyn_rigid or explicit_tri:
-            raise ValueError("rigid + deformable + continuum mix has no engine coupler")
+            raise UnsupportedChannelError("rigid + deformable + continuum mix has no engine coupler")
         if has_def:
-            raise ValueError("volumetric solid + continuum mix has no engine coupler")
+            raise UnsupportedChannelError("volumetric solid + continuum mix has no engine coupler")
         return "coupled_proxy_vbd_mpm"
     if has_mpm:
         return "coupled_proxy_mujoco_mpm" if has_dyn_rigid else "implicit_mpm"

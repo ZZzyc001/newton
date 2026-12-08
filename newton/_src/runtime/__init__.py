@@ -40,6 +40,7 @@ from .introspector import (
     estimate_pca_aspect_ratio,
 )
 from .builders.mpm_builder import inflow_pool_box
+from .exports import ExportOptions, ExportRecorder, FrameSample
 from .metadata import (
     DeformableEntityMeta,
     FluidEntityMeta,
@@ -47,6 +48,14 @@ from .metadata import (
     ModelMetadata,
     PrimitiveMeta,
     SpringMeta,
+)
+from .snapshot import EngineSnapshot
+from .validation import (
+    ERROR_SOURCES,
+    SceneValidationError,
+    UnsupportedChannelError,
+    ValidationIssue,
+    validate_metadata,
 )
 from .policy import (
     BufferPlan,
@@ -60,14 +69,19 @@ from .policy import (
 )
 
 __all__ = [
+    "ERROR_SOURCES",
     "AgentDiagnosticsContract",
     "AgentDiagnosticsReport",
     "BufferPlan",
     "CouplingPlan",
     "DeformableEntityMeta",
     "DiscretizationPlan",
+    "EngineSnapshot",
     "ExecutionPlan",
+    "ExportOptions",
+    "ExportRecorder",
     "FluidEntityMeta",
+    "FrameSample",
     "GovernorAction",
     "JointMeta",
     "ModelMetadata",
@@ -80,11 +94,14 @@ __all__ = [
     "RuntimeTelemetrySample",
     "SceneDescriptor",
     "SceneIntrospector",
+    "SceneValidationError",
     "SpringMeta",
     "StepHooks",
     "StepReport",
     "TimeBreakdownMs",
+    "UnsupportedChannelError",
     "UserPreference",
+    "ValidationIssue",
     "WillSimEngine",
     "continuum_clearance_gap_m",
     "estimate_packing_fraction",
@@ -92,4 +109,5 @@ __all__ = [
     "inflow_pool_box",
     "plan_scene",
     "prepare_builder",
+    "validate_metadata",
 ]

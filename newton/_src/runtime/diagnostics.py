@@ -55,6 +55,9 @@ class AgentDiagnosticsReport:
     health_signals: list[str]
     metrics_summary: dict[str, float]
     actionable_knobs: dict[str, Any] = field(default_factory=dict)
+    error_source: str = "none"
+    """Failure attribution: "none" | "scene_or_param_error" | "solver_internal_error" | "unsupported_channel"."""
+    error_detail: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -74,6 +77,8 @@ class AgentDiagnosticsContract:
         timing: TimeBreakdownMs | None = None,
         governor_signals: list[str] | None = None,
         metrics: dict[str, float] | None = None,
+        error_source: str = "none",
+        error_detail: dict[str, Any] | None = None,
     ) -> AgentDiagnosticsReport:
         t_brk = timing or TimeBreakdownMs()
         sigs = list(dict.fromkeys(governor_signals or []))
@@ -112,4 +117,6 @@ class AgentDiagnosticsContract:
             health_signals=sigs,
             metrics_summary=met,
             actionable_knobs=knobs,
+            error_source=str(error_source),
+            error_detail=dict(error_detail or {}),
         )

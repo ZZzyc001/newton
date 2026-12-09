@@ -52,6 +52,12 @@ from .joint_mimic_kernels import (
     seed_joint_mimic_rho,
     update_joint_mimic_duals,
 )
+from .avbd_stretch import (
+    make_accumulate_svk_membrane,
+    stretch_avbd_dual_update,
+    stretch_avbd_reset,
+    stretch_avbd_retain,
+)
 from .avbd_soft_contact import (
     avbd_count_body_records,
     avbd_count_particle_records,
@@ -462,6 +468,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_iterations: int | None = None,
         particle_iterations: int | None = None,
         soft_contact_avbd: bool = False,
+        stretch_avbd: bool = False,
         friction_epsilon: float = 1e-2,
         soft_contact_damping_bidirectional: bool = True,
         dat_conservative_bound_relaxation: float = 0.85,
@@ -529,6 +536,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             soft_contact_avbd: Opt-in augmented-Lagrangian (AVBD) particle-vs-body contacts: per-record normal duals
                 warm-started across steps (decayed by ``rigid_avbd_gamma``) and penalties ramped up to the body /
                 particle inertia ratio (:mod:`.schedules`). ``False`` (default) keeps the penalty contact law.
+            stretch_avbd: Opt-in augmented-Lagrangian (AVBD) stretch duals of the cloth membrane: the three
+                Green-strain rows of every SVK triangle carry a warm-started stress dual in the compliant form of the
+                rigid rows with the penalty equal to the row's material stiffness (``rho = K``: row stress
+                ``(K e + lambda) / 2``, dual moved half way to ``K e`` after every sweep; a dual step bounded by the
+                vertex inertia was measured unstable for stiff rows, see :mod:`.avbd_stretch`); the converged force is
+                the SVK material force. Requires ``tri_constitutive_model="stvk"``. ``False`` (default) keeps the
+                plain membrane solve.
             friction_epsilon: Small sliding-speed threshold [m/s]. Regularizes
                 particle and rigid-soft friction.
                 Does not affect compliant-ALM rigid-rigid contacts.
@@ -1056,6 +1070,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 f"tri_constitutive_model must be 'neo_hookean' or 'stvk', got {tri_constitutive_model!r}."
             )
         self.tri_constitutive_model = tri_constitutive_model
+        if stretch_avbd and tri_constitutive_model != "stvk":
+            raise ValueError(
+                "stretch_avbd requires tri_constitutive_model='stvk' (the duals are the SVK membrane's Green-strain rows)."
+            )
+        self.stretch_avbd = bool(stretch_avbd)
+        self._membrane_gather_kernel = None
+        self._tri_materials_elastic = None
+        self._stretch_lambda = None
         self.friction_epsilon = friction_epsilon
         self.soft_contact_damping_bidirectional = bool(soft_contact_damping_bidirectional)
         self.rigid_contact_damping_bidirectional = bool(rigid_contact_damping_bidirectional)
@@ -1299,6 +1321,63 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
         self.particle_displacements = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
         self.truncation_ts = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+        self._init_membrane_gather(model)
+
+    def _init_membrane_gather(self, model: Model) -> None:
+        """SVK membrane gathered per color outside the elasticity kernel: with the stretch duals, and for the scalar
+        (non-tiled) solve, whose elasticity kernel implements only the Neo-Hookean membrane (without the gather a
+        ``tri_constitutive_model="stvk"`` solver on a CPU device ran the Neo-Hookean membrane)."""
+        self._membrane_gather_kernel = None
+        self._tri_materials_elastic = model.tri_materials
+        self._stretch_lambda = None
+        has_membrane = False
+        tri_np = None
+        if model.tri_count > 0:
+            # copy: on CPU devices numpy() aliases the model array
+            tri_np = model.tri_materials.numpy().copy()
+            has_membrane = bool(np.any((tri_np[:, 0] > 0.0) | (tri_np[:, 1] > 0.0)))
+        if not has_membrane:
+            return
+        if self.stretch_avbd:
+            self._membrane_gather_kernel = make_accumulate_svk_membrane(True)
+            self._stretch_lambda = wp.zeros(model.tri_count, dtype=wp.vec3, device=self.device)
+        elif self.tri_constitutive_model == "stvk" and not self.use_particle_tile_solve:
+            self._membrane_gather_kernel = make_accumulate_svk_membrane(False)
+            # Empty placeholder keeps one kernel signature for the plain gather
+            self._stretch_lambda = wp.zeros(0, dtype=wp.vec3, device=self.device)
+        if self._membrane_gather_kernel is not None:
+            # The elasticity kernel keeps bending / tets; its membrane rows are gathered by the kernel above
+            tri_np[:, 0] = 0.0
+            tri_np[:, 1] = 0.0
+            self._tri_materials_elastic = wp.array(tri_np, dtype=float, device=self.device)
+
+    def _stretch_avbd_active(self) -> bool:
+        return self.stretch_avbd and self._stretch_lambda is not None and self._stretch_lambda.shape[0] > 0
+
+    def _stretch_avbd_begin(self) -> None:
+        """Warm start of the stretch duals: the previous step's final values times the AVBD retention."""
+        if not self._stretch_avbd_active():
+            return
+        wp.launch(
+            kernel=stretch_avbd_retain,
+            dim=self.model.tri_count,
+            inputs=[float(self.rigid_avbd_gamma)],
+            outputs=[self._stretch_lambda],
+            device=self.device,
+        )
+
+    def _stretch_avbd_dual_update(self, state: State) -> None:
+        """One dual update of every stretch row at the current particle iterate (after a particle sweep)."""
+        if not self._stretch_avbd_active():
+            return
+        model = self.model
+        wp.launch(
+            kernel=stretch_avbd_dual_update,
+            dim=model.tri_count,
+            inputs=[model.tri_indices, model.tri_poses, model.tri_materials, state.particle_q],
+            outputs=[self._stretch_lambda],
+            device=self.device,
+        )
 
     def _init_rigid_system(
         self,
@@ -2843,6 +2922,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._avbd_inv_dt2 = 1.0 / (dt * dt) if dt > 0.0 else 0.0
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid)
         self._initialize_particles(state_in, state_out, contacts, dt)
+        self._stretch_avbd_begin()
         if self.model.attachment_particle_body_count > 0:
             self._initialize_particle_body_attachments(state_in, dt)
 
@@ -2892,6 +2972,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
             if self._particle_iteration_due(iter_num):
                 self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+                # Stretch duals: one ascent per particle sweep (the rows involve particles only)
+                self._stretch_avbd_dual_update(state_in)
                 # Duals ascend only where both blocks updated their primal (decoupled schedules: a rigid-idle
                 # iteration would pump the duals against a body that has not moved); the last iteration runs both
                 if rigid_ran:
@@ -3098,6 +3180,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
 
         self._reset_tendon_state(state, world_mask)
+
+        if self._stretch_avbd_active():
+            wp.launch(
+                kernel=stretch_avbd_reset,
+                dim=model.tri_count,
+                inputs=[world_mask, world_mask is None, model.world_count, model.tri_indices, model.particle_world],
+                outputs=[self._stretch_lambda],
+                device=self.device,
+            )
 
         if model.attachment_particle_body_count > 0:
             wp.launch(
@@ -4542,6 +4633,27 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                     max_blocks=self.model.device.sm_count,
                 )
+            if self._membrane_gather_kernel is not None:
+                wp.launch(
+                    kernel=self._membrane_gather_kernel,
+                    dim=self.model.particle_color_groups[color].size,
+                    inputs=[
+                        dt,
+                        self.model.particle_color_groups[color],
+                        self.particle_q_prev,
+                        state_in.particle_q,
+                        self.model.particle_mass,
+                        self.model.particle_flags,
+                        self.model.tri_indices,
+                        self.model.tri_poses,
+                        self.model.tri_materials,
+                        self.model.tri_areas,
+                        self.particle_adjacency,
+                        self._stretch_lambda,
+                    ],
+                    outputs=[self.particle_forces, self.particle_hessians],
+                    device=self.device,
+                )
             if self.use_particle_tile_solve:
                 particle_count_in_color = self.model.particle_color_groups[color].size
                 per_block = self._tiled_elasticity_particles_per_block
@@ -4560,7 +4672,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.particle_flags,
                         self.model.tri_indices,
                         self.model.tri_poses,
-                        self.model.tri_materials,
+                        self._tri_materials_elastic,
                         self.model.tri_areas,
                         self.model.edge_indices,
                         self.model.edge_rest_angle,
@@ -4594,7 +4706,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.particle_flags,
                         self.model.tri_indices,
                         self.model.tri_poses,
-                        self.model.tri_materials,
+                        self._tri_materials_elastic,
                         self.model.tri_areas,
                         self.model.edge_indices,
                         self.model.edge_rest_angle,

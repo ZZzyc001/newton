@@ -149,6 +149,8 @@ class TestV11Runtime(unittest.TestCase):
             "max_coupling_accel": 0.0,
             "dynamic_multirate": max(initial, cfl["k_max"]) > initial,
             "extrap_beta": 0.0,
+            # v1.3 Phase 1.5 Track D: in-step coupling (the window starts from the body's non-fluid motion)
+            "external_predictor": True,
         }
 
     def _recipe(self, md, pref):

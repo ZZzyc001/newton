@@ -150,6 +150,13 @@ def rigid_mpm_recipe(md: Any, desc: Any, plan: Any, pref: Any, dx: float) -> Dic
         "max_coupling_accel": 0.0,
         "dynamic_multirate": cap > initial,
         "extrap_beta": 0.0,
+        # In-step coupling (no cross-step interface history): the slow window starts from the body velocity advanced
+        # by the previous window's non-fluid acceleration (gravity, springs, joints, contacts), so the implicit MPM
+        # impulse carries the added-mass reaction to the body's whole motion and body and liquid end every window at one
+        # velocity. Started from the window-start velocity, the body leaves each window ahead of the liquid by its
+        # non-fluid velocity change, a jump the next implicit solve meets (the cross-step Robin / Anderson history that
+        # damped it reversed the acceleration of a light body)
+        "external_predictor": True,
     }
     return {"timescales": ts, "cfl_k0": int(cfl["k0"]), "cfl_k_max": int(cfl["k_max"]), "coupling": coupling}
 
@@ -533,6 +540,8 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
         robin_impedance_gain=float(cp.robin_impedance_gain),
         anderson_window=int(cp.anderson_window),
         audit_conservation=False,
+        external_predictor=bool(cc["external_predictor"]),
+        rewind_bodies=not bool(cc["external_predictor"]),
     )
     coupled = SolverCoupledN(
         m,
@@ -544,7 +553,7 @@ def instantiate_coupled_rigid_mpm(engine: Any) -> Tuple[Any, Any]:
     engine.extra["coupled_active_tier"] = str(coupled.active_tier)
     ts = rr["timescales"]
     engine.extra["rigid_mpm_coupling"] = {
-        **{k: cc[k] for k in ("initial_substeps", "max_substeps", "mpm_stride", "added_mass_omega", "dynamic_multirate")},
+        **{k: cc[k] for k in ("initial_substeps", "max_substeps", "mpm_stride", "added_mass_omega", "dynamic_multirate", "external_predictor")},
         "Z_b": round(float(ts["Z_b"]), 6),
         "T": round(float(ts["T"]), 6),
         "v_ref_m_s": round(float(ts["v_ref_m_s"]), 6),

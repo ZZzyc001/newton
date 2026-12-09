@@ -65,6 +65,11 @@ class MultiRateConfig:
     # phantom velocity amplification when m_fluid >> m_cloth or elastic/contact forces cancel F_eff)
     rewind_bodies: bool = True
     rewind_particles: bool = False
+    # In-step rigid coupling: the slow (MPM) window starts from the body velocity advanced by the previous window's
+    # non-fluid acceleration (gravity, springs, joints, contacts of the fast domain), so the implicit MPM solve meets the
+    # body's whole motion and its impulse carries the added-mass reaction to it; the impulse is then applied unrelaxed,
+    # without cross-step history (no Anderson, no Robin) and without host synchronization
+    external_predictor: bool = False
 
 
 @dataclass

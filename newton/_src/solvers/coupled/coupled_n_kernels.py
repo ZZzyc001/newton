@@ -458,3 +458,41 @@ def scatter_world_cloth_particles_kernel(
     dst_q[gi] = src_q[tid]
     dst_qd[gi] = src_qd[tid]
 
+
+@wp.kernel
+def shift_body_velocity_kernel(
+    scale_dt: float,
+    accel: wp.array[wp.spatial_vector],
+    body_inv_mass: wp.array[float],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """``qd += scale_dt * a`` on dynamic bodies (in-step predictor of the slow window, see ``external_predictor``)."""
+    b = wp.tid()
+    if body_inv_mass[b] <= 0.0:
+        return
+    body_qd[b] = body_qd[b] + scale_dt * accel[b]
+
+
+@wp.kernel
+def external_acceleration_kernel(
+    inv_H: float,
+    qd_start: wp.array[wp.spatial_vector],
+    qd_end: wp.array[wp.spatial_vector],
+    coupling_wrench: wp.array[wp.spatial_vector],
+    body_q: wp.array[wp.transform],
+    body_inv_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    accel: wp.array[wp.spatial_vector],
+):
+    """Non-fluid acceleration of a window: ``(qd_end - qd_start) / H`` minus the coupling wrench's own acceleration
+    (linear ``F / m``, angular ``R I^-1 R^T tau``): what gravity, springs, joints and contacts of the fast domain did."""
+    b = wp.tid()
+    if body_inv_mass[b] <= 0.0:
+        accel[b] = wp.spatial_vector()
+        return
+    dqd = (qd_end[b] - qd_start[b]) * inv_H
+    w = coupling_wrench[b]
+    rot = wp.transform_get_rotation(body_q[b])
+    a_lin = body_inv_mass[b] * wp.spatial_top(w)
+    a_ang = wp.quat_rotate(rot, body_inv_inertia[b] * wp.quat_rotate_inv(rot, wp.spatial_bottom(w)))
+    accel[b] = dqd - wp.spatial_vector(a_lin, a_ang)

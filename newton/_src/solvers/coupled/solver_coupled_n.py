@@ -188,8 +188,17 @@ class SolverCoupledN:
         self.telemetry.active_tier = self.active_tier
         self.telemetry.tier_reason = self.tier_reason
 
+        # In-step coupling (external predictor): the window's implicit impulse is final, no cross-step history
+        self._external_predictor = bool(self.config.external_predictor) and n_bodies > 0
+        self._ext_accel = wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device) if self._external_predictor else None
+        self._window_body_qd = (
+            wp.zeros(n_bodies, dtype=wp.spatial_vector, device=self.device) if self._external_predictor else None
+        )
+
         # Tier B Robin impedance gain (respect explicit config; activate safe default on Tier B)
-        if float(self.config.robin_impedance_gain) > 0.0:
+        if self._external_predictor:
+            self._base_robin_gain = 0.0
+        elif float(self.config.robin_impedance_gain) > 0.0:
             self._base_robin_gain = float(self.config.robin_impedance_gain)
         elif self.active_tier == "tier_b_robin_anderson":
             self._base_robin_gain = 15.0
@@ -200,6 +209,7 @@ class SolverCoupledN:
         n_gamma = int(len(self._dyn_body_indices)) * 6
         if (
             self.active_tier == "tier_b_robin_anderson"
+            and not self._external_predictor
             and int(self.config.anderson_window) > 0
             and 0 < n_gamma <= 256
         ):
@@ -378,6 +388,23 @@ class SolverCoupledN:
             device=self.device,
         )
 
+    def _predict_bodies(self, state_in: Any, scale_dt: float) -> bool:
+        """In-step coupling: shift the dynamic bodies' velocities by ``scale_dt`` times the previous window's non-fluid
+        acceleration (``+H`` before the slow step, ``-H`` after it); device only."""
+        import warp as wp
+        from .coupled_n_kernels import shift_body_velocity_kernel
+
+        if not self._external_predictor or state_in.body_qd is None:
+            return False
+        wp.launch(
+            shift_body_velocity_kernel,
+            dim=self._ext_accel.shape[0],
+            inputs=[float(scale_dt), self._ext_accel, self.model.body_inv_mass],
+            outputs=[state_in.body_qd],
+            device=self.device,
+        )
+        return True
+
     def _rewind_bodies(self, state_in: Any, scale_dt: float) -> bool:
         import warp as wp
         from .coupled_n_kernels import rewind_restore_body_qd_kernel
@@ -545,7 +572,12 @@ class SolverCoupledN:
         run_now, stride = self.scheduler.should_run_slow_domain()
         if run_now:
             H_slow = float(dt) * float(stride)
-            rewound_b = self._rewind_bodies(state_in, -H_slow) if bool(self.config.rewind_bodies) else False
+            predicted = self._predict_bodies(state_in, H_slow)
+            rewound_b = (
+                self._rewind_bodies(state_in, -H_slow)
+                if bool(self.config.rewind_bodies) and not self._external_predictor
+                else False
+            )
             rewound_p = self._rewind_particles(state_in, -H_slow) if bool(self.config.rewind_particles) else False
             try:
                 for dom in self.slow_domains:
@@ -570,6 +602,8 @@ class SolverCoupledN:
                                 self._raw_particle_f,
                             )
             finally:
+                if predicted:
+                    self._predict_bodies(state_in, -H_slow)
                 if rewound_b:
                     self._rewind_bodies(state_in, H_slow)
                 if rewound_p:
@@ -737,6 +771,35 @@ class SolverCoupledN:
 
         _run_fast_body()
 
+    def _snapshot_window(self, state_in: Any) -> None:
+        import warp as wp
+
+        if self._external_predictor and state_in.body_qd is not None:
+            wp.copy(self._window_body_qd, state_in.body_qd)
+
+    def _update_external_acceleration(self, state_out: Any, H: float) -> None:
+        """Non-fluid acceleration of the window: the fast domain's velocity change minus the applied coupling wrench."""
+        import warp as wp
+        from .coupled_n_kernels import external_acceleration_kernel
+
+        if not self._external_predictor or state_out.body_qd is None or H <= 0.0:
+            return
+        wp.launch(
+            external_acceleration_kernel,
+            dim=self._ext_accel.shape[0],
+            inputs=[
+                1.0 / float(H),
+                self._window_body_qd,
+                state_out.body_qd,
+                self._eff_body_wrench,
+                state_out.body_q,
+                self.model.body_inv_mass,
+                self.model.body_inv_inertia,
+            ],
+            outputs=[self._ext_accel],
+            device=self.device,
+        )
+
     def _update_hotspot_and_M(self, state_out: Any, H: float) -> None:
         import warp as wp
         from .coupled_n_kernels import eval_rigid_hotspot_ratio_kernel
@@ -777,6 +840,8 @@ class SolverCoupledN:
         # Continuum walls (rigid and deformable) are handled inside the MPM step by the swept push-back; there is no
         # post-step projection of the continuum
         self._step_slow_domains(state_in, state_out, control, contacts, H)
+        self._snapshot_window(state_in)
         self._step_fast_domains(state_in, state_out, control, contacts, H, M)
+        self._update_external_acceleration(state_out, H)
         self.telemetry.macro_steps += 1
         self._update_hotspot_and_M(state_out, H)

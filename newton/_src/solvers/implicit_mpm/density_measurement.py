@@ -251,6 +251,29 @@ def make_grid_capacity_kernel(grid):
 
 
 @wp.func
+def free_kernel_shifted_midpoint_mass(offset: wp.vec3, mask: wp.uint32, shift: wp.vec3):
+    """Midpoint quadrature of the cell-centred quadratic B-spline over the free half-cell boxes of one cell, with every
+    half-box point moved by ``shift`` (voxels, each component in ``(-1/4, 1/4]``).
+
+    ``shift`` aligns the half-box points with the lattice a fluid packed against a surface takes (centres a quarter cell,
+    half the seeding spacing, from the surface; see ``phase_fraction_idp.make_capacity_alignment_kernel``). Each free
+    half box keeps its one-to-one counterpart in that lattice, so the quadrature is the deposit of the packed fluid.
+    A uniform shift of a complete half-box lattice leaves the sum at one (the B-spline lattice sum is shift-invariant).
+    """
+    mass = float(0.0)
+    for k in range(8):
+        if mask & (wp.uint32(1) << wp.uint32(k)):
+            center = half_box_lower(k) + wp.vec3(0.25) + shift
+            mass += (
+                0.125
+                * quadratic_bspline(center[0] - offset[0])
+                * quadratic_bspline(center[1] - offset[1])
+                * quadratic_bspline(center[2] - offset[2])
+            )
+    return mass
+
+
+@wp.func
 def free_kernel_midpoint_mass(offset: wp.vec3, mask: wp.uint32):
     """Midpoint quadrature of the cell-centred quadratic B-spline over the free half-cell boxes of one cell.
 

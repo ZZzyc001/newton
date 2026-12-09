@@ -48,13 +48,15 @@ Phase fractions (cell centred, after push-back, collider frames at ``t_{n+1}``)
 
     B-spline consistency: lattice seeding at spacing ``h/2`` puts one particle of volume ``(h/2)^3`` at the centre
     of every half-cell box, so its deposit is exactly the midpoint quadrature of the B-spline over the occupied
-    half boxes. The capacity uses the same quadrature over the free half boxes
-    (:func:`density_measurement.free_kernel_midpoint_mass`), hence a perfectly packed fluid reads
-    ``alpha_f == capacity`` in every cell, wall cells included. (The exact half-box integrals of
-    :func:`density_measurement.free_kernel_mass` differ from the midpoint rule by ``f''/192`` per half box, e.g.
-    ``1/96`` in a cell next to a face-aligned wall: the midpoint rule is exact for the full lattice sum, the
-    B-spline transform vanishing at every non-zero integer frequency, but not per half box. Reading the exact
-    integral as capacity would compress every resting wall layer.) ``r = max(0, alpha_f - capacity)``.
+    half boxes. The capacity uses the same quadrature over the free half boxes, the half-box points shifted onto the
+    packed lattice next to static collider surfaces (:func:`density_measurement.free_kernel_shifted_midpoint_mass`,
+    :func:`make_capacity_alignment_kernel`), hence a perfectly packed fluid reads ``alpha_f == capacity`` in every
+    cell, wall cells included (static walls of zero collider thickness, see the alignment kernel). (The exact
+    half-box integrals of :func:`density_measurement.free_kernel_mass` differ from the midpoint rule by ``f''/192``
+    per half box, e.g. ``1/96`` in a cell next to a face-aligned wall: the midpoint rule is exact for the full lattice
+    sum, the B-spline transform vanishing at every non-zero integer frequency, but not per half box. Reading the exact
+    integral as capacity would compress every resting wall layer.) ``r = alpha_f - capacity`` in enclosed cells,
+    ``r = max(0, alpha_f - capacity)`` elsewhere (:func:`_density_residual`).
 
 Face openness
     Each cell face is split into 4 sub-faces (``2 x 2`` half-box pairs); a sub-face is open when both half boxes
@@ -110,7 +112,7 @@ from warp.fem import cache
 import newton
 
 from .contact_solver_kernels import solve_coulomb_isotropic
-from .density_measurement import free_kernel_midpoint_mass, make_grid_volume_kernel
+from .density_measurement import free_kernel_shifted_midpoint_mass, make_grid_volume_kernel
 from .segmented_sum import SegmentedSum, segment_bounds
 from .rasterized_collisions import (
     _ALL_COLLIDER_WORLDS,
@@ -137,6 +139,15 @@ _CELL_DIAGONAL = wp.constant(math.sqrt(3.0))
 
 _HALF_BOX_REACH = wp.constant(0.25 * math.sqrt(3.0))
 """Distance of the half-box centres from their cell centre, in cells."""
+
+_BSPLINE_SUPPORT = wp.constant(1.5)
+"""Half-width of the cell-centred quadratic B-spline support, in cells. A surface farther than this from a cell centre
+along every axis truncates none of the cell's half-box weights; the cell's half-box lattice is then complete along
+every axis and any uniform shift of it leaves the capacity at one."""
+
+_HALF_BOX_HALF_WIDTH = wp.constant(0.25)
+"""Half the half-box width, in cells: the distance a fluid packed against a surface keeps between the surface and its
+first particle centres (half the seeding spacing ``h/2``, the particle radius of the lattice seeding)."""
 
 _SUBFACE_FRACTION = wp.constant(0.25)
 """Each cell face is split into 2 x 2 half-box sub-faces."""
@@ -525,6 +536,59 @@ def _segment_blocked(a: wp.vec3, b: wp.vec3, environment: int, collider: Collide
             length,
         )
         if ray.result:
+            return True
+    return False
+
+
+@wp.func
+def _static_segment_crossing(
+    a: wp.vec3, b: wp.vec3, environment: int, collider: Collider, body_q: wp.array[wp.transform]
+):
+    """First static collider surface of the world (no body, no vertices) crossed by the segment ``a -> b`` (world
+    frame): ``(found, distance from a)``."""
+    segment = b - a
+    length = wp.length(segment)
+    found = bool(False)
+    best = length
+    if length > 0.0:
+        direction = segment / length
+        begin, count, shared = _world_collider_range(environment, collider)
+        for k in range(count):
+            collider_id = _world_collider_id(collider, shared, begin, k)
+            if collider.collider_body_index[collider_id] >= 0:
+                continue
+            if collider.collider_particle_offsets[collider_id + 1] > collider.collider_particle_offsets[collider_id]:
+                continue
+            ray = wp.mesh_query_ray(collider.collider_mesh[collider_id], a, direction, best)
+            if ray.result:
+                if ray.t <= best:
+                    best = ray.t
+                    found = True
+    return found, best
+
+
+@wp.func
+def _moving_surface_near(
+    x: wp.vec3, environment: int, collider: Collider, body_q: wp.array[wp.transform], max_dist: float
+):
+    """Whether the surface of a body collider or a deformable collider of the world lies within ``max_dist`` (plus its
+    thickness) of ``x`` (unsigned). Static colliders (no body, no vertices) are ignored."""
+    begin, count, shared = _world_collider_range(environment, collider)
+    for k in range(count):
+        collider_id = _world_collider_id(collider, shared, begin, k)
+        body = collider.collider_body_index[collider_id]
+        deformable = collider.collider_particle_offsets[collider_id + 1] > collider.collider_particle_offsets[collider_id]
+        if body < 0 and not deformable:
+            continue
+        X = wp.transform_identity()
+        if body >= 0:
+            X = body_q[body]
+        query = wp.mesh_query_point_no_sign(
+            collider.collider_mesh[collider_id],
+            wp.transform_point(wp.transform_inverse(X), x),
+            max_dist + collider.collider_max_thickness[collider_id],
+        )
+        if query.result:
             return True
     return False
 
@@ -1555,17 +1619,152 @@ def make_near_free_box_mask_kernel(grid):
     return near_free_box_masks
 
 
+def make_capacity_alignment_kernel(grid):
+    """Per-axis shift (voxels, in ``(-1/4, 1/4]``) of the half-box points of each fluid cell's capacity quadrature.
+
+    A fluid packed against a surface puts its particle centres a quarter cell (half the seeding spacing ``h/2``) from
+    the surface and then every half cell; the half-box centres of the grid lie on the same ``h/2`` lattice, offset by
+    the surface's position inside its half box. Along one axis, the free half boxes (centre outside every collider,
+    the binary test of the masks) are exactly the lattice sites of the packed fluid moved by that offset: the half box
+    nearest the surface on its free side has its centre at a distance ``t in [0, h/2)`` from the surface, its packed
+    counterpart sits at ``h/4``, and no other site lies in between. Shifting every half-box point of the cell's
+    27-neighbour stencil by ``t - h/4`` (away from the surface) makes the capacity quadrature the deposit of the packed
+    fluid, so a resting fluid packed against an axis-aligned wall at any fractional cell offset reads
+    ``alpha_f == capacity`` (the B-spline is separable: corners of two or three walls take one shift per axis).
+    The packed sites are placed ``h/4`` from the raw collider surface (the ray below ignores the collider thickness),
+    which is exact for zero-thickness static colliders and particles seeded at spacing ``h/2`` (radius ``h/4``), the
+    runtime's static-shape default; a collider thickness, or a particle radius other than ``h/4``, moves the packed
+    sites by the difference and leaves that part of the stair.
+
+    Per axis the four half-box rows of the cell (its ``2 x 2`` cross-section) are scanned across the three cells
+    along the axis (six half boxes each); the free/blocked transition nearest the cell centre sets the shift, the
+    surface position along the row coming from a ray between the two half-box centres. An axis without a transition
+    keeps no shift: its half-box rows are complete within the B-spline support. Cells with no surface within the
+    support (:data:`_BSPLINE_SUPPORT`) keep the unshifted lattice. Only static collider surfaces set a shift (fluid rests
+    packed against a static wall; against a moving body or a deformable collider the packing has no fixed offset and
+    the half-box lattice stays unshifted). One thread per cell, no atomics.
+    """
+    containing_cell, neighbor_cell = make_cell_locator(grid)
+
+    @cache.dynamic_func(suffix=grid.name)
+    def axis_mask(
+        geo: grid.CellArg,
+        local_cell: wp.vec3i,
+        containing_center: wp.vec3,
+        center: wp.vec3,
+        offset: wp.vec3i,
+        environment: int,
+        collider_environment: int,
+        masks: wp.array[wp.uint32],
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        body_qd: wp.array[wp.spatial_vector],
+        body_q_prev: wp.array[wp.transform],
+        h: float,
+    ):
+        neighbor = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
+        if neighbor >= 0 and neighbor < masks.shape[0]:
+            return masks[neighbor]
+        mask, _sdf = _free_half_boxes(
+            center + h * wp.vec3(float(offset[0]), float(offset[1]), float(offset[2])),
+            collider_environment,
+            collider,
+            body_q,
+            body_qd,
+            body_q_prev,
+            h,
+        )
+        return mask
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def capacity_alignment(
+        geo: grid.CellArg,
+        alpha_fluid: wp.array[float],
+        masks: wp.array[wp.uint32],
+        center_sdf: wp.array[float],
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        body_qd: wp.array[wp.spatial_vector],
+        body_q_prev: wp.array[wp.transform],
+        separate_worlds: bool,
+        h: float,
+        shift: wp.array[wp.vec3],
+    ):
+        cell = wp.tid()
+        s = wp.vec3(0.0)
+        # Distances saturate at the query distance (no surface found within it)
+        if alpha_fluid[cell] > 0.0 and wp.min(center_sdf[cell], collider.query_max_dist) < _BSPLINE_SUPPORT * h:
+            sample = fem.make_free_sample(cell, wp.vec3(0.5))
+            center = grid.cell_position(geo, sample)
+            environment = grid.cell_environment_index(geo, sample)
+            collider_environment = wp.where(separate_worlds, environment, _ALL_COLLIDER_WORLDS)
+            local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+            own = masks[cell]
+            for axis in range(3):
+                lower = axis_mask(
+                    geo, local_cell, containing_center, center, _axis_offset(axis, -1), environment,
+                    collider_environment, masks, collider, body_q, body_qd, body_q_prev, h,
+                )
+                upper = axis_mask(
+                    geo, local_cell, containing_center, center, _axis_offset(axis, 1), environment,
+                    collider_environment, masks, collider, body_q, body_qd, body_q_prev, h,
+                )
+                # Nearest transition so far, as the distance of its free half box from the centre (cells); half boxes of
+                # the rows lie within 1.25 cells
+                best = float(_BSPLINE_SUPPORT)
+                value = float(0.0)
+                for row in range(4):
+                    previous = int(-1)
+                    for i in range(6):
+                        # Half box i of the row: cell offset i // 2 - 1 along the axis, half i % 2 of that cell
+                        bits = _half_box_bits(axis, i % 2, row // 2, row % 2)
+                        mask = wp.where(i < 2, lower, wp.where(i < 4, own, upper))
+                        free = int((mask >> wp.uint32(_half_box_index(bits))) & wp.uint32(1))
+                        if previous >= 0 and free != previous:
+                            j_free = wp.where(free == 1, i, i - 1)
+                            j_blocked = wp.where(free == 1, i - 1, i)
+                            distance = wp.abs(0.5 * float(j_free) - 1.25)
+                            if distance < best:
+                                bits_free = _half_box_bits(axis, j_free % 2, row // 2, row % 2)
+                                bits_blocked = _half_box_bits(axis, j_blocked % 2, row // 2, row % 2)
+                                free_point = center + h * (
+                                    float(j_free // 2 - 1) * _axis_unit(axis) + _half_box_offset(bits_free)
+                                )
+                                blocked_point = center + h * (
+                                    float(j_blocked // 2 - 1) * _axis_unit(axis) + _half_box_offset(bits_blocked)
+                                )
+                                hit, t = _static_segment_crossing(
+                                    free_point, blocked_point, collider_environment, collider, body_q
+                                )
+                                if hit:
+                                    best = distance
+                                    # Packed site h/4 from the surface, on the free side: away from the blocked box
+                                    toward = wp.where(j_blocked > j_free, 1.0, -1.0)
+                                    value = toward * (t / h - _HALF_BOX_HALF_WIDTH)
+                        previous = free
+                s[axis] = value
+        shift[cell] = s
+
+    return capacity_alignment
+
+
 def make_capacity_kernel(grid):
     """``capacity = 1 - alpha_s`` of the cells holding fluid: midpoint quadrature of the cell B-spline over the free
-    half boxes of the 27 neighbours (:func:`density_measurement.free_kernel_midpoint_mass`), one block per cell (the
-    lanes take the neighbours in a fixed stride, then a tile reduction: deterministic, no atomics).
+    half boxes of the 27 neighbours, the half-box points shifted per axis by the lattice alignment
+    (:func:`density_measurement.free_kernel_shifted_midpoint_mass`, :func:`make_capacity_alignment_kernel`), one
+    block per cell (the lanes take the neighbours in a fixed stride, then a tile reduction: deterministic, no atomics).
 
     Two passes inside the block. The first adds the neighbours whose free masks are precomputed (allocated) and whose
     same-side view needs no ray (:func:`_same_side_certified`). The second adds the rest (masks of unallocated
-    neighbours recomputed, same-side rays) only when the cell is still below its fluid fraction: a cell whose partial
-    capacity already reaches ``alpha_f`` has ``r = max(0, alpha_f - capacity) = 0`` whatever the remaining
-    (non-negative) terms add, and a cell that ends below ``alpha_f`` skipped no term, so ``r`` is exact in every cell
-    (the capacity itself is then a lower bound where ``r = 0``).
+    neighbours recomputed, same-side rays) only when the cell is still below its fluid fraction. A cell whose partial
+    capacity already reaches ``alpha_f`` skips the second pass, so its stored capacity is a lower bound (the skipped
+    terms are non-negative); a cell that ends below ``alpha_f`` skipped no term and has its full capacity.
+
+    The skip is exact for the one-sided residual ``r = max(0, alpha_f - capacity)``: a skipped cell has ``r = 0``
+    with the partial or the full capacity. It is not exact for the two-sided residual of an enclosed cell
+    (:func:`_density_residual`, labelled after this kernel by :func:`make_enclosed_cell_kernels`): a skipped enclosed
+    cell reads ``r = alpha_f - capacity <= 0`` from the partial sum, which under-reads its deficit by the skipped
+    terms.
     """
     containing_cell, neighbor_cell = make_cell_locator(grid)
 
@@ -1586,6 +1785,7 @@ def make_capacity_kernel(grid):
         body_q_prev: wp.array[wp.transform],
         separate_worlds: bool,
         h: float,
+        shift: wp.vec3,
         second: bool,
     ):
         offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
@@ -1621,7 +1821,7 @@ def make_capacity_kernel(grid):
             )
         if mask == wp.uint32(0):
             return 0.0
-        return free_kernel_midpoint_mass(-relative, mask)
+        return free_kernel_shifted_midpoint_mass(-relative, mask, shift)
 
     @cache.dynamic_kernel(suffix=grid.name)
     def capacity_kernel(
@@ -1637,6 +1837,7 @@ def make_capacity_kernel(grid):
         body_q_prev: wp.array[wp.transform],
         separate_worlds: bool,
         h: float,
+        shift: wp.array[wp.vec3],
         capacity: wp.array[float],
     ):
         cell, lane = wp.tid()
@@ -1650,12 +1851,13 @@ def make_capacity_kernel(grid):
         environment = grid.cell_environment_index(geo, sample)
         local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
         reference = _fluid_reference(cell, center, alpha_raw, moment)
+        lattice_shift = shift[cell]
         part = float(0.0)
         k = lane
         while k < 27:
             part += capacity_term(
                 geo, k, center, environment, local_cell, containing_center, reference, masks, center_sdf, collider,
-                body_q, body_qd, body_q_prev, separate_worlds, h, False,
+                body_q, body_qd, body_q_prev, separate_worlds, h, lattice_shift, False,
             )
             k += wp.block_dim()
         total = wp.tile_sum(wp.tile(part))
@@ -1665,13 +1867,97 @@ def make_capacity_kernel(grid):
             while k < 27:
                 rest += capacity_term(
                     geo, k, center, environment, local_cell, containing_center, reference, masks, center_sdf, collider,
-                    body_q, body_qd, body_q_prev, separate_worlds, h, True,
+                    body_q, body_qd, body_q_prev, separate_worlds, h, lattice_shift, True,
                 )
                 k += wp.block_dim()
             total = total + wp.tile_sum(wp.tile(rest))
         wp.tile_store(capacity, total, offset=cell)
 
     return capacity_kernel
+
+
+def make_enclosed_cell_kernels(grid):
+    """Cells whose quadratic B-spline stencil lies inside the fluid or solids (see :func:`_density_residual`), two passes.
+
+    ``interior_cells`` labels each cell: 1 when it holds fluid, no moving collider surface (body or deformable
+    collider) reaches into it, and each of its six face neighbours is allocated and holds fluid or is solid (all its
+    half boxes blocked): no face of the cell opens on air; 2 when the cell is solid; 0 otherwise. Static collider
+    surfaces may cut interior cells: their capacity is aligned with the packed fluid
+    (:func:`make_capacity_alignment_kernel`). ``enclosed_cells``: the cell is interior and every cell of its 27-stencil
+    is interior or solid. The B-spline of an enclosed cell then covers only half boxes that a packed fluid fills or
+    that are solid: a free surface inside the stencil (whose empty half boxes a packed fluid does not fill) makes the
+    stencil reach a cell with a face on air. One thread per cell, no atomics.
+    """
+    containing_cell, neighbor_cell = make_cell_locator(grid)
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def interior_cells(
+        geo: grid.CellArg,
+        alpha_fluid: wp.array[float],
+        masks: wp.array[wp.uint32],
+        center_sdf: wp.array[float],
+        query_distance: float,
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        separate_worlds: bool,
+        cell_count: int,
+        h: float,
+        interior: wp.array[int],
+    ):
+        cell = wp.tid()
+        interior[cell] = 0
+        if cell >= cell_count:
+            return
+        if alpha_fluid[cell] <= 0.0:
+            # Masks are evaluated in the fluid neighbourhood, so only next to fluid
+            if masks[cell] == wp.uint32(0) and center_sdf[cell] < 0.0:
+                interior[cell] = 2
+            return
+        sample = fem.make_free_sample(cell, wp.vec3(0.5))
+        center = grid.cell_position(geo, sample)
+        environment = grid.cell_environment_index(geo, sample)
+        # Distances saturate at the query distance (at least the B-spline support, beyond the half diagonal)
+        if wp.min(center_sdf[cell], query_distance) <= _HALF_CELL_DIAGONAL * h:
+            collider_environment = wp.where(separate_worlds, environment, _ALL_COLLIDER_WORLDS)
+            if _moving_surface_near(center, collider_environment, collider, body_q, _HALF_CELL_DIAGONAL * h):
+                return
+        local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+        for f in range(6):
+            neighbor = neighbor_cell(
+                geo, local_cell, containing_center, _axis_offset(f // 2, 2 * (f % 2) - 1), environment, h
+            )
+            if neighbor < 0 or neighbor >= cell_count:
+                return
+            if alpha_fluid[neighbor] <= 0.0 and masks[neighbor] != wp.uint32(0):
+                return
+        interior[cell] = 1
+
+    @cache.dynamic_kernel(suffix=grid.name)
+    def enclosed_cells(
+        geo: grid.CellArg,
+        interior: wp.array[int],
+        cell_count: int,
+        h: float,
+        enclosed: wp.array[int],
+    ):
+        cell = wp.tid()
+        enclosed[cell] = 0
+        if cell >= cell_count or interior[cell] != 1:
+            return
+        sample = fem.make_free_sample(cell, wp.vec3(0.5))
+        center = grid.cell_position(geo, sample)
+        environment = grid.cell_environment_index(geo, sample)
+        local_cell, containing_center, _found = containing_cell(geo, center, environment, h)
+        for k in range(27):
+            offset = wp.vec3i(k // 9 - 1, (k // 3) % 3 - 1, k % 3 - 1)
+            neighbor = neighbor_cell(geo, local_cell, containing_center, offset, environment, h)
+            if neighbor < 0 or neighbor >= cell_count:
+                return
+            if interior[neighbor] == 0:
+                return
+        enclosed[cell] = 1
+
+    return interior_cells, enclosed_cells
 
 
 def make_face_openness_kernel(grid):
@@ -1813,10 +2099,29 @@ def classify_cells(
     unknown[cell] = is_unknown
 
 
+@wp.func
+def _density_residual(fluid: float, capacity: float, enclosed: int):
+    """Over-density of a cell: ``alpha_f - capacity`` in a cell enclosed by fluid (two-sided: a deficit is a void the
+    surrounding fluid fills), ``max(0, alpha_f - capacity)`` elsewhere (a free-surface or wall cell below its capacity
+    is not a void: its fluid need not reach the surface or the solid).
+
+    Enclosed (:func:`make_enclosed_cell_kernels`): every cell of the 27-stencil holds fluid, has six face neighbours
+    holding fluid and no collider surface reaching into it, so the cell's B-spline covers only half boxes a packed fluid
+    fills: its capacity is one and a packed fluid reads one. There the projection moves fluid from over- to
+    under-filled cells; one-sided, every excess of the bulk would leave through the free surface and lift the column
+    while the voids it came from stay open.
+    """
+    r = fluid - capacity
+    if enclosed == 0:
+        r = wp.max(r, 0.0)
+    return r
+
+
 @wp.kernel
 def cell_residuals(
     alpha_fluid: wp.array[float],
     capacity: wp.array[float],
+    enclosed: wp.array[int],
     cell_world: wp.array[int],
     unknown: wp.array[int],
     face_beta: wp.array2d[float],
@@ -1826,8 +2131,9 @@ def cell_residuals(
     max_residual: wp.array[float],
     reported: wp.array[float],
 ):
-    """``r = max(0, alpha_f - capacity)`` and the operator diagonal of unknown cells; per-world maxima (order-free
-    ``atomic_max``) and the reported residual of the cell (summed by a fixed-order reduction, no float atomics)."""
+    """Over-density ``r`` (:func:`_density_residual`) and the operator diagonal of unknown cells; per-world maxima
+    (order-free ``atomic_max``) and the reported over-density of the cell (summed by a fixed-order reduction, no float
+    atomics)."""
     cell = wp.tid()
     residual[cell] = 0.0
     diagonal[cell] = 0.0
@@ -1838,10 +2144,10 @@ def cell_residuals(
         beta = face_beta[cell, f]
         if beta > 0.0:
             d += beta
-    r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
+    r = _density_residual(alpha_fluid[cell], capacity[cell], enclosed[cell])
     residual[cell] = r
     diagonal[cell] = d
-    reported[cell] = r
+    reported[cell] = wp.max(r, 0.0)
     wp.atomic_max(world_max_residual, cell_world[cell], r)
     wp.atomic_max(max_residual, 0, r)
 
@@ -1850,6 +2156,7 @@ def cell_residuals(
 def world_residual_bound(
     alpha_fluid: wp.array[float],
     capacity: wp.array[float],
+    enclosed: wp.array[int],
     cell_world: wp.array[int],
     keys: wp.array[int],
     values: wp.array[float],
@@ -1861,8 +2168,8 @@ def world_residual_bound(
     key = int(-1)
     value = float(0.0)
     if world >= 0 and alpha_fluid[cell] > 0.0:
-        r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
-        if r > 0.0:
+        r = _density_residual(alpha_fluid[cell], capacity[cell], enclosed[cell])
+        if r != 0.0:
             key = world
             value = r * r
     keys[cell] = key
@@ -1873,6 +2180,7 @@ def world_residual_bound(
 def settle_resolved_worlds(
     alpha_fluid: wp.array[float],
     capacity: wp.array[float],
+    enclosed: wp.array[int],
     cell_world: wp.array[int],
     world_bound_sq: wp.array[float],
     tolerance_sq: float,
@@ -1887,9 +2195,9 @@ def settle_resolved_worlds(
         return
     near[cell] = 0
     if alpha_fluid[cell] > 0.0:
-        r = wp.max(alpha_fluid[cell] - capacity[cell], 0.0)
+        r = _density_residual(alpha_fluid[cell], capacity[cell], enclosed[cell])
         wp.atomic_max(max_residual, 0, r)
-        reported[cell] = r
+        reported[cell] = wp.max(r, 0.0)
 
 
 @wp.kernel
@@ -2886,6 +3194,9 @@ class PhaseFractionIDP:
                 self.alpha_raw = wp.zeros(capacity, dtype=float)
                 self.fluid_moment = wp.zeros(capacity, dtype=wp.vec3)
                 self.capacity = wp.zeros(capacity, dtype=float)
+                self.capacity_shift = wp.zeros(capacity, dtype=wp.vec3)
+                self.interior = wp.zeros(capacity, dtype=int)
+                self.enclosed = wp.zeros(capacity, dtype=int)
                 # Particle slice of every cell (gathered phase fractions), records of the fixed-order cell sums
                 self.cell_start = wp.zeros(capacity, dtype=int)
                 self.cell_end = wp.zeros(capacity, dtype=int)
@@ -2954,6 +3265,8 @@ class PhaseFractionIDP:
                     "deposit": make_fluid_deposit_kernels(grid),
                     "near": make_fluid_neighborhood_kernel(grid),
                     "masks": make_near_free_box_mask_kernel(grid),
+                    "alignment": make_capacity_alignment_kernel(grid),
+                    "enclosed": make_enclosed_cell_kernels(grid),
                     "capacity": make_capacity_kernel(grid),
                     "faces": make_face_openness_kernel(grid),
                     "displacement": make_particle_displacement_kernel(grid),
@@ -3239,8 +3552,9 @@ class PhaseFractionIDP:
                     device=device,
                 )
         old_query_distance = collider.query_max_dist
-        # Free half-box masks need distances up to the cell half-diagonal
-        collider.query_max_dist = max(old_query_distance, h)
+        # Free half-box masks need distances up to the cell half-diagonal, the capacity alignment up to the B-spline
+        # support (surfaces farther than that from a cell centre truncate none of its weights)
+        collider.query_max_dist = max(old_query_distance, float(_BSPLINE_SUPPORT) * h)
         try:
             collider_inputs = [collider, body_q_end, None, None, separate, h]
             with self._stage("masks"):
@@ -3249,6 +3563,14 @@ class PhaseFractionIDP:
                     dim=cell_count,
                     inputs=[geo_arg, self.near_fluid, *collider_inputs],
                     outputs=[self.masks, self.center_sdf],
+                    device=device,
+                )
+            with self._stage("alignment"):
+                wp.launch(
+                    kernels["alignment"],
+                    dim=cell_count,
+                    inputs=[geo_arg, self.alpha_fluid, self.masks, self.center_sdf, *collider_inputs],
+                    outputs=[self.capacity_shift],
                     device=device,
                 )
             with self._stage("capacity"):
@@ -3266,9 +3588,29 @@ class PhaseFractionIDP:
                         self.masks,
                         self.center_sdf,
                         *collider_inputs,
+                        self.capacity_shift,
                     ],
                     outputs=[self.capacity],
                     block_dim=self._capacity_tile,
+                    device=device,
+                )
+            with self._stage("enclosed"):
+                interior_cells, enclosed_cells = kernels["enclosed"]
+                wp.launch(
+                    interior_cells,
+                    dim=cell_count,
+                    inputs=[
+                        geo_arg, self.alpha_fluid, self.masks, self.center_sdf, collider.query_max_dist, collider,
+                        body_q_end, separate, cell_count, h,
+                    ],
+                    outputs=[self.interior],
+                    device=device,
+                )
+                wp.launch(
+                    enclosed_cells,
+                    dim=cell_count,
+                    inputs=[geo_arg, self.interior, cell_count, h],
+                    outputs=[self.enclosed],
                     device=device,
                 )
             self.reported.zero_()
@@ -3277,7 +3619,7 @@ class PhaseFractionIDP:
                     wp.launch(
                         world_residual_bound,
                         dim=cell_count,
-                        inputs=[self.alpha_fluid, self.capacity, self.cell_world],
+                        inputs=[self.alpha_fluid, self.capacity, self.enclosed, self.cell_world],
                         outputs=[self.cell_keys, self.cell_values],
                         device=device,
                     )
@@ -3288,6 +3630,7 @@ class PhaseFractionIDP:
                         inputs=[
                             self.alpha_fluid,
                             self.capacity,
+                            self.enclosed,
                             self.cell_world,
                             self.world_bound_sq,
                             self.tolerance * self.tolerance,
@@ -3340,6 +3683,7 @@ class PhaseFractionIDP:
                 inputs=[
                     self.alpha_fluid,
                     self.capacity,
+                    self.enclosed,
                     self.cell_world,
                     self.unknown,
                     self.face_beta,

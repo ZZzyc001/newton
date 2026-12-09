@@ -216,6 +216,17 @@ def _is_tet_only_elasticity_model(model: Model) -> bool:
     return True
 
 
+@wp.kernel
+def copy_tri_materials_without_membrane(src: wp.array2d[float], dst: wp.array2d[float]):
+    """``dst = src`` with the membrane columns (0: mu, 1: lambda) zeroed: the elasticity kernel's view of the
+    triangle materials when the membrane rows are gathered by a separate kernel."""
+    t, j = wp.tid()
+    v = src[t, j]
+    if j < 2:
+        v = 0.0
+    dst[t, j] = v
+
+
 def _validate_compliant_alm_material_coefficient(
     values: Any,
     name: str,
@@ -1351,6 +1362,30 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             tri_np[:, 1] = 0.0
             self._tri_materials_elastic = wp.array(tri_np, dtype=float, device=self.device)
 
+    def _elastic_tri_materials(self) -> wp.array:
+        """Triangle materials the elasticity kernel reads, resolved at every launch: the model's current
+        ``tri_materials`` array, or, when the membrane rows are gathered separately, its membrane-zeroed copy (the
+        gather itself reads ``model.tri_materials`` at every launch)."""
+        if self._membrane_gather_kernel is None:
+            return self.model.tri_materials
+        return self._tri_materials_elastic
+
+    def _refresh_tri_materials_elastic(self) -> None:
+        """Re-derive ``_tri_materials_elastic`` from the model's current ``tri_materials`` (device copy, no host
+        synchronization, capture-safe; the copy keeps its device pointer so captured graphs stay valid)."""
+        if self._membrane_gather_kernel is None:
+            self._tri_materials_elastic = self.model.tri_materials
+            return
+        if self.model.tri_count == 0:
+            return
+        wp.launch(
+            kernel=copy_tri_materials_without_membrane,
+            dim=self._tri_materials_elastic.shape,
+            inputs=[self.model.tri_materials],
+            outputs=[self._tri_materials_elastic],
+            device=self.device,
+        )
+
     def _stretch_avbd_active(self) -> bool:
         return self.stretch_avbd and self._stretch_lambda is not None and self._stretch_lambda.shape[0] > 0
 
@@ -1695,11 +1730,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         host-side edits outside capture; captured updates must preserve finite,
         nonnegative material coefficients.
 
+        Triangle materials: no :class:`~newton.ModelFlags` bit announces
+        ``tri_materials`` (:meth:`~newton.Model.get_attribute_update_flags` returns
+        ``None``), so every call re-derives the elasticity kernel's view of them
+        (the model's current array, or its membrane-zeroed copy when the membrane
+        is gathered separately). Edits that switch a membrane between zero and
+        nonzero stiffness change the solver's kernel specialization (membrane
+        gather, tiled kernel) and still require a new solver.
+
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
         self._apply_module_options()
+        self._refresh_tri_materials_elastic()
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._validate_contact_materials()
         if flags & ModelFlags.TENDON_PROPERTIES:
@@ -4672,7 +4716,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.particle_flags,
                         self.model.tri_indices,
                         self.model.tri_poses,
-                        self._tri_materials_elastic,
+                        self._elastic_tri_materials(),
                         self.model.tri_areas,
                         self.model.edge_indices,
                         self.model.edge_rest_angle,
@@ -4706,7 +4750,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.particle_flags,
                         self.model.tri_indices,
                         self.model.tri_poses,
-                        self._tri_materials_elastic,
+                        self._elastic_tri_materials(),
                         self.model.tri_areas,
                         self.model.edge_indices,
                         self.model.edge_rest_angle,

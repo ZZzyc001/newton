@@ -29,6 +29,7 @@ __all__ = [
     "build_steel_pipeline_and_solver",
     "build_steel_solver",
     "cfl_recipe",
+    "closed_loop_recipe",
     "configure_mujoco_guards",
     "contact_gap_m",
     "contact_growth_target",
@@ -308,6 +309,28 @@ def mujoco_recipe(md: Any, pref: Any, *, use_mujoco_contacts: bool) -> Dict[str,
         "njmax": njmax,
         "nconmax": nconmax,
     }
+
+
+def closed_loop_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
+    """MuJoCo step map and equality reference of closed kinematic loops (``None`` without a loop closure).
+
+    A loop closure is an equality row (MuJoCo ``CONNECT``) the constraint solver enforces on top of the joint tree.
+
+    - Integrator ``"discrete"``: MuJoCo's discrete step map solves the constraint rows in the effective metric
+      ``M - h df/dv`` (velocity-implicit actuator and joint damping included). Under ``implicitfast`` the rows are
+      solved with ``M`` alone and the implicit damping is applied afterwards with ``M - h df/dv``, so the constraint
+      impulse is computed for a step that is not the one taken: a velocity servo whose ``h kv`` exceeds the link
+      inertia (it reaches its target speed in one step) opens the loop by the whole impulse mismatch in that step,
+      whatever the equality stiffness.
+    - Equality reference: critical damping (``zeta = 1``) at the stiffest spring the discrete step resolves,
+      ``h^2 k imp = 1`` (MuJoCo's discrete reference-safety bound for spring rows). With ``k = 1 / (d_max^2 tc^2 zeta^2)``
+      and ``imp <= d_max`` the bound holds for every violation when ``tc = h / sqrt(d_max)``; ``d_max`` is each
+      row's own impedance (``solimp[1]``) and ``h`` the substep (sub-cycled calls take shorter steps, for which
+      the same ``tc`` is a softer, still resolvable spring).
+    """
+    if not any(bool(j.is_loop_closure) for j in md.joints):
+        return None
+    return {"integrator": "discrete", "eq_timeconst_h": float(pref.substep_dt_s), "eq_dampratio": 1.0}
 
 
 # ---------------------------------------------------------------------------
@@ -759,13 +782,40 @@ def _apply_joint_limit_solref(solver: Any, md: Any) -> None:
         pass
 
 
+def _apply_equality_solref(solver: Any, loop: Dict[str, Any]) -> None:
+    """Write the closed-loop equality reference of :func:`closed_loop_recipe` into every equality row.
+
+    ``tc = h / sqrt(d_max)`` per row, with ``d_max`` clamped to MuJoCo's impedance range exactly as the constraint
+    kernels clamp it.
+    """
+    import mujoco  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    mjw_model = getattr(solver, "mjw_model", None)
+    sr_wp = getattr(mjw_model, "eq_solref", None)
+    si_wp = getattr(mjw_model, "eq_solimp", None)
+    if sr_wp is None or si_wp is None or sr_wp.size == 0:
+        return
+    sr_np = sr_wp.numpy().copy()
+    d_max = np.clip(si_wp.numpy()[..., 1].astype(np.float64), mujoco.mjMINIMP, mujoco.mjMAXIMP)
+    sr_np[..., 0] = float(loop["eq_timeconst_h"]) / np.sqrt(d_max)
+    sr_np[..., 1] = float(loop["eq_dampratio"])
+    sr_wp.assign(sr_np)
+
+
 def instantiate_mujoco(engine: Any) -> Tuple[Any, Any]:
-    """Build ``SolverMuJoCo`` (MuJoCo contacts) for joint topologies ``SolverSteel`` does not implement."""
+    """Build ``SolverMuJoCo`` (MuJoCo contacts) for joint topologies ``SolverSteel`` does not implement.
+
+    Models with a closed kinematic loop take the step map and equality reference of :func:`closed_loop_recipe`;
+    every other model is built exactly as before (no integrator argument, equality rows untouched).
+    """
     import newton  # noqa: PLC0415
 
     m = engine.model
     mjc = mujoco_recipe(engine.metadata, engine.preference, use_mujoco_contacts=True)
     engine.mujoco_cfg = mjc
+    loop = closed_loop_recipe(engine.metadata, engine.preference)
+    loop_kw: Dict[str, Any] = {"integrator": loop["integrator"]} if loop is not None else {}
     solver = newton.solvers.SolverMuJoCo(
         m,
         iterations=mjc["iterations"],
@@ -773,9 +823,13 @@ def instantiate_mujoco(engine: Any) -> Tuple[Any, Any]:
         use_mujoco_contacts=mjc["use_mujoco_contacts"],
         njmax=mjc["njmax"],
         nconmax=mjc["nconmax"],
+        **loop_kw,
     )
     configure_mujoco_guards(solver)
     _apply_joint_limit_solref(solver, engine.metadata)
+    if loop is not None:
+        engine.mujoco_cfg = {**mjc, "closed_loop": dict(loop)}
+        _apply_equality_solref(solver, loop)
     pipe = None if mjc["use_mujoco_contacts"] else newton.CollisionPipeline(m)
     return solver, pipe
 

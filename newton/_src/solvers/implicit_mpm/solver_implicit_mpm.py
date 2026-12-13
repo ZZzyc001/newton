@@ -46,6 +46,7 @@ from .density_measurement import (
     make_shielded_contact_kernel,
     point_density_offset,
 )
+from .contact_solver_kernels import viscous_wall_drag
 from .pressure_multigrid import make_strain_node_coordinates_kernel, strain_row_activity
 from .implicit_mpm_model import ImplicitMPMModel
 from .particle_emitter import EmitterSpec, ParticleEmitter
@@ -339,6 +340,36 @@ def _resolve_solver_spec(
     return tuple(resolve_auto(solver_name) for solver_name in solvers)
 
 
+@fem.integrand
+def _integrate_material_volume(
+    s: fem.Sample, domain: fem.Domain, phi: fem.Field, inv_cell_volume: float, particle_flags: wp.array[wp.int32]
+):
+    """Active-particle volume against a velocity-node basis function, in cell volumes."""
+    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
+        return 0.0
+    return phi(s) * inv_cell_volume
+
+
+@fem.integrand
+def _integrate_material_moment(
+    s: fem.Sample, domain: fem.Domain, u: fem.Field, inv_cell_volume: float, particle_flags: wp.array[wp.int32]
+):
+    """Active-particle first volume moment (positions) against a velocity-node basis function, in cell volumes."""
+    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
+        return 0.0
+    return wp.dot(u(s), domain(s)) * inv_cell_volume
+
+
+@fem.integrand
+def _material_offset(s: fem.Sample, domain: fem.Domain, volume: fem.Field, moment: fem.Field):
+    """Material centroid seen at a collision node through the velocity basis, minus the node position (zero without
+    material)."""
+    v = volume(s)
+    if v > 0.0:
+        return moment(s) / v - domain(s)
+    return wp.vec3(0.0)
+
+
 class ImplicitMPMScratchpad:
     """Per-step spaces, fields, and temporaries for the implicit MPM solver."""
 
@@ -362,6 +393,11 @@ class ImplicitMPMScratchpad:
         self.divergence_trial = None
         self.fraction_field = None
         self.elastic_parameters_field = None
+        # Material volume / first moment on the velocity nodes and the material offset at the collision nodes (contact
+        # normal of collision nodes at a distance tie inside a collider, rasterized_collisions._orient_inside_tie)
+        self.material_volume_field = None
+        self.material_moment_field = None
+        self.collider_material_offset_field = None
 
         self.plastic_strain_delta_field = None
         self.elastic_strain_delta_field = None
@@ -387,6 +423,8 @@ class ImplicitMPMScratchpad:
         self.collider_velocity = None
         self.collider_friction = None
         self.collider_adhesion = None
+        self.collider_viscous_drag = None
+        self.collider_bilateral = None
 
         self.collider_matrix = wps.bsr_zeros(0, 0, block_type=float)
         self.transposed_collider_matrix = wps.bsr_zeros(0, 0, block_type=float)
@@ -612,6 +650,8 @@ class ImplicitMPMScratchpad:
                 self.elastic_parameters_field.rebind(elastic_parameters_space, vel_space_partition)
 
         self.velocity_field = velocity_space.make_field(space_partition=vel_space_partition)
+        self.material_volume_field = fem.make_discrete_field(fraction_space, space_partition=vel_space_partition)
+        self.material_moment_field = velocity_space.make_field(space_partition=vel_space_partition)
 
     def require_collision_space_fields(self):
         collision_basis = self._collision_basis
@@ -649,6 +689,7 @@ class ImplicitMPMScratchpad:
 
         self.impulse_field = collision_space.make_field(space_partition=collision_space_partition)
         self.collider_position_field = collision_space.make_field(space_partition=collision_space_partition)
+        self.collider_material_offset_field = collision_space.make_field(space_partition=collision_space_partition)
         self.collider_ids = wp.empty(collision_space_partition.node_count(), dtype=int)
 
     def require_strain_space_fields(self, transform_basis: bool):
@@ -780,10 +821,16 @@ class ImplicitMPMScratchpad:
 
     def release_temporaries(self):
         """Release previously allocated temporaries to the store."""
+        if self.collider_viscous_drag is not None:
+            self.collider_viscous_drag.release()
+            self.collider_viscous_drag = None
         self.inv_mass_matrix.release()
         self.collider_velocity.release()
         self.collider_friction.release()
         self.collider_adhesion.release()
+        if self.collider_bilateral is not None:
+            self.collider_bilateral.release()
+            self.collider_bilateral = None
         self.collider_node_volume.release()
         self.strain_node_particle_volume.release()
         self.unilateral_strain_offset.release()
@@ -2047,6 +2094,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # Grid-level closure of walls thinner than the node spacing (rasterized_collisions.close_thin_wall_contacts)
         # comes with the v1.1 wall treatment; off, the rasterization is unchanged
         self._thin_wall_closure = self._particle_wall_pushback or self._thin_wall_transfer_mask
+        # Contact normals of collision nodes at a distance tie inside a collider face their material
+        # (rasterized_collisions.orient_inside_tie_contacts), with two-sided (bilateral) normal constraints for
+        # sub-grid thin-wall interiors whose two opposite faces lie inside the node's dual cell [x - h/2, x + h/2]
+        self._orient_inside_ties = self._thin_wall_closure
         self._idp: PhaseFractionIDP | None = None
         if self._particle_wall_pushback or self._density_projection == "idp" or self._thin_wall_transfer_mask:
             self._idp = PhaseFractionIDP(
@@ -4310,6 +4361,43 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     outputs=[node_radii],
                 )
 
+            # Contact normals of nodes inside a collider (v1.1 wall treatment): grid-resolved opposite-exit ties
+            # face their material; sub-grid thin-wall interiors whose opposite faces both lie inside the dual cell
+            # [x - h/2, x + h/2] take a two-sided (bilateral) normal constraint.
+            if scratch.collider_bilateral is not None:
+                scratch.collider_bilateral.release()
+                scratch.collider_bilateral = None
+            material_offsets = None
+            if self._orient_inside_ties and not speculative and collider_node_count > 0:
+                fem.integrate(
+                    _integrate_material_volume,
+                    quadrature=pic,
+                    fields={"phi": scratch.fraction_test},
+                    values={"inv_cell_volume": inv_cell_volume, "particle_flags": self._mpm_model.particle_flags},
+                    output=scratch.material_volume_field.dof_values,
+                    temporary_store=self.temporary_store,
+                )
+                fem.integrate(
+                    _integrate_material_moment,
+                    quadrature=pic,
+                    fields={"u": scratch.velocity_test},
+                    values={"inv_cell_volume": inv_cell_volume, "particle_flags": self._mpm_model.particle_flags},
+                    output=scratch.material_moment_field.dof_values,
+                    temporary_store=self.temporary_store,
+                )
+                fem.interpolate(
+                    _material_offset,
+                    dest=scratch.collider_material_offset_field,
+                    at=scratch.collider_fraction_test.space_restriction,
+                    reduction="first",
+                    fields={"volume": scratch.material_volume_field, "moment": scratch.material_moment_field},
+                    temporary_store=self.temporary_store,
+                )
+                material_offsets = scratch.collider_material_offset_field.dof_values
+                scratch.collider_bilateral = fem.borrow_temporary(
+                    self.temporary_store, shape=(collider_node_count,), dtype=wp.int8
+                )
+
             # rasterize sdf and properties to grid
             rasterize_collider(
                 self._mpm_model.collider,
@@ -4332,6 +4420,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 contact_gap=self._collider_contact_gap,
                 node_radii=node_radii,
                 thin_wall_closure=self._thin_wall_closure,
+                node_material_offsets=material_offsets,
+                collider_bilateral=scratch.collider_bilateral,
             )
 
             # normal interpolation
@@ -4457,6 +4547,47 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     )
                 else:
                     self._recover_grid_contact_penetration(state_in, dt, fraction, scratch, pic, inv_cell_volume)
+
+            self._rasterize_viscous_wall_drag(dt, scratch, pic, inv_cell_volume)
+
+    def _rasterize_viscous_wall_drag(
+        self,
+        dt: float,
+        scratch: ImplicitMPMScratchpad,
+        pic: fem.PicQuadrature,
+        inv_cell_volume: float,
+    ):
+        """No-slip wall-shear coefficient of every contact row (``contact_solver_kernels.viscous_wall_shear``).
+
+        The row viscosity is the particle-volume integral of the particles' dynamic viscosity against the nonnegative
+        part of the row's collider shape function, in cell volumes (generic assembly, as the penetration recovery);
+        ``viscous_wall_drag`` turns it into the half-cell coefficient ``2 mu dt / (h/2)^2`` in place. Without viscous
+        material the coefficient array stays ``None`` and the contact solves are Coulomb only.
+        """
+        if scratch.collider_viscous_drag is not None:
+            scratch.collider_viscous_drag.release()
+            scratch.collider_viscous_drag = None
+        if not self._mpm_model.has_viscosity or scratch.collider_node_count == 0:
+            return
+        drag = fem.integrate(
+            integrate_particle_scalar,
+            quadrature=pic,
+            assembly="generic",
+            fields={"phi": scratch.collider_fraction_test},
+            values={
+                "inv_cell_volume": inv_cell_volume,
+                "particle_flags": self._mpm_model.particle_flags,
+                "values": self._mpm_model.material_parameters.viscosity,
+            },
+            output_dtype=float,
+            temporary_store=self.temporary_store,
+        )
+        wp.launch(
+            viscous_wall_drag,
+            dim=scratch.collider_node_count,
+            inputs=[drag, dt, self._mpm_model.voxel_size],
+        )
+        scratch.collider_viscous_drag = drag
 
     def _recover_grid_contact_penetration(
         self,
@@ -5265,6 +5396,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 colored_cell_rows=contact_cell_rows,
                 colored_velocity_nodes_per_cell=scratch.velocity_nodes_per_element,
                 collider_environment_offsets=scratch.collider_environment_offsets,
+                collider_viscous_drag=scratch.collider_viscous_drag,
+                collider_bilateral=scratch.collider_bilateral,
             )
 
             # Retain graph to avoid immediate CPU sync

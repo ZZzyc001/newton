@@ -118,6 +118,102 @@ def solve_coulomb_isotropic(
 
 
 @wp.func
+def viscous_wall_shear(u: wp.vec3, nor: wp.vec3, w: float, drag: float):
+    """No-slip wall shear of a liquid on the tangential relative velocity of a contact row, implicit in ``u``.
+
+    The impulse density of the shear over the step is ``lambda_t = -drag u_t`` (coefficient: :func:`viscous_wall_drag`).
+    Implicit in the new tangential velocity on the row's Delassus diagonal ``w`` (``u = u_free + w lambda``), the
+    step is the exact proximal point of the quadratic dissipation ``drag |u_t|^2 / 2``:
+    ``u_t <- u_t / (1 + w drag)``. Applied to the output of :func:`solve_coulomb_isotropic` (or
+    :func:`solve_coulomb_isotropic_bilateral`) it is the exact joint proximal step of Coulomb friction plus wall shear
+    (both act along the free tangential direction, so the minimizer is collinear with it). The fixed point of the
+    contact iteration satisfies ``lambda_t = -drag u_t`` whatever ``w``; ``w`` only sets the convergence rate. The
+    normal component is unchanged. ``drag <= 0`` (no liquid viscosity at the row, e.g. granular media) returns ``u``
+    unchanged, bit for bit.
+    """
+    if drag <= 0.0:
+        return u
+    u_n = wp.dot(u, nor)
+    u_t = u - u_n * nor
+    return u_n * nor + u_t / (1.0 + w * drag)
+
+
+@wp.func
+def contact_viscous_drag(viscous_drag: wp.array[float], i: int):
+    """Wall-shear coefficient of contact row ``i`` (:func:`viscous_wall_shear`); zero without the array."""
+    if viscous_drag:
+        return viscous_drag[i]
+    return 0.0
+
+
+@wp.kernel
+def viscous_wall_drag(node_viscosity: wp.array[float], dt: float, voxel_size: float):
+    """Turns the liquid viscosity of every contact row into the wall-shear coefficient of :func:`viscous_wall_shear`,
+    in place: ``drag = 2 mu_node dt / (h / 2)^2``.
+
+    Finite-cell derivation. A contact node on a wall carries the liquid of the half cell between the wall face and the
+    mid-plane to the next node, the liquid part of its dual cell: a layer of thickness ``h / 2`` whose mean velocity
+    is the node velocity ``u``. No slip at the wall face with a linear profile across the half cell makes ``u`` half
+    the velocity at the top of the layer, so the wall shear stress is ``tau = mu (2 u) / (h / 2)`` and, with the
+    wall area per unit layer volume ``1 / (h / 2)``, the momentum the wall takes per unit liquid volume over ``dt``
+    is ``2 mu dt u / (h / 2)^2``. ``mu_node`` is the particle-volume integral of the particles' dynamic viscosity
+    against the nonnegative part of the row's collider shape function, in cell volumes (``integrate_particle_scalar``),
+    i.e. the liquid viscosity times the row's liquid volume share, so the impulse per unit cell volume is
+    ``-drag u_t``. For a row whose share is filled with one liquid (mass ``rho V``, ``w = 1 / (rho V)``)
+    ``w drag = 2 nu dt / (h / 2)^2``: the implicit Euler step of the half-cell wall diffusion
+    ``du / dt = -2 nu u / (h / 2)^2``, independent of the wetted share (water at ``h = 16 mm``, ``dt = 1/240 s``:
+    ``1.3e-4`` per step, free slip in effect; a ``2 Pa s`` syrup at ``h = 10 mm``: ``0.67``, no slip). Rows without
+    viscous particles (granular media, ``mu = 0``) get ``drag = 0``.
+    """
+    i = wp.tid()
+    half_cell = 0.5 * voxel_size
+    # 2: wall velocity gradient of the linear half-cell profile over its mean (2 u / (h/2))
+    node_viscosity[i] = 2.0 * node_viscosity[i] * dt / (half_cell * half_cell)
+
+
+@wp.func
+def is_contact_bilateral(bilateral: wp.array[wp.int8], i: int):
+    """Whether contact row ``i`` enforces two-sided (bilateral) normal non-penetration."""
+    if bilateral:
+        return bilateral[i] != wp.int8(0)
+    return False
+
+
+@wp.func
+def project_on_friction_cone_bilateral(
+    mu: float,
+    nor: wp.vec3,
+    r: wp.vec3,
+):
+    """Projects a stress vector ``r`` onto the two-sided Coulomb cone ``|r_t| <= mu |r_n|``."""
+    r_n = wp.dot(r, nor)
+    r_t = r - r_n * nor
+    mu_rn = mu * wp.abs(r_n)
+    r_t_n2 = wp.length_sq(r_t)
+    if r_t_n2 > mu_rn * mu_rn:
+        r_t *= mu_rn / wp.sqrt(r_t_n2)
+    return r_n * nor + r_t
+
+
+@wp.func
+def solve_coulomb_isotropic_bilateral(
+    mu: float,
+    nor: wp.vec3,
+    u: wp.vec3,
+):
+    """Solves for the relative velocity of a two-sided (bilateral normal ``u . nor = 0``) Coulomb contact."""
+    u_n = wp.dot(u, nor)
+    u -= u_n * nor
+    tau = wp.length_sq(u)
+    alpha = mu * wp.abs(u_n)
+    if tau <= alpha * alpha:
+        u = wp.vec3(0.0)
+    else:
+        u *= 1.0 - alpha / wp.sqrt(tau)
+    return u
+
+
+@wp.func
 def filter_collider_impulse_warmstart(
     friction: float,
     nor: wp.vec3,
@@ -138,6 +234,7 @@ def apply_nodal_impulse_warmstart(
     collider_friction: wp.array[float],
     collider_normals: wp.array[wp.vec3],
     collider_adhesion: wp.array[float],
+    collider_bilateral: wp.array[wp.int8],
     inv_mass: wp.array[float],
     velocities: wp.array[wp.vec3],
     delta_impulse: wp.array[wp.vec3],
@@ -147,9 +244,15 @@ def apply_nodal_impulse_warmstart(
     """
     i = wp.tid()
 
-    impulse = filter_collider_impulse_warmstart(
-        collider_friction[i], collider_normals[i], collider_adhesion[i], collider_impulse[i]
-    )
+    if is_contact_bilateral(collider_bilateral, i):
+        if collider_friction[i] < 0.0:
+            impulse = wp.vec3(0.0)
+        else:
+            impulse = project_on_friction_cone_bilateral(collider_friction[i], collider_normals[i], collider_impulse[i])
+    else:
+        impulse = filter_collider_impulse_warmstart(
+            collider_friction[i], collider_normals[i], collider_adhesion[i], collider_impulse[i]
+        )
 
     collider_impulse[i] = impulse
     delta_impulse[i] = impulse
@@ -162,6 +265,8 @@ def solve_nodal_friction(
     inv_mass: wp.array[float],
     collider_friction: wp.array[float],
     collider_adhesion: wp.array[float],
+    collider_viscous_drag: wp.array[float],
+    collider_bilateral: wp.array[wp.int8],
     collider_normals: wp.array[wp.vec3],
     collider_inv_mass: wp.array[float],
     velocities: wp.array[wp.vec3],
@@ -177,8 +282,10 @@ def solve_nodal_friction(
     2. Calculates the relative velocity `u0` between the particle and collider,
        accounting for the existing impulse and adhesion.
     3. Computes the effective inverse mass `w` for the interaction.
-    4. Calls `solve_coulomb_isotropic` to determine the change in relative
-       velocity `u` due to friction.
+    4. Calls `solve_coulomb_isotropic` (or `solve_coulomb_isotropic_bilateral`
+       for two-sided sub-grid thin-wall interiors) to determine the change in
+       relative velocity `u` due to friction, then `viscous_wall_shear` for the
+       no-slip wall shear of a viscous liquid (null `collider_viscous_drag`: none).
     5. Calculates the change in impulse `delta_impulse` required to achieve this
        change in relative velocity.
     6. Updates the total impulse, particle velocity, and collider velocity.
@@ -198,7 +305,11 @@ def solve_nodal_friction(
 
     w = inv_mass[i] + collider_inv_mass[i]
 
-    u = solve_coulomb_isotropic(friction_coeff, n, u0 - (impulse[i] + collider_adhesion[i] * n) * w)
+    if is_contact_bilateral(collider_bilateral, i):
+        u = solve_coulomb_isotropic_bilateral(friction_coeff, n, u0 - impulse[i] * w)
+    else:
+        u = solve_coulomb_isotropic(friction_coeff, n, u0 - (impulse[i] + collider_adhesion[i] * n) * w)
+    u = viscous_wall_shear(u, n, w, contact_viscous_drag(collider_viscous_drag, i))
 
     delta_u = u - u0
     delta_lambda = delta_u / w
@@ -239,14 +350,21 @@ def apply_subgrid_impulse_warmstart(
     collider_friction: wp.array[float],
     collider_normals: wp.array[wp.vec3],
     collider_adhesion: wp.array[float],
+    collider_bilateral: wp.array[wp.int8],
     collider_impulse: wp.array[wp.vec3],
     delta_impulse: wp.array[wp.vec3],
 ):
     i = wp.tid()
 
-    impulse = filter_collider_impulse_warmstart(
-        collider_friction[i], collider_normals[i], collider_adhesion[i], collider_impulse[i]
-    )
+    if is_contact_bilateral(collider_bilateral, i):
+        if collider_friction[i] < 0.0:
+            impulse = wp.vec3(0.0)
+        else:
+            impulse = project_on_friction_cone_bilateral(collider_friction[i], collider_normals[i], collider_impulse[i])
+    else:
+        impulse = filter_collider_impulse_warmstart(
+            collider_friction[i], collider_normals[i], collider_adhesion[i], collider_impulse[i]
+        )
 
     collider_impulse[i] = impulse
     delta_impulse[i] = impulse
@@ -290,6 +408,8 @@ def solve_subgrid_friction(
     collider_mat_values: wp.array[float],
     collider_friction: wp.array[float],
     collider_adhesion: wp.array[float],
+    collider_viscous_drag: wp.array[float],
+    collider_bilateral: wp.array[wp.int8],
     collider_normals: wp.array[wp.vec3],
     collider_delassus_diagonal: wp.array[float],
     collider_velocities: wp.array[wp.vec3],
@@ -317,7 +437,11 @@ def solve_subgrid_friction(
 
     n = collider_normals[i]
 
-    u = solve_coulomb_isotropic(friction_coeff, n, u0 - (impulse[i] + collider_adhesion[i] * n) * w)
+    if is_contact_bilateral(collider_bilateral, i):
+        u = solve_coulomb_isotropic_bilateral(friction_coeff, n, u0 - impulse[i] * w)
+    else:
+        u = solve_coulomb_isotropic(friction_coeff, n, u0 - (impulse[i] + collider_adhesion[i] * n) * w)
+    u = viscous_wall_shear(u, n, w, contact_viscous_drag(collider_viscous_drag, i))
 
     delta_u = u - u0
     delta_lambda = delta_u / w
@@ -353,6 +477,7 @@ def _solve_cell_contacts_gs_generic(
     values: wp.array[float],
     friction: wp.array[float],
     adhesion: wp.array[float],
+    viscous_drag: wp.array[float],
     normal: wp.array[wp.vec3],
     diagonal: wp.array[float],
     boundary_velocity: wp.array[wp.vec3],
@@ -371,6 +496,7 @@ def _solve_cell_contacts_gs_generic(
                 u0 += values[b] * velocity[columns[b]]
             n = normal[i]
             u = solve_coulomb_isotropic(friction[i], n, u0 - (impulse[i] + adhesion[i] * n) * w)
+            u = viscous_wall_shear(u, n, w, contact_viscous_drag(viscous_drag, i))
             delta = (u - u0) / w
             impulse[i] += delta
             delta_impulse[i] = delta
@@ -393,6 +519,7 @@ def solve_cell_contacts_gs(
     values: wp.array[float],
     friction: wp.array[float],
     adhesion: wp.array[float],
+    viscous_drag: wp.array[float],
     normal: wp.array[wp.vec3],
     diagonal: wp.array[float],
     boundary_velocity: wp.array[wp.vec3],
@@ -422,6 +549,7 @@ def solve_cell_contacts_gs(
             values,
             friction,
             adhesion,
+            viscous_drag,
             normal,
             diagonal,
             boundary_velocity,
@@ -458,6 +586,7 @@ def solve_cell_contacts_gs(
             u0 = wp.vec3(wp.dot(weights, vx), wp.dot(weights, vy), wp.dot(weights, vz)) - boundary_velocity[i]
             n = normal[i]
             u = solve_coulomb_isotropic(friction[i], n, u0 - (impulse[i] + adhesion[i] * n) * w)
+            u = viscous_wall_shear(u, n, w, contact_viscous_drag(viscous_drag, i))
             delta = (u - u0) / w
             impulse[i] += delta
             delta_impulse[i] = delta
@@ -481,6 +610,8 @@ class ColoredContacts:
     values: wp.array[float]
     friction: wp.array[float]
     adhesion: wp.array[float]
+    viscous_drag: wp.array[float]
+    """No-slip wall-shear coefficient per row (:func:`viscous_wall_shear`); null without viscous liquids."""
     normal: wp.array[wp.vec3]
     diagonal: wp.array[float]
     boundary_velocity: wp.array[wp.vec3]
@@ -508,6 +639,7 @@ def make_solve_colored_cell_contacts(nodes_per_cell: int):
             contacts.values,
             contacts.friction,
             contacts.adhesion,
+            contacts.viscous_drag,
             contacts.normal,
             contacts.diagonal,
             contacts.boundary_velocity,

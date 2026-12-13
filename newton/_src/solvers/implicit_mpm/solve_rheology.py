@@ -712,6 +712,11 @@ class CollisionData:
     colored_cell_rows: wp.array[int] | None = None
     colored_velocity_nodes_per_cell: int = 0
     collider_environment_offsets: wp.array[int] | None = None
+    collider_viscous_drag: wp.array[float] | None = None
+    """Per-node no-slip wall-shear coefficient of the liquid in contact (``contact_solver_kernels.viscous_wall_shear``),
+    or ``None`` without viscous materials."""
+    collider_bilateral: wp.array[wp.int8] | None = None
+    """Per-node two-sided thin-wall normal flag, or ``None`` when all contacts are unilateral."""
 
 
 class _DelassusOperator:
@@ -1217,6 +1222,8 @@ class _GaussSeidelSolver(_RheologySolver):
             self.contacts.values = c.collider_mat.values
             self.contacts.friction = c.collider_friction
             self.contacts.adhesion = c.collider_adhesion
+            if c.collider_viscous_drag is not None:
+                self.contacts.viscous_drag = c.collider_viscous_drag
             self.contacts.normal = c.collider_normals
             self.contacts.diagonal = contact_solver.collider_delassus_diagonal
             self.contacts.boundary_velocity = c.collider_velocities
@@ -1924,6 +1931,8 @@ class _NodalContactSolver(_ContactSolver):
                 self.momentum.inv_volume,
                 self.collision.collider_friction,
                 self.collision.collider_adhesion,
+                self.collision.collider_viscous_drag,
+                self.collision.collider_bilateral,
                 self.collision.collider_normals,
                 self.collider_inv_mass,
                 self.momentum.velocity,
@@ -1944,6 +1953,7 @@ class _NodalContactSolver(_ContactSolver):
                 self.collision.collider_friction,
                 self.collision.collider_normals,
                 self.collision.collider_adhesion,
+                self.collision.collider_bilateral,
                 self.momentum.inv_volume,
                 self.momentum.velocity,
                 self.delta_impulse,
@@ -2029,6 +2039,8 @@ class _SubgridContactSolver(_ContactSolver):
                     self.collision.collider_mat.values,
                     self.collision.collider_friction,
                     self.collision.collider_adhesion,
+                    self.collision.collider_viscous_drag,
+                    self.collision.collider_bilateral,
                     self.collision.collider_normals,
                     self.collider_delassus_diagonal,
                     self.collision.collider_velocities,
@@ -2046,6 +2058,7 @@ class _SubgridContactSolver(_ContactSolver):
                 self.collision.collider_friction,
                 self.collision.collider_normals,
                 self.collision.collider_adhesion,
+                self.collision.collider_bilateral,
                 self.collision.collider_impulse,
                 self.delta_impulse,
             ],

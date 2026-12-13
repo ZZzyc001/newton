@@ -500,6 +500,303 @@ def project_outside_collider(
     velocity_gradients_out[i] = vel_grad
 
 
+_FLOAT32_EPSILON = wp.constant(1.1920929e-07)
+"""Machine epsilon of float32 (2^-23)."""
+
+_TIE_ROUNDING_ULPS = wp.constant(4.0)
+"""Rounding budget, in ulps of the coordinate scale, of the difference of two distances that are equal in exact
+arithmetic (each a float32 closest-point or ray distance with about one ulp of the scale of error from the coordinates
+and one from the evaluation: two ulps per distance, four for the difference)."""
+
+
+_SAME_EXIT_COSINE = wp.constant(0.70710678)
+"""cos 45 degrees: half the 90 degrees between distinct candidate exits of :func:`_orient_inside_tie` (the six frame
+axes). A tied ray leaves perpendicular to its face (at the angle a from the face normal it would travel depth / cos a,
+beyond the tie), so a direction within 45 degrees of a tied axis leaves through that axis' face, and two exits within
+45 degrees of each other are one exit."""
+
+
+@wp.func
+def _collider_point_velocity(
+    collider: Collider,
+    collider_id: int,
+    mesh_velocity: wp.vec3,
+    point_local: wp.vec3,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    dt: float,
+):
+    """World velocity of a collider surface point given in the collider frame (the formula of :func:`collision_sdf`)."""
+    velocity = mesh_velocity
+    body_id = collider.collider_body_index[collider_id]
+    if body_id >= 0:
+        b_xform = body_q[body_id]
+        b_rot = wp.transform_get_rotation(b_xform)
+        velocity = wp.quat_rotate(b_rot, velocity)
+        if body_q_prev:
+            point_world = wp.transform_point(b_xform, point_local)
+            point_world_prev = wp.transform_point(body_q_prev[body_id], point_local)
+            velocity += (point_world - point_world_prev) / dt
+        if body_qd:
+            b_v = wp.spatial_top(body_qd[body_id])
+            b_w = wp.spatial_bottom(body_qd[body_id])
+            com_offset_cur = wp.quat_rotate(b_rot, point_local - collider.body_com[body_id])
+            ang_vel = wp.length(b_w)
+            angle_delta = ang_vel * dt
+            if angle_delta > _SMALL_ANGLE_EPS:
+                b_rot_delta = wp.quat_from_axis_angle(b_w / ang_vel, angle_delta)
+                com_offset_next = wp.quat_rotate(b_rot_delta, com_offset_cur)
+                velocity += b_v + (com_offset_next - com_offset_cur) / dt
+            else:
+                velocity += b_v + wp.cross(b_w, com_offset_cur)
+    return velocity
+
+
+@wp.func
+def _exit_key(direction: wp.vec3):
+    """Device-independent order of exit directions without material: z first, then y, then x, positive before
+    negative (a strict order of the six axis directions)."""
+    return 4.0 * direction[2] + 2.0 * direction[1] + direction[0]
+
+
+@wp.func
+def _dual_cell_flanks_outside(
+    x: wp.vec3,
+    direction: wp.vec3,
+    x_local: wp.vec3,
+    dir_local: wp.vec3,
+    half_cell: float,
+    tolerance: float,
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    collider_id: int,
+):
+    """Whether both flanking S2 dual-cell points ``x +/- (h/2) direction`` lie strictly outside ``collider_id``.
+
+    Enforces the exact finite-cell criterion for a sub-grid thin-wall interior node: opposing faces at distances
+    ``< h/2`` along ``+/-direction`` belong to a thin wall (rather than internal end-caps of overlapping compound
+    primitives such as hollow-cylinder box staves) if and only if both flanking S2 points lie strictly outside the
+    solid. Checks both the collider SDF (``sdf > tolerance``) and an outward mesh ray from each flanking point:
+    if a flanking point lies inside an overlapping primitive whose internal end-cap is closer than its exterior,
+    the outward ray exits that primitive (``dot(face_normal, ray_dir) > 0``) rather than missing or entering a wall.
+    """
+    qr_p, sdf_p, _gp, _vp, _cp, _mp = _query_collider_sdf(x + half_cell * direction, collider, body_q, collider_id)
+    if qr_p and sdf_p <= tolerance:
+        return False
+    qr_m, sdf_m, _gm, _vm, _cm, _mm = _query_collider_sdf(x - half_cell * direction, collider, body_q, collider_id)
+    if qr_m and sdf_m <= tolerance:
+        return False
+    mesh = collider.collider_mesh[collider_id]
+    ray_p = wp.mesh_query_ray(mesh, x_local + half_cell * dir_local, dir_local, _INFINITY)
+    if ray_p.result and wp.dot(wp.mesh_eval_face_normal(mesh, ray_p.face), dir_local) > 0.0:
+        return False
+    ray_m = wp.mesh_query_ray(mesh, x_local - half_cell * dir_local, -dir_local, _INFINITY)
+    if ray_m.result and wp.dot(wp.mesh_eval_face_normal(mesh, ray_m.face), -dir_local) > 0.0:
+        return False
+    return True
+
+
+@wp.func
+def _orient_inside_tie(
+    x: wp.vec3,
+    sdf: float,
+    normal: wp.vec3,
+    velocity: wp.vec3,
+    collider_id: int,
+    material_id: int,
+    material_offset: wp.vec3,
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    voxel_size: float,
+    dt: float,
+):
+    """Orient grid-resolved opposite-exit ties and classify sub-grid thin-wall interior contacts.
+
+    Finite-cell boundary classification around the node's dual cell ``[x - h/2, x + h/2]`` (``half_cell = h / 2``):
+
+    1. **Sub-grid thin-wall interior** (both opposite faces of the solid lie strictly inside the dual cell:
+       ``depth < h/2 - tol`` and the opposing back face along ``-n`` is also at distance ``< h/2 - tol``):
+       both flanking S2 nodes ``x +/- (h/2) n`` lie outside the solid on opposite sides and are closed by
+       :func:`close_thin_wall_contacts` with opposing normals ``+/-n``. A unilateral contact at ``x`` admits a
+       checkerboard zero-mode ``(+V, -V, +V)`` on whichever side its normal faces. Enforcing non-penetration from
+       both faces inside the dual cell constrains the normal relative velocity bilaterally (``u . n = 0``), with
+       the normal canonicalized by :func:`_exit_key` when opposite faces are tied (CPU == CUDA, L/R symmetric).
+    2. **Grid-resolved slab mid-plane** (opposite faces tied at ``depth >= h/2 - tol``, so local wall thickness
+       ``2 * depth >= h`` and the two faces lie in separate cells where :func:`close_thin_wall_contacts` is
+       inactive): orient the unilateral contact normal toward ``material_offset`` (fallback :func:`_exit_key`),
+       making CPU and CUDA agree unconditionally (e.g. a one-cell-thick floor slab faces the liquid above it).
+    3. **All other inside nodes** (single closest exit of a resolved solid, or 90-degree outer box corners without
+       opposing exits): kept bit for bit as rasterized.
+
+    Returns ``(sdf, normal, velocity, material_id, changed, bilateral)``.
+    """
+    depth = -(sdf + collider.material_thickness[material_id])
+    if depth <= 0.0:
+        return sdf, normal, velocity, material_id, False, False
+    mesh = collider.collider_mesh[collider_id]
+    body_id = collider.collider_body_index[collider_id]
+    X = wp.transform_identity()
+    if body_id >= 0:
+        X = body_q[body_id]
+    X_inv = wp.transform_inverse(X)
+    x_local = wp.transform_point(X_inv, x)
+    # Coordinate scale of the rounding: the node in world and collider frames (the local point and the material
+    # offset are computed from world coordinates), the depth, and the grid spacing
+    scale = wp.max(
+        wp.max(wp.max(wp.abs(x[0]), wp.abs(x[1])), wp.max(wp.abs(x[2]), wp.max(depth, voxel_size))),
+        wp.max(wp.max(wp.abs(x_local[0]), wp.abs(x_local[1])), wp.abs(x_local[2])),
+    )
+    tolerance = _TIE_ROUNDING_ULPS * _FLOAT32_EPSILON * scale
+    # A node within the rounding of the surface is on it, not inside: no exit to choose
+    if depth <= tolerance:
+        return sdf, normal, velocity, material_id, False, False
+    half_cell = 0.5 * voxel_size
+    has_material = wp.length_sq(material_offset) > 0.0
+    normal_local = wp.normalize(wp.transform_vector(X_inv, normal))
+    tied_axes = int(0)
+    tied_rep_pos = bool(False)
+    tied_rep_neg = bool(False)
+    exits = int(0)
+    best_score = float(0.0)
+    best_key = float(0.0)
+    best_direction = normal
+    best_t = depth
+    best_face = int(-1)
+    best_u = float(0.0)
+    best_v = float(0.0)
+    for c in range(8):
+        # 0..5: +x, -x, +y, -y, +z, -z of the collider frame; 6: the reported exit; 7: its opposite
+        direction_local = wp.vec3(0.0)
+        counted = bool(False)
+        if c < 6:
+            axis = c // 2
+            sign = wp.where(c % 2 == 0, 1.0, -1.0)
+            direction_local = wp.vec3(
+                wp.where(axis == 0, sign, 0.0), wp.where(axis == 1, sign, 0.0), wp.where(axis == 2, sign, 0.0)
+            )
+        else:
+            direction_local = wp.where(c == 6, normal_local, -normal_local)
+            # Same face as a tied axis within 45 degrees (at most one axis is)
+            axis = int(0)
+            if wp.abs(direction_local[1]) > wp.abs(direction_local[axis]):
+                axis = 1
+            if wp.abs(direction_local[2]) > wp.abs(direction_local[axis]):
+                axis = 2
+            if wp.abs(direction_local[axis]) > _SAME_EXIT_COSINE:
+                bit = 2 * axis + wp.where(direction_local[axis] > 0.0, 0, 1)
+                counted = ((tied_axes >> bit) & 1) == 1
+                if counted:
+                    if c == 6:
+                        tied_rep_pos = True
+                    else:
+                        tied_rep_neg = True
+        if not counted:
+            ray = wp.mesh_query_ray(mesh, x_local, direction_local, depth + tolerance)
+            if ray.result:
+                if ray.t > tolerance and wp.abs(ray.t - depth) <= tolerance:
+                    if c < 6:
+                        tied_axes = tied_axes | (1 << c)
+                    elif c == 6:
+                        tied_rep_pos = True
+                    else:
+                        tied_rep_neg = True
+                    exits += 1
+                    direction = wp.normalize(wp.transform_vector(X, direction_local))
+                    score = wp.dot(direction, material_offset)
+                    key = _exit_key(direction)
+                    better = exits == 1
+                    if not better:
+                        # Alignments within their rounding (two offsets, each rounded like a coordinate) are equal
+                        if has_material and wp.abs(score - best_score) > 2.0 * tolerance:
+                            better = score > best_score
+                        else:
+                            better = key > best_key
+                    if better:
+                        best_score = score
+                        best_key = key
+                        best_direction = direction
+                        best_t = ray.t
+                        best_face = ray.face
+                        best_u = ray.u
+                        best_v = ray.v
+
+    opp_axis_mask = (tied_axes & (tied_axes >> 1)) & 0x15
+    has_opposite = (opp_axis_mask != 0) or (tied_rep_pos and tied_rep_neg)
+    if has_opposite:
+        if depth < half_cell - tolerance:
+            # Sub-grid thin-wall mid-plane: choose the opposite-tied normal canonically (CPU == CUDA) and mark bilateral
+            canon_local = normal_local
+            if (opp_axis_mask & 0x10) != 0:
+                canon_local = wp.vec3(0.0, 0.0, 1.0)
+            elif (opp_axis_mask & 0x04) != 0:
+                canon_local = wp.vec3(0.0, 1.0, 0.0)
+            elif (opp_axis_mask & 0x01) != 0:
+                canon_local = wp.vec3(1.0, 0.0, 0.0)
+            else:
+                d_pos = wp.normalize(wp.transform_vector(X, normal_local))
+                canon_local = wp.where(_exit_key(d_pos) >= 0.0, normal_local, -normal_local)
+            canon_direction = wp.normalize(wp.transform_vector(X, canon_local))
+            if not _dual_cell_flanks_outside(
+                x, canon_direction, x_local, canon_local, half_cell, tolerance, collider, body_q, collider_id
+            ):
+                return sdf, normal, velocity, material_id, False, False
+            if wp.dot(canon_direction, normal) > _SAME_EXIT_COSINE:
+                return sdf, normal, velocity, material_id, False, True
+            ray = wp.mesh_query_ray(mesh, x_local, canon_local, depth + tolerance)
+            if not ray.result:
+                return sdf, normal, velocity, material_id, False, True
+            local_material = collider.face_material_index[collider.collider_face_offset[collider_id] + ray.face]
+            local_material = wp.clamp(local_material, 0, collider.collider_material_count[collider_id] - 1)
+            exit_material = collider.collider_material_offset[collider_id] + local_material
+            exit_point = x_local + ray.t * canon_local
+            exit_velocity = _collider_point_velocity(
+                collider,
+                collider_id,
+                wp.mesh_eval_velocity(mesh, ray.face, ray.u, ray.v),
+                exit_point,
+                body_q,
+                body_qd,
+                body_q_prev,
+                dt,
+            )
+            return -ray.t - collider.material_thickness[exit_material], canon_direction, exit_velocity, exit_material, True, True
+        # Grid-resolved solid slab mid-plane (2 * depth >= h): orient unilaterally toward material
+        if exits < 2 or wp.dot(best_direction, normal) > _SAME_EXIT_COSINE:
+            return sdf, normal, velocity, material_id, False, False
+        local_material = collider.face_material_index[collider.collider_face_offset[collider_id] + best_face]
+        local_material = wp.clamp(local_material, 0, collider.collider_material_count[collider_id] - 1)
+        exit_material = collider.collider_material_offset[collider_id] + local_material
+        exit_point = x_local + best_t * wp.transform_vector(X_inv, best_direction)
+        exit_velocity = _collider_point_velocity(
+            collider,
+            collider_id,
+            wp.mesh_eval_velocity(mesh, best_face, best_u, best_v),
+            exit_point,
+            body_q,
+            body_qd,
+            body_q_prev,
+            dt,
+        )
+        return -best_t - collider.material_thickness[exit_material], best_direction, exit_velocity, exit_material, True, False
+
+    # Off-center node strictly inside a sub-grid thin wall: both opposite faces lie inside the dual cell [x-h/2, x+h/2]
+    # and strictly away from the node (ray_back.t > tolerance rejects zero-distance coplanar seams between abutting boxes),
+    # and both flanking S2 points x +/- (h/2) n lie strictly outside the collider (rejects overlapping compound staves)
+    if depth < half_cell - tolerance:
+        ray_back = wp.mesh_query_ray(mesh, x_local, -normal_local, half_cell)
+        if ray_back.result and ray_back.t > tolerance and ray_back.t < half_cell - tolerance:
+            if wp.dot(wp.mesh_eval_face_normal(mesh, ray_back.face), normal_local) < 0.0:
+                if _dual_cell_flanks_outside(
+                    x, normal, x_local, normal_local, half_cell, tolerance, collider, body_q, collider_id
+                ):
+                    return sdf, normal, velocity, material_id, False, True
+
+    return sdf, normal, velocity, material_id, False, False
+
+
 @wp.kernel
 def rasterize_collider_kernel(
     collider: Collider,
@@ -603,6 +900,70 @@ def rasterize_collider_kernel(
     if speculative and dt > 0.0:
         sdf_vel -= (wp.max(sdf - stop, 0.0) / dt) * sdf_gradient
     collider_velocity[i] = sdf_vel
+
+
+@wp.kernel
+def orient_inside_tie_contacts(
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    voxel_size: float,
+    dt: float,
+    node_positions: wp.array[wp.vec3],
+    node_environment_offsets: wp.array[int],
+    node_volumes: wp.array[float],
+    node_material_offsets: wp.array[wp.vec3],
+    collider_sdf: wp.array[float],
+    collider_velocity: wp.array[wp.vec3],
+    collider_normals: wp.array[wp.vec3],
+    collider_friction: wp.array[float],
+    collider_adhesion: wp.array[float],
+    collider_ids: wp.array[int],
+    collider_bilateral: wp.array[wp.int8],
+):
+    """Apply :func:`_orient_inside_tie` to active grid contacts inside colliders."""
+    i = wp.tid()
+    if collider_bilateral:
+        collider_bilateral[i] = wp.int8(0)
+    if collider_ids[i] < 0 or collider_sdf[i] >= 0.0:
+        return
+    x = node_positions[i]
+    environment = int(_ALL_COLLIDER_WORLDS)
+    if node_environment_offsets:
+        environment = environment_from_offsets(i, node_environment_offsets)
+    sdf, normal, velocity, collider_id, material_id = collision_sdf(
+        x, environment, collider, body_q, body_qd, body_q_prev, dt
+    )
+    if collider_id != collider_ids[i]:
+        return
+    tie_sdf, tie_normal, tie_velocity, tie_material, changed, bilateral = _orient_inside_tie(
+        x,
+        sdf,
+        normal,
+        velocity,
+        collider_id,
+        material_id,
+        node_material_offsets[i],
+        collider,
+        body_q,
+        body_qd,
+        body_q_prev,
+        voxel_size,
+        dt,
+    )
+    if bilateral:
+        if collider_bilateral:
+            collider_bilateral[i] = wp.int8(1)
+        collider_adhesion[i] = 0.0
+    if not changed:
+        return
+    collider_sdf[i] = tie_sdf
+    collider_normals[i] = tie_normal
+    collider_velocity[i] = tie_velocity
+    collider_friction[i] = collider.material_friction[tie_material]
+    if not bilateral:
+        collider_adhesion[i] = collider.material_adhesion[tie_material] * dt * node_volumes[i] / voxel_size
 
 
 @wp.kernel
@@ -1527,6 +1888,8 @@ def rasterize_collider(
     contact_gap: float = 0.0,
     node_radii: wp.array | None = None,
     thin_wall_closure: bool = False,
+    node_material_offsets: wp.array | None = None,
+    collider_bilateral: wp.array | None = None,
 ):
     """Rasterize collider signed-distance, normals, velocity, and material onto grid nodes.
 
@@ -1558,6 +1921,9 @@ def rasterize_collider(
             Point contacts pass the radius of their particle, so particles rest on their surface.
         thin_wall_closure: Also close the contacts of nodes next to walls thinner than the node spacing
             (:func:`close_thin_wall_contacts`).
+        node_material_offsets: Per-node material centroid minus node position (collision nodes), orienting the
+            contact normal of nodes at a distance tie inside a collider (:func:`_orient_inside_tie`); ``None`` keeps
+            the closest-point query's face.
     """
     collision_node_count = collider_position_field.dof_values.shape[0]
 
@@ -1601,6 +1967,33 @@ def rasterize_collider(
             collider_ids,
         ],
     )
+
+    if node_material_offsets is not None and not _is_speculative(collider_position_field) and node_radii is None:
+        wp.launch(
+            orient_inside_tie_contacts,
+            dim=collision_node_count,
+            inputs=[
+                collider,
+                body_q,
+                body_qd,
+                body_q_prev,
+                voxel_size,
+                dt,
+                collider_position_field.dof_values,
+                node_environment_offsets,
+                collider_node_volume,
+                node_material_offsets,
+            ],
+            outputs=[
+                collider_distance_field.dof_values,
+                collider_velocity,
+                collider_normal_field.dof_values,
+                collider_friction,
+                collider_adhesion,
+                collider_ids,
+                collider_bilateral,
+            ],
+        )
 
     if thin_wall_closure:
         wp.launch(

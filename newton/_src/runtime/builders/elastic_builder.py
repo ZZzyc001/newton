@@ -435,18 +435,94 @@ def rigid_approach_speed(md: Any, p: Any, body: Any) -> float:
     return float(math.sqrt(v_n * v_n + 2.0 * g_n * max(best_d, 0.0)))
 
 
-def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
+def _rigid_contact_patch_count(
+    kind: int,
+    pos: Sequence[float],
+    quat_xyzw: Sequence[float],
+    dims: Sequence[float],
+    surf_pts: Any,
+    surf_off: Any,
+    surf_dhat: Any,
+    gravity_dir: Sequence[float],
+) -> int:
+    """Deformable surface vertices covered by a rigid obstacle's gravity-projected contact footprint.
+
+    Projects the upward-facing deformable surface vertices along ``gravity_dir`` onto the obstacle's horizontal
+    cross-section (within each vertex's offset barrier layer ``offset + d_hat``). If the rigid body starts
+    horizontally offset from the deformable (e.g. on an approach ramp), evaluates the footprint at the surface
+    centroid so corner clearance cannot artificially shrink the support count to 1."""
+    import numpy as np  # noqa: PLC0415
+
+    from ...solvers.elastic_ogc.ogc_contact import eval_obstacle_sdf_batch_cpu  # noqa: PLC0415
+
+    if len(surf_pts) == 0:
+        return 1
+    g_hat = np.asarray(gravity_dir, dtype=np.float64).reshape(3)
+    gn = float(np.linalg.norm(g_hat))
+    if gn <= 0.0:
+        return 1
+    g_hat = g_hat / gn
+    pos_a = np.asarray(pos, dtype=np.float64).reshape(3)
+    quat_a = np.asarray(quat_xyzw, dtype=np.float64).reshape(4)
+    dims_a = np.asarray(dims, dtype=np.float64).reshape(3)
+    p_proj = surf_pts - np.outer((surf_pts - pos_a) @ g_hat, g_hat)
+    d_dir, _ = eval_obstacle_sdf_batch_cpu(kind, p_proj, pos_a, quat_a, dims_a)
+    n_dir = int(np.count_nonzero((d_dir - surf_off) <= surf_dhat))
+    if n_dir > 0:
+        return n_dir
+    pos_c = surf_pts.mean(axis=0)
+    p_proj_c = surf_pts - np.outer((surf_pts - pos_c) @ g_hat, g_hat)
+    d_c, _ = eval_obstacle_sdf_batch_cpu(kind, p_proj_c, pos_c, quat_a, dims_a)
+    return max(1, int(np.count_nonzero((d_c - surf_off) <= surf_dhat)))
+
+
+def rigid_block_recipe(
+    md: Any,
+    pref: Any,
+    *,
+    verts_by_df: Optional[Sequence[Any]] = None,
+    contact_recipe: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     """Rigid-block bodies, body-attached obstacles and rigid-static barrier parameters (or ``None``)."""
     layout = routing.rigid_block_layout(md)
     if not layout:
         return None
+    import numpy as np  # noqa: PLC0415
+
     from ...solvers.elastic_ogc.rigid_block import RigidBlockBody  # noqa: PLC0415
 
     op = _physics()
     tol = float(pref.conservation_tol)
     h = float(pref.substep_dt_s)
+    g_vec = np.asarray(md.gravity, dtype=np.float64).reshape(3)
     g = float(md.gravity_magnitude)
     gamma_one = op.contact_gamma(tol, two_sided=False)
+    # Upward-facing surface vertices & barrier layers of the deformables (for load-scaled rigid-deformable stiffness)
+    surf_pts = np.zeros((0, 3), dtype=np.float64)
+    surf_off = np.zeros(0, dtype=np.float64)
+    surf_dhat = np.zeros(0, dtype=np.float64)
+    if verts_by_df is not None and contact_recipe is not None and g > 0.0:
+        g_hat = g_vec / g
+        pts_parts, off_parts, dh_parts = [], [], []
+        for df, v, rec in zip(md.deformables, verts_by_df, contact_recipe["per_deformable"]):
+            if v is None or len(v) == 0:
+                continue
+            pts = np.asarray(v, dtype=np.float64).reshape(-1, 3)
+            dh = float(rec["d_hat"])
+            if df.is_cloth_family:
+                sel = pts
+            else:
+                idx = op.boundary_vertices(len(pts), tets=df.tets, hexes=df.hexes)
+                bv = pts[idx] if len(idx) > 0 else pts
+                h_up = bv @ (-g_hat)
+                sel = bv[h_up >= h_up.max() - dh]
+            pts_parts.append(sel)
+            off_parts.append(np.full(len(sel), float(rec["offset"]), dtype=np.float64))
+            dh_parts.append(np.full(len(sel), dh, dtype=np.float64))
+        if pts_parts:
+            surf_pts = np.vstack(pts_parts)
+            surf_off = np.concatenate(off_parts)
+            surf_dhat = np.concatenate(dh_parts)
     slot = {rec["prim"]: k for k, rec in enumerate(layout)}
     bodies, obstacles = [], []
     d_hat_b, k_b, rmin_b, epsv_b = [], [], [], []
@@ -470,8 +546,12 @@ def rigid_block_recipe(md: Any, pref: Any) -> Optional[Dict[str, Any]]:
             inertia=op.solid_inertia(shape, dims, m), shape=shape, dims=dims, mu=float(p.mu),
         ))
         kind = {"box": 1, "sphere": 2, "capsule": 3}[shape]
+        k_obs = 0.0
+        if len(surf_pts) > 0 and m > 0.0 and g > 0.0:
+            n_patch = _rigid_contact_patch_count(kind, p.pos[:3], _quat_xyzw(p), dims, surf_pts, surf_off, surf_dhat, g_vec)
+            k_obs = op.barrier_stiffness(tol, g, m, n_patch)
         obstacles.append({"kind": kind, "body": len(bodies) - 1, "pos": (0.0, 0.0, 0.0), "quat": (0.0, 0.0, 0.0, 1.0),
-                          "dims": dims, "mu": float(p.mu)})
+                          "dims": dims, "mu": float(p.mu), "k": float(k_obs)})
         L = max(abs(float(v)) for v in p.pos[:3]) + max(p.char_extents())
         v_b = rigid_approach_speed(md, p, bodies[-1])
         dh = op.solid_barrier_distance(g, h, L, tol, v_b, gamma_one)
@@ -664,7 +744,7 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
 
     # Contact, rigid block, Newton template and integrator (all derived)
     cc = ogc_contact_recipe(md, pref, verts_by_df=verts_by_df, mass_by_df=mass_by_df)
-    rbr = rigid_block_recipe(md, pref) if coupled_rigid else None
+    rbr = rigid_block_recipe(md, pref, verts_by_df=verts_by_df, contact_recipe=cc) if coupled_rigid else None
     has_contact = bool(cc["has_obstacles"] or cc["want_self_contact"] or rbr is not None)
     two_sided = bool(cc["want_self_contact"] or rbr is not None)
     its = newton_template_recipe(md, pref, has_contact=has_contact, two_sided=two_sided, verts_by_df=verts_by_df)
@@ -727,12 +807,18 @@ def instantiate_elastic_ogc(engine: Any, *, coupled_rigid: bool) -> Any:
     regions = []
     betas = []
     n_v = len(verts0)
+    n_cloth = max(1, sum(1 for df in deforms if df.is_cloth_family))
+    carried_rb_mass = (
+        sum(float(b.mass) for b in rbr["bodies"] if b.joint == "free") / float(n_cloth)
+        if rbr is not None else 0.0
+    )
     v_par = {k: np.zeros(n_v, dtype=np.float32) for k in ("offset", "mu", "d_hat", "k", "r_min", "eps_v")}
     for df, v, mdf, rec in zip(deforms, verts_by_df, mass_by_df, cc["per_deformable"]):
         ext = deformable_extents(df, v)
         areal = None
         if df.is_cloth_family and ext is not None and ext[0] * ext[1] > 0.0:
-            areal = max(float(df.density_kg_m3) * float(df.thickness_m), mdf / (ext[0] * ext[1]))
+            # Lump carried mass (end masses + free rigid-block payloads) into the sheet's effective areal mass
+            areal = max(float(df.density_kg_m3) * float(df.thickness_m), (mdf + carried_rb_mass) / (ext[0] * ext[1]))
         beta = op.rayleigh_beta(float(df.damping_ratio), deformable_first_mode(df, ext, areal, float(md.gravity_magnitude)))
         betas.append(beta)
         E, nu, t = float(df.youngs_modulus_pa), float(df.poissons_ratio), float(df.thickness_m)

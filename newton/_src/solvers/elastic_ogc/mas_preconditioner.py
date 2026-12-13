@@ -278,12 +278,124 @@ def _get_mas_kernels():
         base = c * block_dim + s * 3
         z_fine[i] = z_fine[i] + wp.vec3(sol_level[base + 0], sol_level[base + 1], sol_level[base + 2])
 
+    @wp.kernel
+    def _gather_bsr_to_level_blocks_kernel(
+        bsr_blocks: wp.array[wp.mat33],
+        map_ptr: wp.array[int],
+        map_idx: wp.array[int],
+        cluster_size: int,
+        block_dim: int,
+        level_blocks: wp.array[float],
+    ):
+        """Gather intra-cluster 3x3 blocks from the static BSR matrix (zero float atomics)."""
+        c, sa, sb = wp.tid()
+        slot = (c * cluster_size + sa) * cluster_size + sb
+        p0 = map_ptr[slot]
+        p1 = map_ptr[slot + 1]
+        acc = wp.mat33(0.0)
+        for k in range(p0, p1):
+            acc = acc + bsr_blocks[map_idx[k]]
+        base = c * (block_dim * block_dim)
+        r0 = sa * 3
+        c0 = sb * 3
+        for r in range(3):
+            for col in range(3):
+                level_blocks[base + (r0 + r) * block_dim + (c0 + col)] = acc[r, col]
+
+    vec24f = wp.types.vector(length=MAX_BLOCK_DIM, dtype=float)
+
+    @wp.kernel
+    def _restrict_and_solve_batch_kernel(
+        num_clusters: int,
+        block_dim: int,
+        sol_off: int,
+        is_fine: int,
+        write_sum: int,
+        child_ptr: wp.array[int],
+        child_id: wp.array[int],
+        child_slot: wp.array[int],
+        pinned: wp.array[int],
+        L_blocks: wp.array[float],
+        R_in: wp.array2d[wp.vec3],
+        col_active: wp.array[int],
+        R_out_sum: wp.array2d[wp.vec3],
+        sol_all_batch: wp.array2d[float],
+    ):
+        """Hierarchical O(1)-degree zero-atomic tree restrict + register-local triangular Cholesky solve."""
+        col, c = wp.tid()
+        if col_active[col] == 0 or c >= num_clusters:
+            return
+        xv = vec24f(0.0)
+        tot = wp.vec3(0.0)
+        p0 = child_ptr[c]
+        p1 = child_ptr[c + 1]
+        for k in range(p0, p1):
+            cid = child_id[k]
+            if is_fine == 0 or pinned[cid] == 0:
+                s = child_slot[k] * 3
+                rv = R_in[col, cid]
+                xv[s + 0] = xv[s + 0] + rv[0]
+                xv[s + 1] = xv[s + 1] + rv[1]
+                xv[s + 2] = xv[s + 2] + rv[2]
+                tot = tot + rv
+        if write_sum != 0:
+            R_out_sum[col, c] = tot
+        b_base = c * (block_dim * block_dim)
+        for i in range(block_dim):
+            s_val = xv[i]
+            for k in range(i):
+                s_val = s_val - L_blocks[b_base + i * block_dim + k] * xv[k]
+            xv[i] = s_val / L_blocks[b_base + i * block_dim + i]
+        for i_rev in range(block_dim):
+            i = block_dim - 1 - i_rev
+            s_val = xv[i]
+            for k in range(i + 1, block_dim):
+                s_val = s_val - L_blocks[b_base + k * block_dim + i] * xv[k]
+            xv[i] = s_val / L_blocks[b_base + i * block_dim + i]
+        v_base = sol_off + c * block_dim
+        for i in range(block_dim):
+            sol_all_batch[col, v_base + i] = xv[i]
+
+    @wp.kernel
+    def _prolongate_all_levels_batch_kernel(
+        num_levels: int,
+        all_f2c: wp.array2d[int],
+        all_f2s: wp.array2d[int],
+        level_sol_off: wp.array[int],
+        level_bdim: wp.array[int],
+        pinned: wp.array[int],
+        sol_all_batch: wp.array2d[float],
+        col_active: wp.array[int],
+        Z_batch: wp.array2d[wp.vec3],
+    ):
+        """Fused multi-level additive prolongation for ``m`` RHS columns (overwrites ``Z_batch``; zero atomics)."""
+        col, i = wp.tid()
+        if col_active[col] == 0:
+            return
+        if pinned[i] != 0:
+            Z_batch[col, i] = wp.vec3(0.0)
+            return
+        acc = wp.vec3(0.0)
+        for lv in range(num_levels):
+            c = all_f2c[lv, i]
+            s = all_f2s[lv, i]
+            base = level_sol_off[lv] + c * level_bdim[lv] + s * 3
+            acc = acc + wp.vec3(
+                sol_all_batch[col, base + 0],
+                sol_all_batch[col, base + 1],
+                sol_all_batch[col, base + 2],
+            )
+        Z_batch[col, i] = acc
+
     _MAS_KERNELS = {
         "add_fine_diag": _add_fine_diag_to_level_blocks_kernel,
         "factorize": _factorize_cluster_cholesky_kernel,
         "restrict": _restrict_fine_to_level_rhs_kernel,
         "solve": _solve_cluster_cholesky_kernel,
         "prolongate": _prolongate_level_to_fine_kernel,
+        "gather_bsr": _gather_bsr_to_level_blocks_kernel,
+        "restrict_solve_batch": _restrict_and_solve_batch_kernel,
+        "prolongate_all_batch": _prolongate_all_levels_batch_kernel,
     }
     return _MAS_KERNELS
 
@@ -307,21 +419,204 @@ class MASPreconditionerGPU:
         self.fine_to_cluster_wp: list[wp.array] = []
         self.fine_to_slot_wp: list[wp.array] = []
         self.block_dims: list[int] = []
+        self.cluster_sizes: list[int] = []
         self.num_clusters: list[int] = []
         self.blocks_wp: list[wp.array] = []
         self.rhs_wp: list[wp.array] = []
         self.sol_wp: list[wp.array] = []
+        self.cluster_v_ptr_wp: list[wp.array] = []
+        self.cluster_v_id_wp: list[wp.array] = []
+        self.cluster_v_slot_wp: list[wp.array] = []
+        self._level_sol_offsets: list[int] = []
+        self._bsr_map_ptr_wp: list[wp.array] | None = None
+        self._bsr_map_idx_wp: list[wp.array] | None = None
+        self._sol_all_batch_wp = None
+        self._sum_buf_a_wp = None
+        self._sum_buf_b_wp = None
+        self._batch_m: int = 0
 
+        sol_off = 0
+        all_f2c_list = []
+        all_f2s_list = []
         for lv in levels_cpu:
-            bdim = lv.cluster_size * 3
-            nc = lv.num_clusters
+            cs = int(lv.cluster_size)
+            bdim = cs * 3
+            nc = int(lv.num_clusters)
             self.fine_to_cluster_wp.append(wp.array(lv.fine_to_cluster, dtype=int, device=device))
             self.fine_to_slot_wp.append(wp.array(lv.fine_to_slot, dtype=int, device=device))
             self.block_dims.append(bdim)
+            self.cluster_sizes.append(cs)
             self.num_clusters.append(nc)
             self.blocks_wp.append(wp.zeros(nc * bdim * bdim, dtype=float, device=device))
             self.rhs_wp.append(wp.zeros(nc * bdim, dtype=float, device=device))
             self.sol_wp.append(wp.zeros(nc * bdim, dtype=float, device=device))
+            self._level_sol_offsets.append(sol_off)
+            sol_off += nc * bdim
+            all_f2c_list.append(np.asarray(lv.fine_to_cluster, dtype=np.int32))
+            all_f2s_list.append(np.asarray(lv.fine_to_slot, dtype=np.int32))
+            # Static cluster -> immediate child nodes CSR (degree <= MAX_CLUSTER_SIZE = 8 at every level)
+            n2c = np.asarray(lv.node_to_cluster, dtype=np.int32)
+            n2s = np.asarray(lv.node_to_slot, dtype=np.int32)
+            order = np.argsort(n2c, kind="stable").astype(np.int32)
+            counts = np.bincount(n2c, minlength=nc).astype(np.int32)
+            ptr = np.zeros(nc + 1, dtype=np.int32)
+            np.cumsum(counts, out=ptr[1:])
+            slots = n2s[order]
+            if len(order) == 0:
+                order = np.zeros(1, dtype=np.int32)
+                slots = np.zeros(1, dtype=np.int32)
+            self.cluster_v_ptr_wp.append(wp.array(ptr, dtype=int, device=device))
+            self.cluster_v_id_wp.append(wp.array(order, dtype=int, device=device))
+            self.cluster_v_slot_wp.append(wp.array(slots, dtype=int, device=device))
+
+        self._total_sol_len = max(1, sol_off)
+        self._max_num_clusters = max(1, max(self.num_clusters) if self.num_clusters else 1)
+        if self.num_levels > 0 and self.num_verts > 0:
+            self._all_f2c_wp = wp.array(np.stack(all_f2c_list, axis=0), dtype=int, device=device)
+            self._all_f2s_wp = wp.array(np.stack(all_f2s_list, axis=0), dtype=int, device=device)
+            self._level_sol_off_wp = wp.array(np.asarray(self._level_sol_offsets, dtype=np.int32), dtype=int, device=device)
+            self._level_bdim_wp = wp.array(np.asarray(self.block_dims, dtype=np.int32), dtype=int, device=device)
+        else:
+            self._all_f2c_wp = None
+            self._all_f2s_wp = None
+            self._level_sol_off_wp = None
+            self._level_bdim_wp = None
+
+    def bind_bsr(self, row_ptr_np: np.ndarray, col_idx_np: np.ndarray) -> None:
+        """Precompute static BSR -> MAS intra-cluster gather maps for zero-atomic MAS assembly."""
+        import warp as wp
+
+        rp = np.asarray(row_ptr_np, dtype=np.int32)
+        ci = np.asarray(col_idx_np, dtype=np.int32)
+        nv = len(rp) - 1
+        nnz = len(ci)
+        rows = np.repeat(np.arange(nv, dtype=np.int32), np.diff(rp))
+        self._bsr_map_ptr_wp = []
+        self._bsr_map_idx_wp = []
+        for lv in self.levels_cpu:
+            nc = int(lv.num_clusters)
+            cs = int(lv.cluster_size)
+            f2c = np.asarray(lv.fine_to_cluster, dtype=np.int32)
+            f2s = np.asarray(lv.fine_to_slot, dtype=np.int32)
+            if nnz > 0:
+                cu = f2c[rows]
+                cw = f2c[ci]
+                mask = cu == cw
+                p_in = np.nonzero(mask)[0].astype(np.int32)
+                slot = (cu[mask] * cs + f2s[rows[mask]]) * cs + f2s[ci[mask]]
+                order = np.argsort(slot, kind="stable")
+                p_sorted = p_in[order]
+                counts = np.bincount(slot[order], minlength=nc * cs * cs).astype(np.int32)
+            else:
+                p_sorted = np.zeros(0, dtype=np.int32)
+                counts = np.zeros(nc * cs * cs, dtype=np.int32)
+            ptr = np.zeros(nc * cs * cs + 1, dtype=np.int32)
+            np.cumsum(counts, out=ptr[1:])
+            if len(p_sorted) == 0:
+                p_sorted = np.zeros(1, dtype=np.int32)
+            self._bsr_map_ptr_wp.append(wp.array(ptr, dtype=int, device=self.device))
+            self._bsr_map_idx_wp.append(wp.array(p_sorted, dtype=int, device=self.device))
+
+    def ensure_batch(self, m: int) -> None:
+        """Pre-allocate batched level solution & tree-sum buffers for ``m`` RHS columns (outside capture)."""
+        import warp as wp
+
+        m_i = max(1, int(m))
+        if self._sol_all_batch_wp is not None and self._batch_m >= m_i:
+            return
+        self._sol_all_batch_wp = wp.zeros((m_i, self._total_sol_len), dtype=float, device=self.device)
+        self._sum_buf_a_wp = wp.zeros((m_i, self._max_num_clusters), dtype=wp.vec3, device=self.device)
+        self._sum_buf_b_wp = wp.zeros((m_i, self._max_num_clusters), dtype=wp.vec3, device=self.device)
+        self._batch_m = m_i
+
+    def assemble_from_bsr(self, bsr_blocks: object) -> None:
+        """Assemble all MAS cluster blocks directly from the BSR matrix ``A_blk`` (zero float atomics)."""
+        import warp as wp
+
+        assert self._bsr_map_ptr_wp is not None and self._bsr_map_idx_wp is not None
+        for lv_i in range(self.num_levels):
+            cs = self.cluster_sizes[lv_i]
+            wp.launch(
+                self.kernels["gather_bsr"],
+                dim=(self.num_clusters[lv_i], cs, cs),
+                inputs=[
+                    bsr_blocks,
+                    self._bsr_map_ptr_wp[lv_i],
+                    self._bsr_map_idx_wp[lv_i],
+                    cs,
+                    self.block_dims[lv_i],
+                    self.blocks_wp[lv_i],
+                ],
+                device=self.device,
+            )
+
+    def factorize(self, reg_eps: float = 1.0e-7) -> None:
+        """In-place Cholesky factorization of all assembled cluster blocks at every level."""
+        import warp as wp
+
+        for lv_i in range(self.num_levels):
+            wp.launch(
+                self.kernels["factorize"],
+                dim=self.num_clusters[lv_i],
+                inputs=[
+                    self.num_clusters[lv_i],
+                    self.block_dims[lv_i],
+                    float(reg_eps),
+                    self.blocks_wp[lv_i],
+                ],
+                device=self.device,
+            )
+
+    def apply_batch(self, pinned: object, R_batch: object, Z_batch: object, col_active: object, m: int) -> None:
+        """Compute ``Z_batch[col] = M_MAS^{-1} R_batch[col]`` for ``m`` RHS columns (tree-fused, zero float atomics)."""
+        import warp as wp
+
+        m_i = int(m)
+        if self._sol_all_batch_wp is None or self._batch_m < m_i:
+            self.ensure_batch(m_i)
+        r_cur = R_batch
+        for lv_i in range(self.num_levels):
+            has_next = 1 if (lv_i + 1 < self.num_levels) else 0
+            r_next = self._sum_buf_a_wp if (lv_i % 2 == 0) else self._sum_buf_b_wp
+            wp.launch(
+                self.kernels["restrict_solve_batch"],
+                dim=(m_i, self.num_clusters[lv_i]),
+                inputs=[
+                    self.num_clusters[lv_i],
+                    self.block_dims[lv_i],
+                    self._level_sol_offsets[lv_i],
+                    1 if lv_i == 0 else 0,
+                    has_next,
+                    self.cluster_v_ptr_wp[lv_i],
+                    self.cluster_v_id_wp[lv_i],
+                    self.cluster_v_slot_wp[lv_i],
+                    pinned,
+                    self.blocks_wp[lv_i],
+                    r_cur,
+                    col_active,
+                    r_next,
+                    self._sol_all_batch_wp,
+                ],
+                device=self.device,
+            )
+            r_cur = r_next
+        if self.num_levels > 0 and self.num_verts > 0:
+            wp.launch(
+                self.kernels["prolongate_all_batch"],
+                dim=(m_i, self.num_verts),
+                inputs=[
+                    self.num_levels,
+                    self._all_f2c_wp,
+                    self._all_f2s_wp,
+                    self._level_sol_off_wp,
+                    self._level_bdim_wp,
+                    pinned,
+                    self._sol_all_batch_wp,
+                    col_active,
+                    Z_batch,
+                ],
+                device=self.device,
+            )
 
     def zero_blocks(self) -> None:
         for blk in self.blocks_wp:

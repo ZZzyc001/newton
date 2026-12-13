@@ -312,6 +312,9 @@ def _sample_points(b: RigidBlockBody) -> Tuple[List[Tuple[float, float, float]],
 
 _RB_KERNELS = None
 
+# One-block tile reduction for relative pair bounds (exact min, zero float atomics).
+PAIR_REDUCE_BLOCK_DIM = 256
+
 
 def _get_rb_kernels():
     global _RB_KERNELS
@@ -329,6 +332,7 @@ def _get_rb_kernels():
     _ok = get_ogc_kernels()
     jcol = _ok["rb_jacobian_column"]
     obstacle_sdf = _ok["obstacle_sdf"]
+    barrier_reach = _ok["barrier_reach"]
 
     @wp.func
     def _quat_exp(th: wp.vec3) -> wp.quat:
@@ -725,6 +729,92 @@ def _get_rb_kernels():
             dq[j] = a * dq[j]
         rb_alpha[0] = 1.0
 
+    @wp.func
+    def _block_approach(n: wp.vec3, b: int, n_q: int, p: wp.vec3, dof_type: wp.array[int], dof_axis: wp.array[wp.vec3],
+                        dof_anchor: wp.array[wp.vec3], affects: wp.array[int], dq: wp.array[float]) -> float:
+        """Motion along ``n`` of the block point coincident with ``p`` under the full block step ``dq``."""
+        a = float(0.0)
+        for j in range(n_q):
+            a += wp.dot(n, jcol(j, b, n_q, p, dof_type, dof_axis, dof_anchor, affects)) * dq[j]
+        return a
+
+    @wp.kernel
+    def rb_soft_pair_block_bound_kernel(
+        x: wp.array[wp.vec3],
+        dx: wp.array[wp.vec3],
+        pinned: wp.array[int],
+        boundary: wp.array[int],
+        safety_r: wp.array[float],
+        alpha_v: wp.array[float],
+        v_offset: wp.array[float],
+        v_rmin: wp.array[float],
+        v_dhat: wp.array[float],
+        n_obs: int,
+        obs_kind: wp.array[int],
+        obs_dims: wp.array[wp.vec3],
+        obs_rb: wp.array[int],
+        obs_X: wp.array[wp.transform],
+        gamma_one: float,
+        entry: float,
+        n_q: int,
+        dof_type: wp.array[int],
+        dof_axis: wp.array[wp.vec3],
+        dof_anchor: wp.array[wp.vec3],
+        affects: wp.array[int],
+        dq: wp.array[float],
+        pair_bound: wp.array[float],
+    ):
+        """Common coupled step fraction for every (boundary vertex, rigid-block obstacle) pair.
+
+        With ``u_i`` the vertex's pre-bounded step (already satisfying static obstacles, bubbles and inversion
+        guard), scaling BOTH ``u`` and ``dq`` by one common scalar ``alpha <= bound`` changes the signed gap by
+        ``-alpha * (a_b - n.u_i)``. For any closing pair (``a_b - n.u_i > 0``, all 4 sign combinations of ``a_b``
+        and ``n.u_i``), ``alpha <= gamma_one * reach / (a_b - n.u_i)`` prevents penetration and bounds first entry
+        from outside ``d_hat`` to the design compression ``s = entry`` while keeping ``(alpha dx, alpha dq)``
+        aligned with the exact coupled Newton direction."""
+        t = wp.tid()
+        i = boundary[t]
+        bound = float(1.0)
+        if pinned[i] == 0:
+            xi = x[i]
+            u = alpha_v[i] * dx[i]
+            nrm = wp.length(u)
+            r = safety_r[i]
+            if nrm > r:
+                u = u * (r / nrm)
+            for o in range(n_obs):
+                b = obs_rb[o]
+                if b >= 0:
+                    res = obstacle_sdf(obs_kind[o], obs_X[o], obs_dims[o], xi)
+                    n = wp.vec3(res[0], res[1], res[2])
+                    a_b = _block_approach(n, b, n_q, xi, dof_type, dof_axis, dof_anchor, affects, dq)
+                    rel_close = a_b - wp.dot(n, u)
+                    if rel_close > 0.0:
+                        d_raw = res[3] - v_offset[i]
+                        reach = barrier_reach(d_raw, v_rmin[i], v_dhat[i], entry, gamma_one)
+                        bound = wp.min(bound, gamma_one * reach / rel_close)
+        pair_bound[t] = bound
+
+    @wp.kernel
+    def rb_pair_bound_reduce_kernel(pair_bound: wp.array[float], n: int, rb_alpha: wp.array[float]):
+        """Exact one-block tile minimum into ``rb_alpha[0]`` (no atomics)."""
+        _blk, lane = wp.tid()
+        m = float(1.0)
+        j = lane
+        while j < n:
+            m = wp.min(m, pair_bound[j])
+            j += wp.block_dim()
+        r = wp.tile_min(wp.tile(m))
+        if lane == 0:
+            rb_alpha[0] = wp.min(rb_alpha[0], r[0])
+
+    @wp.kernel
+    def rb_scale_vertex_alpha_kernel(pinned: wp.array[int], rb_alpha: wp.array[float], alpha_v: wp.array[float]):
+        """Apply the common rigid-soft coupled fraction ``rb_alpha[0]`` to every unpinned vertex."""
+        i = wp.tid()
+        if pinned[i] == 0:
+            alpha_v[i] = alpha_v[i] * wp.min(rb_alpha[0], 1.0)
+
     @wp.kernel
     def rb_update_kernel(n_q: int, active: wp.array[int], rb_alpha: wp.array[float], dq: wp.array[float],
                          q: wp.array[float]):
@@ -733,6 +823,47 @@ def _get_rb_kernels():
         a = wp.min(rb_alpha[0], 1.0)
         for j in range(n_q):
             q[j] = q[j] + a * dq[j]
+
+    @wp.kernel
+    def rb_ls_save_kernel(n_q: int, q: wp.array[float], q0: wp.array[float]):
+        """Snapshot pre-update generalized coordinates for coupled directional-derivative line search."""
+        if wp.tid() != 0:
+            return
+        for j in range(n_q):
+            q0[j] = q[j]
+
+    @wp.kernel
+    def rb_ls_diff_kernel(n_q: int, active: wp.array[int], q: wp.array[float], q0: wp.array[float],
+                          dq_ls: wp.array[float]):
+        """Effective post-limit rigid increment ``dq_ls = q - q0`` (zero when inactive)."""
+        if wp.tid() != 0:
+            return
+        if active[0] == 0:
+            for j in range(n_q):
+                dq_ls[j] = 0.0
+            return
+        for j in range(n_q):
+            dq_ls[j] = q[j] - q0[j]
+
+    @wp.kernel
+    def rb_ls_add_dot_kernel(n_q: int, g: wp.array[float], dq_ls: wp.array[float], out: wp.array[float]):
+        """Accumulate the rigid directional derivative ``g_q . dq_ls`` into ``out[0]`` (no atomics)."""
+        if wp.tid() != 0:
+            return
+        acc = float(0.0)
+        for j in range(n_q):
+            acc += g[j] * dq_ls[j]
+        out[0] = out[0] + acc
+
+    @wp.kernel
+    def rb_ls_set_trial_kernel(n_q: int, ls_flag: wp.array[int], ls_state: wp.array[float], q0: wp.array[float],
+                               dq_ls: wp.array[float], q: wp.array[float]):
+        """Set rigid trial coordinates ``q = q0 + t dq_ls`` when ``ls_flag[0] != 0``."""
+        if wp.tid() != 0 or ls_flag[0] == 0:
+            return
+        t = ls_state[5]
+        for j in range(n_q):
+            q[j] = q0[j] + t * dq_ls[j]
 
     @wp.kernel
     def rb_norm_kernel(n_q: int, M: wp.array[float], g: wp.array[float], q_ext: wp.array[float],
@@ -818,12 +949,19 @@ def _get_rb_kernels():
         "assemble": rb_assemble_kernel,
         "static_barrier": rb_static_barrier_kernel,
         "static_step_limit": rb_static_step_limit_kernel,
+        "soft_pair_block_bound": rb_soft_pair_block_bound_kernel,
+        "pair_bound_reduce": rb_pair_bound_reduce_kernel,
+        "scale_vertex_alpha": rb_scale_vertex_alpha_kernel,
         "predictor": rb_predictor_kernel,
         "schur_init": rb_schur_init_kernel,
         "schur_accumulate": rb_schur_accumulate_kernel,
         "cholesky_solve": rb_cholesky_solve_kernel,
         "dx_combine": rb_dx_combine_kernel,
         "update": rb_update_kernel,
+        "ls_save": rb_ls_save_kernel,
+        "ls_diff": rb_ls_diff_kernel,
+        "ls_add_dot": rb_ls_add_dot_kernel,
+        "ls_set_trial": rb_ls_set_trial_kernel,
         "scale_step": rb_scale_step_kernel,
         "norm": rb_norm_kernel,
         "end_step": rb_end_step_kernel,
@@ -942,6 +1080,8 @@ class RigidBlockGPU:
         self.qd_n_wp = wp.array(np.resize(qd0.astype(f32), nq), dtype=float, device=dev)
         self.qdd_n_wp = wp.zeros(nq, dtype=float, device=dev)
         self.dq_wp = wp.zeros(nq, dtype=float, device=dev)
+        self.q_ls0_wp = wp.zeros(nq, dtype=float, device=dev)
+        self.dq_ls_wp = wp.zeros(nq, dtype=float, device=dev)
         self.M_wp = wp.zeros(nq * nq, dtype=float, device=dev)
         self.A_wp = wp.zeros(nq * nq, dtype=float, device=dev)
         self.S_wp = wp.zeros(nq * nq, dtype=float, device=dev)
@@ -951,6 +1091,7 @@ class RigidBlockGPU:
         self.rhs_wp = wp.zeros(nq, dtype=float, device=dev)
         self.y_wp = wp.zeros(nq, dtype=float, device=dev)
         self.alpha_wp = wp.ones(1, dtype=float, device=dev)
+        self.pair_bound_wp = wp.ones(max(1, self.num_verts), dtype=float, device=dev)
         self.C_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
         self.W_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
         self.Jc_wp = wp.zeros(self.num_verts * nq, dtype=wp.vec3, device=dev)
@@ -1059,11 +1200,52 @@ class RigidBlockGPU:
                           self.dof_type_wp, self.dof_axis_wp, self.dof_anchor_wp, self.affects_wp, self.dq_wp,
                           self.alpha_wp])
 
+    def soft_pair_coupled_fraction(self, x: Any, dx: Any, pinned: Any, boundary: Any, n_boundary: int, safety_r: Any,
+                                   alpha_v: Any, v_offset: Any, v_rmin: Any, v_dhat: Any, obstacles: Any,
+                                   gamma_one: float, entry: float) -> None:
+        """Compute one common coupled fraction ``rb_alpha`` for all closing (vertex, rigid-block) pairs and apply
+        it uniformly to both ``rb_alpha`` and ``alpha_v``."""
+        import warp as wp
+
+        if obstacles is None or obstacles.count == 0 or n_boundary == 0:
+            return
+        wp.launch(self.kernels["soft_pair_block_bound"], dim=n_boundary, device=self.device,
+                  inputs=[x, dx, pinned, boundary, safety_r, alpha_v, v_offset, v_rmin, v_dhat, obstacles.count,
+                          obstacles.kind, obstacles.dims, obstacles.rb, obstacles.X, float(gamma_one), float(entry),
+                          *self.jacobian_args(), self.dq_wp, self.pair_bound_wp])
+        wp.launch_tiled(self.kernels["pair_bound_reduce"], dim=[1], block_dim=PAIR_REDUCE_BLOCK_DIM, device=self.device,
+                        inputs=[self.pair_bound_wp, int(n_boundary), self.alpha_wp])
+        wp.launch(self.kernels["scale_vertex_alpha"], dim=self.num_verts, device=self.device,
+                  inputs=[pinned, self.alpha_wp, alpha_v])
+
     def update(self, active: Any) -> None:
         import warp as wp
 
         wp.launch(self.kernels["update"], dim=1, device=self.device,
                   inputs=[self.n_q, active, self.alpha_wp, self.dq_wp, self.q_wp])
+
+    def ls_save(self) -> None:
+        import warp as wp
+
+        wp.launch(self.kernels["ls_save"], dim=1, device=self.device, inputs=[self.n_q, self.q_wp, self.q_ls0_wp])
+
+    def ls_diff(self, active: Any) -> None:
+        import warp as wp
+
+        wp.launch(self.kernels["ls_diff"], dim=1, device=self.device,
+                  inputs=[self.n_q, active, self.q_wp, self.q_ls0_wp, self.dq_ls_wp])
+
+    def ls_add_dot(self, out: Any) -> None:
+        import warp as wp
+
+        wp.launch(self.kernels["ls_add_dot"], dim=1, device=self.device,
+                  inputs=[self.n_q, self.g_wp, self.dq_ls_wp, out])
+
+    def ls_set_trial(self, ls_flag: Any, ls_state: Any) -> None:
+        import warp as wp
+
+        wp.launch(self.kernels["ls_set_trial"], dim=1, device=self.device,
+                  inputs=[self.n_q, ls_flag, ls_state, self.q_ls0_wp, self.dq_ls_wp, self.q_wp])
 
     def end_step(self, co: dict) -> None:
         import warp as wp

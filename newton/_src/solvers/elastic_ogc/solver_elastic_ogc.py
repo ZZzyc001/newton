@@ -282,6 +282,8 @@ def eval_tri_svk_plane_stress_cpu(
 # ---------------------------------------------------------------------------
 
 _ELASTIC_KERNELS = None
+LS_TILE_BLOCK_DIM = 256
+LS_MAX_ITERS = 5
 
 
 def _get_elastic_kernels():
@@ -1197,10 +1199,17 @@ def _get_elastic_kernels():
     # --- Newton convergence control ---
 
     @wp.kernel
-    def nl_reset_kernel(nl_active: wp.array[int], nl_state: wp.array[float], eta0: float, stats: wp.array[int]):
+    def nl_reset_kernel(
+        nl_active: wp.array[int],
+        nl_loop: wp.array[int],
+        nl_state: wp.array[float],
+        eta0: float,
+        stats: wp.array[int],
+    ):
         if wp.tid() != 0:
             return
         nl_active[0] = 1
+        nl_loop[0] = 1
         nl_state[0] = 0.0
         nl_state[1] = eta0
         nl_state[2] = 0.0
@@ -1238,9 +1247,11 @@ def _get_elastic_kernels():
     @wp.kernel
     def nl_finalize_kernel(
         nl_active: wp.array[int],
+        nl_loop: wp.array[int],
         acc: wp.array[float],
         tol: float,
         eta_floor: float,
+        max_iters: int,
         nl_state: wp.array[float],
         stats: wp.array[int],
     ):
@@ -1252,7 +1263,10 @@ def _get_elastic_kernels():
         can reduce, while a residual a solve still contracts and that is comparable to the load is coherent (e.g.
         the slow bending mode of a loaded slender body, whose force norm sits below the noise estimate yet moves it
         by far more than one position ulp)."""
-        if wp.tid() != 0 or nl_active[0] == 0:
+        if wp.tid() != 0:
+            return
+        if nl_active[0] == 0:
+            nl_loop[0] = 0
             return
         r2 = acc[0]
         if stats[4] == 0:
@@ -1266,12 +1280,15 @@ def _get_elastic_kernels():
                 floor2 = acc[2]
         if r2 <= wp.max(tol * tol * ref2, floor2):
             nl_active[0] = 0
+            nl_loop[0] = 0
             return
         eta = eta_floor
         if tol > 0.0 and nl_state[0] > 0.0:
             eta = wp.min(eta_floor, wp.sqrt(r2 / nl_state[0]))
         nl_state[1] = eta
-        stats[4] = stats[4] + 1
+        k_next = stats[4] + 1
+        stats[4] = k_next
+        nl_loop[0] = 1 if k_next <= max_iters else 0
 
     @wp.kernel
     def nl_unconverged_kernel(nl_active: wp.array[int], stats: wp.array[int]):
@@ -1292,6 +1309,686 @@ def _get_elastic_kernels():
         stats[0] = stats[0] + 1
         stats[1] = stats[1] + k
         stats[6 + wp.min(k, 8)] = stats[6 + wp.min(k, 8)] + 1
+
+    # --- Device coupled directional-derivative line search (zero float atomics, CUDA-graph safe) ---
+
+    @wp.kernel
+    def ls_diff_kernel(
+        x: wp.array[wp.vec3],
+        x0: wp.array[wp.vec3],
+        pinned: wp.array[int],
+        active: wp.array[int],
+        du: wp.array[wp.vec3],
+    ):
+        """Effective post-limit soft increment ``du = x - x0`` (zero on pinned or inactive)."""
+        i = wp.tid()
+        if active[0] == 0 or pinned[i] != 0:
+            du[i] = wp.vec3(0.0)
+            return
+        du[i] = x[i] - x0[i]
+
+    @wp.kernel
+    def ls_tile_dot_kernel(
+        a: wp.array[wp.vec3],
+        b: wp.array[wp.vec3],
+        n: int,
+        out: wp.array[float],
+    ):
+        """One-block tile dot product ``sum_i dot(a_i, b_i)`` into ``out[0]`` (zero float atomics)."""
+        _blk, lane = wp.tid()
+        acc = float(0.0)
+        j = lane
+        while j < n:
+            acc += wp.dot(a[j], b[j])
+            j += wp.block_dim()
+        s = wp.tile_sum(wp.tile(acc))
+        if lane == 0:
+            out[0] = s[0]
+
+    @wp.kernel
+    def ls_save_phi0_kernel(dot_buf: wp.array[float], ls_state: wp.array[float]):
+        if wp.tid() != 0:
+            return
+        ls_state[0] = dot_buf[0]
+
+    @wp.kernel
+    def ls_init_kernel(
+        nl_active: wp.array[int],
+        phi_cur: wp.array[float],
+        ls_state: wp.array[float],
+        ls_it: wp.array[int],
+        ls_active: wp.array[int],
+        ls_restore: wp.array[int],
+    ):
+        """Accept t = 1 immediately unless directional derivative overshot (phi'(1) > -0.5 phi'(0));
+        otherwise initialize bracketed safeguarded secant search on phi'(t) = 0 in [0, 1]."""
+        if wp.tid() != 0:
+            return
+        ls_it[0] = 0
+        ls_restore[0] = 0
+        phi0 = ls_state[0]
+        phi1 = phi_cur[0]
+        if nl_active[0] != 0 and phi0 < 0.0 and phi1 > -0.5 * phi0:
+            ls_state[1] = 0.0
+            ls_state[2] = phi0
+            ls_state[3] = 1.0
+            ls_state[4] = phi1
+            ls_state[6] = 1.0
+            ls_state[7] = wp.abs(phi1)
+            denom = phi1 - phi0
+            t_sec = (-phi0 / denom) if denom > 0.0 else 0.5
+            ls_state[5] = wp.clamp(t_sec, 0.125, 0.875)
+            ls_active[0] = 1
+        else:
+            ls_active[0] = 0
+
+    @wp.kernel
+    def ls_set_trial_kernel(
+        x0: wp.array[wp.vec3],
+        du: wp.array[wp.vec3],
+        pinned: wp.array[int],
+        ls_flag: wp.array[int],
+        ls_state: wp.array[float],
+        x: wp.array[wp.vec3],
+    ):
+        i = wp.tid()
+        if ls_flag[0] == 0 or pinned[i] != 0:
+            return
+        x[i] = x0[i] + ls_state[5] * du[i]
+
+    @wp.kernel
+    def ls_advance_kernel(
+        ls_active: wp.array[int],
+        phi_cur: wp.array[float],
+        cap: int,
+        ls_state: wp.array[float],
+        ls_it: wp.array[int],
+        ls_restore: wp.array[int],
+    ):
+        """Update [lo, hi] bracket for phi'(t) = 0; stop when |phi'(t)| <= 0.25 |phi'(0)| or cap reached."""
+        if wp.tid() != 0 or ls_active[0] == 0:
+            return
+        phi0 = ls_state[0]
+        lo = ls_state[1]
+        plo = ls_state[2]
+        hi = ls_state[3]
+        phi = ls_state[4]
+        t = ls_state[5]
+        best_t = ls_state[6]
+        best_abs = ls_state[7]
+        pt = phi_cur[0]
+        apt = wp.abs(pt)
+        if apt < best_abs:
+            best_t = t
+            best_abs = apt
+            ls_state[6] = best_t
+            ls_state[7] = best_abs
+        if pt < 0.0:
+            lo = t
+            plo = pt
+            ls_state[1] = lo
+            ls_state[2] = plo
+        else:
+            hi = t
+            phi = pt
+            ls_state[3] = hi
+            ls_state[4] = phi
+        it = ls_it[0] + 1
+        ls_it[0] = it
+        if apt <= 0.25 * wp.abs(phi0) or it >= cap:
+            ls_active[0] = 0
+            if best_t != t:
+                ls_state[5] = best_t
+                ls_restore[0] = 1
+            return
+        span = hi - lo
+        denom = phi - plo
+        t_sec = (lo - plo * span / denom) if denom > 0.0 else (0.5 * (lo + hi))
+        ls_state[5] = wp.clamp(t_sec, lo + 0.125 * span, hi - 0.125 * span)
+
+    # --- Zero-atomic per-element Hessians, 3x3 BSR assembly, and batched multi-RHS PCG ---
+
+    @wp.kernel
+    def tri_svk_elem_hess_kernel(
+        x: wp.array[wp.vec3],
+        tris: wp.array[wp.vec3i],
+        dm_inv: wp.array[wp.mat22],
+        rest_area: wp.array[float],
+        thick_e: wp.array[float],
+        mu_e: wp.array[float],
+        lam_e: wp.array[float],
+        beta_e: wp.array[float],
+        a0: float,
+        a1: float,
+        tri_H: wp.array3d[wp.mat33],
+    ):
+        """Per-triangle 3x3 array of 3x3 PSD tangent blocks for SVK membrane (zero float atomics)."""
+        e = wp.tid()
+        tri = tris[e]
+        i0 = tri[0]; i1 = tri[1]; i2 = tri[2]
+        vol = thick_e[e] * rest_area[e]
+        scale = a0 + a1 * beta_e[e]
+        if vol <= 1.0e-18 or scale == 0.0:
+            for ia in range(3):
+                for ib in range(3):
+                    tri_H[e, ia, ib] = wp.mat33(0.0)
+            return
+        mu_2d = scale * mu_e[e]
+        lam_ps = scale * lam_e[e]
+        Dinv = dm_inv[e]
+        a = Dinv[0, 0]; b = Dinv[0, 1]; c = Dinv[1, 0]; d = Dinv[1, 1]
+        e1 = x[i1] - x[i0]; e2 = x[i2] - x[i0]
+        f1 = a * e1 + c * e2
+        f2 = b * e1 + d * e2
+        E00 = 0.5 * (wp.dot(f1, f1) - 1.0)
+        E11 = 0.5 * (wp.dot(f2, f2) - 1.0)
+        E01 = 0.5 * wp.dot(f1, f2)
+        trE = E00 + E11
+        S00 = 2.0 * mu_2d * E00 + lam_ps * trE
+        S11 = 2.0 * mu_2d * E11 + lam_ps * trE
+        S01 = 2.0 * mu_2d * E01
+        Sp = _spd_project_sym22(S00, S11, S01)
+        Sp00 = Sp[0]; Sp11 = Sp[1]; Sp01 = Sp[2]
+
+        f1f1 = wp.outer(f1, f1)
+        f2f2 = wp.outer(f2, f2)
+        f1f2 = wp.outer(f1, f2)
+        f2f1 = wp.outer(f2, f1)
+        I3 = wp.identity(n=3, dtype=float)
+        c_diag = lam_ps + 2.0 * mu_2d
+        b0 = wp.vec2(-(a + c), -(b + d))
+        b1 = wp.vec2(a, b)
+        b2 = wp.vec2(c, d)
+        for ia in range(3):
+            ba = b0 if ia == 0 else (b1 if ia == 1 else b2)
+            qa = ba[0] * f2 + ba[1] * f1
+            for ib in range(3):
+                bb = b0 if ib == 0 else (b1 if ib == 1 else b2)
+                qb = bb[0] * f2 + bb[1] * f1
+                g_sc = ba[0] * (Sp00 * bb[0] + Sp01 * bb[1]) + ba[1] * (Sp01 * bb[0] + Sp11 * bb[1])
+                tri_H[e, ia, ib] = vol * (
+                    c_diag * (ba[0] * bb[0] * f1f1 + ba[1] * bb[1] * f2f2)
+                    + lam_ps * (ba[0] * bb[1] * f1f2 + ba[1] * bb[0] * f2f1)
+                    + mu_2d * wp.outer(qa, qb)
+                    + g_sc * I3
+                )
+
+    @wp.kernel
+    def tet_elem_hess_kernel(
+        Dm_inv: wp.array[wp.mat33],
+        rest_vol: wp.array[float],
+        beta_e: wp.array[float],
+        eig_U: wp.array[wp.mat33],
+        eig_V: wp.array[wp.mat33],
+        eig_twist: wp.array[wp.vec3],
+        eig_flip: wp.array[wp.vec3],
+        eig_scale: wp.array[wp.mat33],
+        a0: float,
+        a1: float,
+        tet_H: wp.array3d[wp.mat33],
+    ):
+        """Per-tet 4x4 array of 3x3 exact PSD-projected SNH tangent blocks (matches ``matvec_tet_kernel``)."""
+        e = wp.tid()
+        scale = a0 + a1 * beta_e[e]
+        V = rest_vol[e]
+        if scale == 0.0 or V <= 0.0:
+            for a in range(4):
+                for b in range(4):
+                    tet_H[e, a, b] = wp.mat33(0.0)
+            return
+        Dinv = Dm_inv[e]
+        g1 = wp.vec3(Dinv[0, 0], Dinv[0, 1], Dinv[0, 2])
+        g2 = wp.vec3(Dinv[1, 0], Dinv[1, 1], Dinv[1, 2])
+        g3 = wp.vec3(Dinv[2, 0], Dinv[2, 1], Dinv[2, 2])
+        g0 = -(g1 + g2 + g3)
+        U = eig_U[e]
+        Vm = eig_V[e]
+        tw = eig_twist[e]
+        fl = eig_flip[e]
+        As = eig_scale[e]
+        vs = V * scale
+        e0 = wp.vec3(1.0, 0.0, 0.0)
+        e1 = wp.vec3(0.0, 1.0, 0.0)
+        e2 = wp.vec3(0.0, 0.0, 1.0)
+        for b in range(4):
+            gb = g0 if b == 0 else (g1 if b == 1 else (g2 if b == 2 else g3))
+            dP0 = vs * _snh_psd_apply(wp.outer(e0, gb), U, Vm, tw, fl, As)
+            dP1 = vs * _snh_psd_apply(wp.outer(e1, gb), U, Vm, tw, fl, As)
+            dP2 = vs * _snh_psd_apply(wp.outer(e2, gb), U, Vm, tw, fl, As)
+            for a in range(4):
+                ga = g0 if a == 0 else (g1 if a == 1 else (g2 if a == 2 else g3))
+                c0 = dP0 * ga
+                c1 = dP1 * ga
+                c2 = dP2 * ga
+                tet_H[e, a, b] = wp.mat33(
+                    c0[0], c1[0], c2[0],
+                    c0[1], c1[1], c2[1],
+                    c0[2], c1[2], c2[2],
+                )
+
+    @wp.kernel
+    def stretch_elem_hess_kernel(
+        x: wp.array[wp.vec3],
+        edges: wp.array[wp.vec2i],
+        rest_len: wp.array[float],
+        k_stretch: float,
+        edge_H: wp.array[wp.mat33],
+    ):
+        """Per-edge 3x3 PSD spring Hessian block (zero float atomics)."""
+        e = wp.tid()
+        u = edges[e][0]; v = edges[e][1]
+        d = x[v] - x[u]
+        L = wp.length(d)
+        L0 = rest_len[e]
+        if L < 1.0e-12 or L0 < 1.0e-12 or k_stretch == 0.0:
+            edge_H[e] = wp.mat33(0.0)
+            return
+        n = d / L
+        I3 = wp.identity(n=3, dtype=float)
+        nn = wp.outer(n, n)
+        c_iso = wp.max(0.0, 1.0 - L0 / L)
+        edge_H[e] = (k_stretch / L0) * (nn + c_iso * (I3 - nn))
+
+    @wp.kernel
+    def bsr_assemble_kernel(
+        bsr_row: wp.array[int],
+        bsr_col: wp.array[int],
+        pinned: wp.array[int],
+        mass: wp.array[float],
+        c_m: float,
+        contact_diag: wp.array[wp.mat33],
+        has_tri: int,
+        tri_ptr: wp.array[int],
+        tri_eab: wp.array[int],
+        tri_H: wp.array3d[wp.mat33],
+        has_tet: int,
+        tet_ptr: wp.array[int],
+        tet_eab: wp.array[int],
+        tet_H: wp.array3d[wp.mat33],
+        has_hex: int,
+        hex_ptr: wp.array[int],
+        hex_eab: wp.array[int],
+        hex_H: wp.array3d[wp.mat33],
+        has_edge: int,
+        edge_ptr: wp.array[int],
+        edge_eab: wp.array[int],
+        edge_H: wp.array[wp.mat33],
+        has_hinge: int,
+        hinge_ptr: wp.array[int],
+        hinge_eab: wp.array[int],
+        hinge_w: wp.array[wp.vec4],
+        hinge_k: wp.array[float],
+        hinge_beta: wp.array[float],
+        a0: float,
+        a1: float,
+        bsr_blocks: wp.array[wp.mat33],
+    ):
+        """Gather exact 3x3 BSR system matrix blocks ``A_ss`` (elastic + damping + inertia + obstacle contact;
+        pinned rows/columns zeroed; zero float atomics)."""
+        p = wp.tid()
+        u = bsr_row[p]
+        w = bsr_col[p]
+        if pinned[u] != 0 or pinned[w] != 0:
+            bsr_blocks[p] = wp.mat33(0.0)
+            return
+        acc = wp.mat33(0.0)
+        if has_tri != 0:
+            for k in range(tri_ptr[p], tri_ptr[p + 1]):
+                code = tri_eab[k]
+                e = code >> 6
+                a = (code >> 3) & 7
+                b = code & 7
+                acc = acc + tri_H[e, a, b]
+        if has_tet != 0:
+            for k in range(tet_ptr[p], tet_ptr[p + 1]):
+                code = tet_eab[k]
+                e = code >> 6
+                a = (code >> 3) & 7
+                b = code & 7
+                acc = acc + tet_H[e, a, b]
+        if has_hex != 0:
+            for k in range(hex_ptr[p], hex_ptr[p + 1]):
+                code = hex_eab[k]
+                e = code >> 6
+                a = (code >> 3) & 7
+                b = code & 7
+                acc = acc + hex_H[e, a, b]
+        if has_edge != 0:
+            for k in range(edge_ptr[p], edge_ptr[p + 1]):
+                code = edge_eab[k]
+                e = code >> 6
+                a = (code >> 3) & 7
+                b = code & 7
+                sgn = 1.0 if a == b else -1.0
+                acc = acc + sgn * edge_H[e]
+        if has_hinge != 0:
+            h_sc = float(0.0)
+            for k in range(hinge_ptr[p], hinge_ptr[p + 1]):
+                code = hinge_eab[k]
+                e = code >> 6
+                a = (code >> 3) & 7
+                b = code & 7
+                hw = hinge_w[e]
+                h_sc = h_sc + (a0 + a1 * hinge_beta[e]) * hinge_k[e] * hw[a] * hw[b]
+            if h_sc != 0.0:
+                acc = acc + h_sc * wp.identity(n=3, dtype=float)
+        if u == w:
+            acc = acc + (c_m * mass[u]) * wp.identity(n=3, dtype=float) + contact_diag[u]
+        bsr_blocks[p] = acc
+
+    @wp.kernel
+    def bsr_extract_diag_kernel(
+        bsr_diag_idx: wp.array[int],
+        bsr_blocks: wp.array[wp.mat33],
+        pinned: wp.array[int],
+        out_diag: wp.array[wp.vec3],
+    ):
+        """Extract exact system diagonal ``diag(A_ss)`` from BSR diagonal entries."""
+        v = wp.tid()
+        if pinned[v] != 0:
+            out_diag[v] = wp.vec3(1.0, 1.0, 1.0)
+            return
+        D = bsr_blocks[bsr_diag_idx[v]]
+        out_diag[v] = wp.vec3(wp.max(D[0, 0], 1.0e-12), wp.max(D[1, 1], 1.0e-12), wp.max(D[2, 2], 1.0e-12))
+
+    @wp.kernel
+    def bsr_matvec_batch_kernel(
+        bsr_row_ptr: wp.array[int],
+        bsr_col_idx: wp.array[int],
+        bsr_blocks: wp.array[wp.mat33],
+        pinned: wp.array[int],
+        V_in: wp.array2d[wp.vec3],
+        col_active: wp.array[int],
+        V_out: wp.array2d[wp.vec3],
+    ):
+        """Zero-atomic batched 3x3 BSR matrix-vector product ``V_out[col] = A_ss V_in[col]``."""
+        col, v = wp.tid()
+        if col_active[col] == 0:
+            return
+        if pinned[v] != 0:
+            V_out[col, v] = wp.vec3(0.0)
+            return
+        acc = wp.vec3(0.0)
+        for p in range(bsr_row_ptr[v], bsr_row_ptr[v + 1]):
+            acc = acc + bsr_blocks[p] * V_in[col, bsr_col_idx[p]]
+        V_out[col, v] = acc
+
+    @wp.kernel
+    def batch_tile_dot_kernel(
+        A: wp.array2d[wp.vec3],
+        B: wp.array2d[wp.vec3],
+        col_active: wp.array[int],
+        n: int,
+        out: wp.array[float],
+    ):
+        """One-block-per-column tile dot product ``out[col] = sum_v dot(A[col, v], B[col, v])`` (zero atomics)."""
+        col, lane = wp.tid()
+        acc = float(0.0)
+        if col_active[col] != 0:
+            j = lane
+            while j < n:
+                acc += wp.dot(A[col, j], B[col, j])
+                j += wp.block_dim()
+        s = wp.tile_sum(wp.tile(acc))
+        if lane == 0 and col_active[col] != 0:
+            out[col] = s[0]
+
+    @wp.kernel
+    def precond_sanitize_batch_kernel(
+        R_batch: wp.array2d[wp.vec3],
+        nodal_diag: wp.array[wp.mat33],
+        pinned: wp.array[int],
+        col_active: wp.array[int],
+        Z_batch: wp.array2d[wp.vec3],
+    ):
+        col, i = wp.tid()
+        if col_active[col] == 0:
+            return
+        if pinned[i] != 0:
+            Z_batch[col, i] = wp.vec3(0.0)
+            return
+        zi = Z_batch[col, i]
+        if wp.isfinite(zi[0]) and wp.isfinite(zi[1]) and wp.isfinite(zi[2]):
+            return
+        D = nodal_diag[i]
+        d = (D[0, 0] + D[1, 1] + D[2, 2]) / 3.0
+        if d > 0.0 and wp.isfinite(d):
+            Z_batch[col, i] = R_batch[col, i] / d
+        else:
+            Z_batch[col, i] = wp.vec3(0.0)
+
+    @wp.kernel
+    def pcg_setup_batch_kernel(
+        B_batch: wp.array2d[wp.vec3],
+        pinned: wp.array[int],
+        X_batch: wp.array2d[wp.vec3],
+        R_batch: wp.array2d[wp.vec3],
+    ):
+        col, i = wp.tid()
+        X_batch[col, i] = wp.vec3(0.0)
+        R_batch[col, i] = wp.vec3(0.0) if pinned[i] != 0 else B_batch[col, i]
+
+    @wp.kernel
+    def pcg_copy_z_to_p_batch_kernel(
+        Z_batch: wp.array2d[wp.vec3],
+        col_active: wp.array[int],
+        P_batch: wp.array2d[wp.vec3],
+    ):
+        col, i = wp.tid()
+        if col_active[col] != 0:
+            P_batch[col, i] = Z_batch[col, i]
+
+    @wp.kernel
+    def pcg_mark_all_active_kernel(
+        m: int,
+        nl_active: wp.array[int],
+        has_rb: int,
+        c_norm2: wp.array[float],
+        col_active: wp.array[int],
+    ):
+        if wp.tid() != 0:
+            return
+        if nl_active[0] == 0:
+            for col in range(m):
+                col_active[col] = 0
+            return
+        col_active[0] = 1
+        for col in range(1, m):
+            col_active[col] = 1 if (has_rb == 0 or c_norm2[col - 1] > 0.0) else 0
+
+    @wp.kernel
+    def pcg_init_batch_kernel(
+        m: int,
+        nl_active: wp.array[int],
+        rz: wp.array[float],
+        cap: int,
+        rz0: wp.array[float],
+        pcg_it: wp.array[int],
+        col_active: wp.array[int],
+        any_active: wp.array[int],
+    ):
+        if wp.tid() != 0:
+            return
+        pcg_it[0] = 0
+        any_on = int(0)
+        for col in range(m):
+            r0 = rz[col]
+            rz0[col] = r0
+            if nl_active[0] != 0 and col_active[col] != 0 and r0 > 0.0 and cap > 0:
+                col_active[col] = 1
+                any_on = 1
+            else:
+                col_active[col] = 0
+        any_active[0] = any_on
+
+    @wp.kernel
+    def pcg_alpha_batch_kernel(
+        X_batch: wp.array2d[wp.vec3],
+        R_batch: wp.array2d[wp.vec3],
+        P_batch: wp.array2d[wp.vec3],
+        AP_batch: wp.array2d[wp.vec3],
+        rz_old: wp.array[float],
+        pAp: wp.array[float],
+        pcg_it: wp.array[int],
+        col_active: wp.array[int],
+    ):
+        col, i = wp.tid()
+        if col_active[col] == 0:
+            return
+        denom = pAp[col]
+        if denom <= 0.0:
+            if pcg_it[0] == 0:
+                X_batch[col, i] = X_batch[col, i] + P_batch[col, i]
+            return
+        alpha = rz_old[col] / denom
+        X_batch[col, i] = X_batch[col, i] + alpha * P_batch[col, i]
+        R_batch[col, i] = R_batch[col, i] - alpha * AP_batch[col, i]
+
+    @wp.kernel
+    def pcg_beta_batch_kernel(
+        P_batch: wp.array2d[wp.vec3],
+        Z_batch: wp.array2d[wp.vec3],
+        rz_old: wp.array[float],
+        rz_new: wp.array[float],
+        col_active: wp.array[int],
+    ):
+        col, i = wp.tid()
+        if col_active[col] == 0:
+            return
+        denom = rz_old[col]
+        beta = (rz_new[col] / denom) if denom > 0.0 else 0.0
+        P_batch[col, i] = Z_batch[col, i] + beta * P_batch[col, i]
+
+    @wp.kernel
+    def pcg_advance_batch_kernel(
+        m: int,
+        rz_old: wp.array[float],
+        rz_new: wp.array[float],
+        rz0: wp.array[float],
+        pAp: wp.array[float],
+        nl_state: wp.array[float],
+        cap: int,
+        pcg_it: wp.array[int],
+        col_active: wp.array[int],
+        any_active: wp.array[int],
+        stats: wp.array[int],
+    ):
+        if wp.tid() != 0 or any_active[0] == 0:
+            return
+        it = pcg_it[0] + 1
+        pcg_it[0] = it
+        eta = nl_state[1]
+        eta2 = eta * eta
+        any_on = int(0)
+        for col in range(m):
+            if col_active[col] != 0:
+                rn = rz_new[col]
+                rz_old[col] = rn
+                if rn <= eta2 * rz0[col] or it >= cap or pAp[col] <= 0.0:
+                    col_active[col] = 0
+                else:
+                    any_on = 1
+        any_active[0] = any_on
+        stats[2] = wp.max(stats[2], it)
+        stats[5] = wp.max(stats[5], it)
+
+    @wp.kernel
+    def rb_c_norm2_tile_kernel(
+        C: wp.array[wp.vec3],
+        n_q: int,
+        nv: int,
+        c_norm2: wp.array[float],
+        col_active: wp.array[int],
+    ):
+        """Per-DOF norm squared of coupling column ``C[:, j]`` (zero float atomics); skips zero-contact Schur RHSs."""
+        j, lane = wp.tid()
+        acc = float(0.0)
+        i = lane
+        while i < nv:
+            cv = C[i * n_q + j]
+            acc += wp.dot(cv, cv)
+            i += wp.block_dim()
+        s = wp.tile_sum(wp.tile(acc))
+        if lane == 0:
+            c_norm2[j] = s[0]
+            col_active[1 + j] = 1 if s[0] > 0.0 else 0
+            if j == 0:
+                col_active[0] = 0
+
+    @wp.kernel
+    def rb_pack_jc_kernel(
+        Jc: wp.array[wp.vec3],
+        nv: int,
+        c_norm2: wp.array[float],
+        X_batch: wp.array2d[wp.vec3],
+    ):
+        j, i = wp.tid()
+        X_batch[1 + j, i] = Jc[j * nv + i] if c_norm2[j] > 0.0 else wp.vec3(0.0)
+
+    @wp.kernel
+    def rb_build_rhs_batch_kernel(
+        grad: wp.array[wp.vec3],
+        C: wp.array[wp.vec3],
+        n_q: int,
+        c_norm2: wp.array[float],
+        B_batch: wp.array2d[wp.vec3],
+    ):
+        col, i = wp.tid()
+        if col == 0:
+            B_batch[0, i] = -grad[i]
+        else:
+            j = col - 1
+            if c_norm2[j] > 0.0:
+                B_batch[col, i] = B_batch[col, i] + C[i * n_q + j]
+            else:
+                B_batch[col, i] = wp.vec3(0.0)
+
+    @wp.kernel
+    def rb_unpack_schur_kernel(
+        X_batch: wp.array2d[wp.vec3],
+        Jc: wp.array[wp.vec3],
+        nv: int,
+        c_norm2: wp.array[float],
+        dx0: wp.array[wp.vec3],
+        W: wp.array[wp.vec3],
+    ):
+        col, i = wp.tid()
+        if col == 0:
+            dx0[i] = X_batch[0, i]
+        else:
+            j = col - 1
+            W[j * nv + i] = (Jc[j * nv + i] - X_batch[col, i]) if c_norm2[j] > 0.0 else wp.vec3(0.0)
+
+    @wp.kernel
+    def single_pack_rhs_kernel(grad: wp.array[wp.vec3], B_batch: wp.array2d[wp.vec3]):
+        i = wp.tid()
+        B_batch[0, i] = -grad[i]
+
+    @wp.kernel
+    def single_unpack_dx_kernel(X_batch: wp.array2d[wp.vec3], dx: wp.array[wp.vec3]):
+        i = wp.tid()
+        dx[i] = X_batch[0, i]
+
+    @wp.kernel
+    def copy_2d_col_to_1d_kernel(
+        src: wp.array2d[wp.vec3],
+        col: int,
+        col_active: wp.array[int],
+        dst: wp.array[wp.vec3],
+    ):
+        i = wp.tid()
+        dst[i] = src[col, i] if col_active[col] != 0 else wp.vec3(0.0)
+
+    @wp.kernel
+    def add_1d_to_2d_col_kernel(
+        src: wp.array[wp.vec3],
+        col: int,
+        col_active: wp.array[int],
+        dst: wp.array2d[wp.vec3],
+    ):
+        i = wp.tid()
+        if col_active[col] != 0:
+            dst[col, i] = dst[col, i] + src[i]
 
     _ELASTIC_KERNELS = {
         "tet_rest": compute_tet_rest_kernel,
@@ -1332,6 +2029,35 @@ def _get_elastic_kernels():
         "nl_finalize": nl_finalize_kernel,
         "nl_unconverged": nl_unconverged_kernel,
         "nl_step_stats": nl_step_stats_kernel,
+        "ls_diff": ls_diff_kernel,
+        "ls_tile_dot": ls_tile_dot_kernel,
+        "ls_save_phi0": ls_save_phi0_kernel,
+        "ls_init": ls_init_kernel,
+        "ls_set_trial": ls_set_trial_kernel,
+        "ls_advance": ls_advance_kernel,
+        "tri_svk_elem_hess": tri_svk_elem_hess_kernel,
+        "tet_elem_hess": tet_elem_hess_kernel,
+        "stretch_elem_hess": stretch_elem_hess_kernel,
+        "bsr_assemble": bsr_assemble_kernel,
+        "bsr_extract_diag": bsr_extract_diag_kernel,
+        "bsr_matvec_batch": bsr_matvec_batch_kernel,
+        "batch_tile_dot": batch_tile_dot_kernel,
+        "precond_sanitize_batch": precond_sanitize_batch_kernel,
+        "pcg_setup_batch": pcg_setup_batch_kernel,
+        "pcg_copy_z_to_p_batch": pcg_copy_z_to_p_batch_kernel,
+        "pcg_mark_all_active": pcg_mark_all_active_kernel,
+        "pcg_init_batch": pcg_init_batch_kernel,
+        "pcg_alpha_batch": pcg_alpha_batch_kernel,
+        "pcg_beta_batch": pcg_beta_batch_kernel,
+        "pcg_advance_batch": pcg_advance_batch_kernel,
+        "rb_c_norm2_tile": rb_c_norm2_tile_kernel,
+        "rb_pack_jc": rb_pack_jc_kernel,
+        "rb_build_rhs_batch": rb_build_rhs_batch_kernel,
+        "rb_unpack_schur": rb_unpack_schur_kernel,
+        "single_pack_rhs": single_pack_rhs_kernel,
+        "single_unpack_dx": single_unpack_dx_kernel,
+        "copy_2d_col_to_1d": copy_2d_col_to_1d_kernel,
+        "add_1d_to_2d_col": add_1d_to_2d_col_kernel,
     }
     return _ELASTIC_KERNELS
 
@@ -1374,6 +2100,7 @@ class _Obstacles:
         self.kind = wp.array(np.array([s["kind"] for s in specs], dtype=np.int32), dtype=wp.int32, device=device)
         self.dims = wp.array(np.array([s["dims"] for s in specs], dtype=f32).reshape(n, 3), dtype=wp.vec3, device=device)
         self.mu = wp.array(np.array([s["mu"] for s in specs], dtype=f32), dtype=float, device=device)
+        self.k = wp.array(np.array([s.get("k", 0.0) for s in specs], dtype=f32), dtype=float, device=device)
         self.body = wp.array(np.array([s["body"] for s in specs], dtype=np.int32), dtype=wp.int32, device=device)
         self.rb = wp.array(np.array([s["rb"] for s in specs], dtype=np.int32), dtype=wp.int32, device=device)
         self.local = wp.array(local, dtype=wp.transform, device=device)
@@ -1700,11 +2427,39 @@ class SolverElasticOGC(SolverBase):
         self._hotspot_buf = wp.zeros(1, dtype=float, device=device)
         # Device convergence state (drives conditional graph nodes; never read inside a step)
         self._nl_active = wp.zeros(1, dtype=int, device=device)
+        self._nl_loop = wp.zeros(1, dtype=int, device=device)
         self._pcg_active = wp.zeros(1, dtype=int, device=device)
         self._pcg_it = wp.zeros(1, dtype=int, device=device)
         self._nl_acc = wp.zeros(3, dtype=float, device=device)
         self._nl_state = wp.zeros(4, dtype=float, device=device)
         self._stats = wp.zeros(STAT_COUNT, dtype=int, device=device)
+        # Device-resident coupled directional-derivative line search workspaces (allocated ONCE)
+        self._ls_x0 = wp.zeros(nv, dtype=wp.vec3, device=device)
+        self._ls_du = wp.zeros(nv, dtype=wp.vec3, device=device)
+        self._ls_state = wp.zeros(8, dtype=float, device=device)
+        self._ls_active = wp.zeros(1, dtype=int, device=device)
+        self._ls_restore = wp.zeros(1, dtype=int, device=device)
+        self._ls_it = wp.zeros(1, dtype=int, device=device)
+        self._ls_dot = wp.zeros(1, dtype=float, device=device)
+
+        # Static 3x3 Block-CSR (BSR) structure and batched multi-RHS PCG workspaces (zero float atomics)
+        self._bsr_nnz = 0
+        self._batch_m = 0
+        self._B_b = None
+        self._X_b = None
+        self._R_b = None
+        self._Z_b = None
+        self._P_b = None
+        self._AP_b = None
+        self._rz_old_b = None
+        self._rz_new_b = None
+        self._rz0_b = None
+        self._pAp_b = None
+        self._col_active_b = None
+        self._c_norm2_b = wp.zeros(1, dtype=float, device=device)
+        if hasattr(self.mas, "bind_bsr"):
+            self._init_bsr(device)
+            self._ensure_batch(1)
 
         # Obstacle table (host specs; uploaded outside graph capture)
         self._obstacle_specs: list[dict[str, Any]] = []
@@ -1751,6 +2506,135 @@ class SolverElasticOGC(SolverBase):
             P_tent = build_rbm_basis_cpu(v0, chosen_lv.fine_to_cluster, chosen_lv.num_clusters, pin_np)
             if P_tent is not None:
                 self._coarse_gpu = GPUCoarseSpace(P_tent, device=device, reg_rel=1.0e-7)
+                if hasattr(self._coarse_gpu, "bind_sparsity") and getattr(self, "_bsr_row_ptr_np", None) is not None:
+                    self._coarse_gpu.bind_sparsity(
+                        self._bsr_row_ptr_np,
+                        self._bsr_col_np,
+                        has_dynamic_offdiag=False,
+                    )
+                if hasattr(self._coarse_gpu, "ensure_batch"):
+                    self._coarse_gpu.ensure_batch(1)
+
+    def _init_bsr(self, device: Any) -> None:
+        """Build static 3x3 Block-CSR adjacency and element-to-BSR gather maps (host, once; zero float atomics)."""
+        import warp as wp
+
+        nv = self.num_verts
+        els = self._elements_np
+        u_parts = [np.arange(nv, dtype=np.int64)]
+        w_parts = [np.arange(nv, dtype=np.int64)]
+        fam_raw: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+        def _collect(name: str, conn: np.ndarray | None, k_nodes: int) -> None:
+            if conn is None or len(conn) == 0:
+                return
+            arr = np.asarray(conn, dtype=np.int64).reshape(-1, k_nodes)
+            ne = len(arr)
+            e_ids = np.repeat(np.arange(ne, dtype=np.int64), k_nodes * k_nodes)
+            aa = np.tile(np.repeat(np.arange(k_nodes, dtype=np.int64), k_nodes), ne)
+            bb = np.tile(np.arange(k_nodes, dtype=np.int64), ne * k_nodes)
+            uu = arr[e_ids, aa]
+            ww = arr[e_ids, bb]
+            eab = ((e_ids << 6) | (aa << 3) | bb).astype(np.int32)
+            u_parts.append(uu)
+            w_parts.append(ww)
+            fam_raw[name] = (uu, ww, eab)
+
+        if self.config.use_svk_cloth and self.num_tris > 0:
+            _collect("tri", els["tris"], 3)
+        elif self.num_edges > 0 and self._edges_np is not None:
+            _collect("edge", self._edges_np[0], 2)
+        if self.num_tets > 0:
+            _collect("tet", els["tets"], 4)
+        if self.num_hexes > 0:
+            _collect("hex", els["hexes"], 8)
+        if self.num_hinges > 0:
+            _collect("hinge", self._hinges_np, 4)
+
+        all_u = np.concatenate(u_parts)
+        all_w = np.concatenate(w_parts)
+        keys = np.unique(all_u * np.int64(nv) + all_w)
+        bsr_row = (keys // np.int64(nv)).astype(np.int32)
+        bsr_col = (keys % np.int64(nv)).astype(np.int32)
+        nnz = int(len(keys))
+        row_counts = np.bincount(bsr_row, minlength=nv).astype(np.int32)
+        row_ptr = np.zeros(nv + 1, dtype=np.int32)
+        np.cumsum(row_counts, out=row_ptr[1:])
+        diag_keys = np.arange(nv, dtype=np.int64) * np.int64(nv + 1)
+        diag_idx = np.searchsorted(keys, diag_keys).astype(np.int32)
+
+        self._bsr_nnz = nnz
+        self._bsr_row_ptr_np = row_ptr
+        self._bsr_col_np = bsr_col
+        self._bsr_row_wp = wp.array(bsr_row, dtype=int, device=device)
+        self._bsr_col_wp = wp.array(bsr_col, dtype=int, device=device)
+        self._bsr_row_ptr_wp = wp.array(row_ptr, dtype=int, device=device)
+        self._bsr_diag_idx_wp = wp.array(diag_idx, dtype=int, device=device)
+        self._bsr_blocks_wp = wp.zeros(max(1, nnz), dtype=wp.mat33, device=device)
+        if hasattr(self.mas, "bind_bsr"):
+            self.mas.bind_bsr(row_ptr, bsr_col)
+
+        dummy_ptr = wp.zeros(max(2, nnz + 1), dtype=int, device=device)
+        dummy_eab = wp.zeros(1, dtype=int, device=device)
+        self._bsr_fam_ptr: dict[str, Any] = {}
+        self._bsr_fam_eab: dict[str, Any] = {}
+        self._bsr_has_fam: dict[str, int] = {}
+        for name in ("tri", "tet", "hex", "edge", "hinge"):
+            if name not in fam_raw:
+                self._bsr_has_fam[name] = 0
+                self._bsr_fam_ptr[name] = dummy_ptr
+                self._bsr_fam_eab[name] = dummy_eab
+                continue
+            uu, ww, eab = fam_raw[name]
+            pos = np.searchsorted(keys, uu * np.int64(nv) + ww).astype(np.int32)
+            order = np.argsort(pos, kind="stable")
+            eab_s = eab[order]
+            cnt = np.bincount(pos[order], minlength=nnz).astype(np.int32)
+            ptr = np.zeros(nnz + 1, dtype=np.int32)
+            np.cumsum(cnt, out=ptr[1:])
+            self._bsr_has_fam[name] = 1
+            self._bsr_fam_ptr[name] = wp.array(ptr, dtype=int, device=device)
+            self._bsr_fam_eab[name] = wp.array(eab_s if len(eab_s) else np.zeros(1, dtype=np.int32), dtype=int, device=device)
+
+        # Element Hessian scratch arrays (written with zero atomics once per Newton iter)
+        self._tri_H_wp = wp.zeros((max(1, self.num_tris), 3, 3), dtype=wp.mat33, device=device) if self._bsr_has_fam["tri"] else wp.zeros((1, 1, 1), dtype=wp.mat33, device=device)
+        self._tet_H_wp = wp.zeros((max(1, self.num_tets), 4, 4), dtype=wp.mat33, device=device) if self._bsr_has_fam["tet"] else wp.zeros((1, 1, 1), dtype=wp.mat33, device=device)
+        self._hex_H_wp = wp.zeros((max(1, self.num_hexes), 8, 8), dtype=wp.mat33, device=device) if self._bsr_has_fam["hex"] else wp.zeros((1, 1, 1), dtype=wp.mat33, device=device)
+        if self._bsr_has_fam["hex"] and self.config.hex_formulation == "total_lagrangian":
+            self._hex_F_gp_wp = wp.zeros((max(1, self.num_hexes), 9), dtype=wp.mat33, device=device)
+            self._hex_Sp_gp_wp = wp.zeros((max(1, self.num_hexes), 9), dtype=wp.mat33, device=device)
+        else:
+            self._hex_F_gp_wp = None
+            self._hex_Sp_gp_wp = None
+        self._edge_H_wp = wp.zeros(max(1, self.num_edges), dtype=wp.mat33, device=device) if self._bsr_has_fam["edge"] else wp.zeros(1, dtype=wp.mat33, device=device)
+        self._dummy_hinge_w = wp.zeros(1, dtype=wp.vec4, device=device)
+        self._dummy_hinge_f = wp.zeros(1, dtype=float, device=device)
+
+    def _ensure_batch(self, m: int) -> None:
+        """Pre-allocate batched multi-RHS PCG buffers for ``m`` columns (outside graph capture)."""
+        import warp as wp
+
+        m_i = max(1, int(m))
+        if self._batch_m >= m_i and self._B_b is not None:
+            return
+        dev, nv = self.device, self.num_verts
+        self._B_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._X_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._R_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._Z_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._P_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._AP_b = wp.zeros((m_i, nv), dtype=wp.vec3, device=dev)
+        self._rz_old_b = wp.zeros(m_i, dtype=float, device=dev)
+        self._rz_new_b = wp.zeros(m_i, dtype=float, device=dev)
+        self._rz0_b = wp.zeros(m_i, dtype=float, device=dev)
+        self._pAp_b = wp.zeros(m_i, dtype=float, device=dev)
+        self._col_active_b = wp.zeros(m_i, dtype=int, device=dev)
+        self._c_norm2_b = wp.zeros(max(1, m_i - 1), dtype=float, device=dev)
+        self._batch_m = m_i
+        if hasattr(self.mas, "ensure_batch"):
+            self.mas.ensure_batch(m_i)
+        if getattr(self, "_coarse_gpu", None) is not None and hasattr(self._coarse_gpu, "ensure_batch"):
+            self._coarse_gpu.ensure_batch(m_i)
 
     def _elastic_diag_np(self, mats: dict | None = None) -> np.ndarray:
         """Largest-eigenvalue bound of each vertex's rest elastic stiffness block (per-element materials).
@@ -1915,6 +2799,7 @@ class SolverElasticOGC(SolverBase):
         dims: Any,
         *,
         mu: Any = None,
+        k: Any = None,
         body_idx: Any = None,
         rigid_block_body: Any = None,
         append: bool = True,
@@ -1931,6 +2816,7 @@ class SolverElasticOGC(SolverBase):
         quat = np.asarray(quats_xyzw, dtype=np.float64).reshape(n, 4)
         dm = np.asarray(dims, dtype=np.float64).reshape(n, 3)
         mu_a = np.broadcast_to(np.asarray(self.ogc_cfg.friction_mu if mu is None else mu, dtype=np.float64), (n,))
+        k_a = np.broadcast_to(np.asarray(0.0 if k is None else k, dtype=np.float64), (n,))
         bi = np.broadcast_to(np.asarray(-1 if body_idx is None else body_idx, dtype=np.int64), (n,))
         rbi = np.broadcast_to(np.asarray(-1 if rigid_block_body is None else rigid_block_body, dtype=np.int64), (n,))
         if not append:
@@ -1939,7 +2825,7 @@ class SolverElasticOGC(SolverBase):
             self._obstacle_specs.append({
                 "kind": int(kinds_a[i]), "pos": tuple(float(v) for v in pos[i]),
                 "quat": tuple(float(v) for v in quat[i]), "dims": tuple(float(v) for v in dm[i]),
-                "mu": float(mu_a[i]), "body": int(bi[i]), "rb": int(rbi[i]),
+                "mu": float(mu_a[i]), "k": float(k_a[i]), "body": int(bi[i]), "rb": int(rbi[i]),
             })
         self.n_box_obstacles = sum(1 for s in self._obstacle_specs if s["kind"] == OBS_BOX)
         self._obs = None
@@ -2184,15 +3070,16 @@ class SolverElasticOGC(SolverBase):
     def _setup(self, state: Any) -> None:
         import warp as wp
 
-        if wp.get_device(self.device).is_capturing:
+        dev = wp.get_device(self.device)
+        if dev.is_capturing:
             raise RuntimeError("SolverElasticOGC: bind_initial_state()/the first step must run outside graph capture")
         cu = self.config.use_conditional_graph
-        self._conditional = bool(wp.is_conditional_graph_supported()) if cu is None else bool(cu)
+        self._conditional = bool((wp.is_conditional_graph_supported() if cu is None else cu) and dev.is_cuda)
         specs = [s for s in self._obstacle_specs if s.get("source") != "legacy_floor"]
         if self.ogc_cfg.enabled:
             specs.append({"kind": OBS_HALF_SPACE, "pos": (0.0, 0.0, float(self.ogc_cfg.floor_z)),
                           "quat": (0.0, 0.0, 0.0, 1.0), "dims": (0.0, 0.0, 0.0),
-                          "mu": float(self.ogc_cfg.friction_mu), "body": -1, "rb": -1, "source": "legacy_floor"})
+                          "mu": float(self.ogc_cfg.friction_mu), "k": 0.0, "body": -1, "rb": -1, "source": "legacy_floor"})
         self._obstacle_specs = specs
         if self._spring_pan_cfg is not None and self._rb_bodies is None:
             if state is None or getattr(state, "body_q", None) is None:
@@ -2217,13 +3104,15 @@ class SolverElasticOGC(SolverBase):
                 self._obstacle_specs.append({
                     "kind": int(ob["kind"]), "pos": tuple(ob["pos"]), "quat": tuple(ob["quat"]),
                     "dims": tuple(ob["dims"]), "mu": float(ob.get("mu", self.ogc_cfg.friction_mu)),
-                    "body": int(bi), "rb": int(slot_of[bi]), "source": "rigid_block",
+                    "k": float(ob.get("k", 0.0)), "body": int(bi), "rb": int(slot_of[bi]), "source": "rigid_block",
                 })
             self.rigid_block = rb
             n_b = max(1, len(state.body_q))
             self._rb_body_f = wp.zeros(n_b, dtype=wp.spatial_vector, device=self.device)
         self._obs = _Obstacles(self._obstacle_specs, self.device) if self._obstacle_specs else None
         self.n_box_obstacles = sum(1 for s in self._obstacle_specs if s["kind"] == OBS_BOX)
+        m_batch = 1 + (int(self.rigid_block.n_q) if self.rigid_block is not None else 0)
+        self._ensure_batch(m_batch)
         self._step_graphs = {}
         self._setup_done = True
 
@@ -2233,15 +3122,21 @@ class SolverElasticOGC(SolverBase):
 
     def graph_key(self) -> tuple:
         """Host-static parameters baked into a captured step: ``(K, PCG cap, rho_inf, n_q > 0, conditional)``."""
-        return (int(self._K), int(self._pcg_cap), round(float(self.config.rho_inf), 6),
+        cap = self._pcg_bound(True) if self._conditional else int(self._pcg_cap)
+        return (int(self._K), int(cap), round(float(self.config.rho_inf), 6),
                 bool(self.rigid_block_dofs > 0), bool(self._conditional))
 
     def escalate(self) -> bool:
-        """Next Newton template (or a doubled PCG cap at the largest template); invalidates captured graphs."""
+        """Next Newton template (or a doubled PCG cap at the largest template when PCG actually hit the cap);
+        invalidates captured graphs."""
         larger = sorted(int(t) for t in self.config.newton_templates if int(t) > self._K)
         if larger:
             self._K = larger[0]
         else:
+            if self._conditional and self.config.pcg_iters <= 0:
+                return False
+            if self._pcg_cap > 0 and int(self._stats.numpy()[STAT_PCG_MAX]) < int(self._pcg_cap):
+                return False
             bound = 3 * max(1, int(np.count_nonzero(self.pinned_np == 0)))
             new_cap = min(bound, max(1, 2 * int(self._pcg_cap)))
             if new_cap == int(self._pcg_cap):
@@ -2253,6 +3148,7 @@ class SolverElasticOGC(SolverBase):
     def nonlinear_stats(self) -> dict[str, Any]:
         """Cumulative device counters (one host read; call between steps, never inside capture)."""
         s = self._stats.numpy()
+        cap = self._pcg_bound(True) if self._conditional else int(self._pcg_cap)
         return {
             "steps": int(s[STAT_STEPS]),
             "newton_solves": int(s[STAT_NEWTON_SOLVES]),
@@ -2260,7 +3156,7 @@ class SolverElasticOGC(SolverBase):
             "unconverged_steps": int(s[STAT_UNCONVERGED]),
             "newton_solves_hist": [int(v) for v in s[STAT_HIST0: STAT_HIST0 + 9]],
             "newton_template": int(self._K),
-            "pcg_cap": int(self._pcg_cap),
+            "pcg_cap": int(cap),
             "conditional_graphs": bool(self._conditional),
         }
 
@@ -2379,12 +3275,15 @@ class SolverElasticOGC(SolverBase):
         oc = self.ogc_cfg
         return float(oc.safety_gamma), float(oc.two_sided_gamma), float(oc.min_clearance)
 
-    def _assemble(self, h: float, co: dict, refactor: bool) -> None:
-        """Gradient, contact blocks, rigid-block terms and (when ``refactor``) the MAS / coarse factorization."""
+    def _has_contact(self) -> bool:
+        return bool(self._obs is not None or (self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None))
+
+    def _assemble_state(self, h: float, co: dict) -> None:
+        """Evaluate residual gradient, contact tangent blocks, safety radii and rigid-block terms at ``(x, q)``."""
         import warp as wp
 
         ek, ok, dev, nv = self.ek, self.ok, self.device, self.num_verts
-        af, s_f, c_v, c_m = co["alpha_f"], co["s_f"], co["c_v"], co["c_m"]
+        af, c_v, c_m = co["alpha_f"], co["c_v"], co["c_m"]
         wp.launch(ek["alpha_state"], dim=nv, device=dev,
                   inputs=[self.x_wp, self.x_prev_wp, self.vel_wp, self.acc_wp, self.pinned_wp, float(af), float(c_v),
                           float(co["q_v"]), float(co["q_a"]), self._x_alpha, self._v_alpha])
@@ -2394,12 +3293,8 @@ class SolverElasticOGC(SolverBase):
             wp.launch(ek["tet_snh_eigen"], dim=self.num_tets, device=dev,
                       inputs=[self._x_alpha, self.tets_wp, self.Dm_inv_wp, self.tet_mu_wp, self.tet_lam_wp, self._tet_eig_U,
                               self._tet_eig_V, self._tet_eig_twist, self._tet_eig_flip, self._tet_eig_scale])
-        if refactor:
-            self.mas.zero_blocks()
-        # 1. Elastic forces at the alpha level (+ preconditioner blocks of the PSD tangent)
+        # 1. Elastic forces at the alpha level
         self._elastic_grad(self._x_alpha, self._grad)
-        if refactor:
-            self._elastic_mas(self._x_alpha, s_f, s_f * c_v)
         # 2. Momentum-conserving stiffness-proportional Rayleigh damping beta_e K_e v_a
         if self._has_damping and c_v > 0.0:
             self._damp_grad.zero_()
@@ -2424,27 +3319,180 @@ class SolverElasticOGC(SolverBase):
             wp.launch(ok["add_obstacle_contacts"], dim=self.num_boundary, device=dev,
                       inputs=[self.x_wp, self.x_prev_wp, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_mu_wp,
                               self._v_dhat_wp, self._v_k_wp, self._v_rmin_wp, self._v_epsv_wp, obs.count, obs.kind, obs.dims,
-                              obs.mu, obs.rb, obs.X, obs.v, obs.w, obs.c, float(g1), float(g2), float(h), *rb_args,
+                              obs.mu, obs.k, obs.rb, obs.X, obs.v, obs.w, obs.c, float(g1), float(g2), float(h), *rb_args,
                               self._grad, self._nodal_diag, self._contact_diag, self._safety_r, *rb_out])
         if rb is not None:
             rb.static_contacts(obs, h)
-        # 6. Unified 4-node VF + EE cloth self-contact on offset surfaces
+        # 6. Unified 4-node VF + EE cloth self-contact on offset surfaces (gradient & nodal diag)
         if self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None:
-            self._self_contact_assemble(h, refactor)
-        # 7. Factorize MAS blocks & GPU 6-DOF RBM/SA-AMG coarse space
-        if refactor:
-            sys_diag = None
+            self._self_contact_assemble(h, False)
+
+    def _assemble_bsr(self, h: float, co: dict) -> None:
+        """Assemble the static 3x3 BSR system matrix ``A_ss`` for the current state (zero float atomics)."""
+        import warp as wp
+
+        del h
+        dev = self.device
+        a0 = float(co["s_f"])
+        a1 = float(co["s_f"] * co["c_v"])
+        c_m = float(co["c_m"])
+        s = self._global_scale(a0, a1)
+        if self._bsr_has_fam["tri"]:
+            wp.launch(
+                self.ek["tri_svk_elem_hess"],
+                dim=self.num_tris,
+                device=dev,
+                inputs=[self._x_alpha, self.tris_wp, self.tri_dm_inv_wp, self.tri_rest_area_wp,
+                        self.tri_thick_wp, self.tri_mu_wp, self.tri_lam_wp, self.tri_beta_wp, a0, a1, self._tri_H_wp],
+            )
+        if self._bsr_has_fam["tet"]:
+            wp.launch(
+                self.ek["tet_elem_hess"],
+                dim=self.num_tets,
+                device=dev,
+                inputs=[self.Dm_inv_wp, self.rest_vol_wp, self.tet_beta_wp, self._tet_eig_U, self._tet_eig_V,
+                        self._tet_eig_twist, self._tet_eig_flip, self._tet_eig_scale, a0, a1, self._tet_H_wp],
+            )
+        if self._bsr_has_fam["hex"]:
+            if self.config.hex_formulation == "total_lagrangian":
+                wp.launch(
+                    self.hk["tl_gauss_state"],
+                    dim=(self.num_hexes, 9),
+                    device=dev,
+                    inputs=[self._x_alpha, self.x0_wp, self.hexes_wp, self.B_gauss_tl_wp, self.B_center_tl_wp,
+                            self.hex_frame_wp, self.hex_mu_wp, self.hex_lam_wp, self._hex_F_gp_wp, self._hex_Sp_gp_wp],
+                )
+                wp.launch(
+                    self.hk["tl_elem_hess"],
+                    dim=(self.num_hexes, 8, 8),
+                    device=dev,
+                    inputs=[self.B_gauss_tl_wp, self.w_gauss_wp, self.B_center_tl_wp, self.vol_hex_wp,
+                            self.hex_mu_wp, self.hex_lam_wp, self.hex_beta_wp, self._hex_F_gp_wp, self._hex_Sp_gp_wp,
+                            a0, a1, self._hex_H_wp],
+                )
+            else:
+                wp.launch(
+                    self.hk["sri_elem_hess"],
+                    dim=(self.num_hexes, 8, 8),
+                    device=dev,
+                    inputs=[self.B_gauss_wp, self.w_gauss_wp, self.B_center_wp, self.vol_hex_wp,
+                            float(self.mu * s), float(self.lam * s), self._hex_H_wp],
+                )
+        if self._bsr_has_fam["edge"]:
+            wp.launch(
+                self.ek["stretch_elem_hess"],
+                dim=self.num_edges,
+                device=dev,
+                inputs=[self._x_alpha, self.edges_wp, self.edge_rest_wp, float(self.k_stretch * s), self._edge_H_wp],
+            )
+        hw = self.hinge_w_wp if self.num_hinges > 0 else self._dummy_hinge_w
+        hk = self.hinge_k_wp if self.num_hinges > 0 else self._dummy_hinge_f
+        hb = self.hinge_beta_wp if self.num_hinges > 0 else self._dummy_hinge_f
+        wp.launch(
+            self.ek["bsr_assemble"],
+            dim=self._bsr_nnz,
+            device=dev,
+            inputs=[
+                self._bsr_row_wp, self._bsr_col_wp, self.pinned_wp, self.mass_wp, c_m, self._contact_diag,
+                self._bsr_has_fam["tri"], self._bsr_fam_ptr["tri"], self._bsr_fam_eab["tri"], self._tri_H_wp,
+                self._bsr_has_fam["tet"], self._bsr_fam_ptr["tet"], self._bsr_fam_eab["tet"], self._tet_H_wp,
+                self._bsr_has_fam["hex"], self._bsr_fam_ptr["hex"], self._bsr_fam_eab["hex"], self._hex_H_wp,
+                self._bsr_has_fam["edge"], self._bsr_fam_ptr["edge"], self._bsr_fam_eab["edge"], self._edge_H_wp,
+                self._bsr_has_fam["hinge"], self._bsr_fam_ptr["hinge"], self._bsr_fam_eab["hinge"], hw, hk, hb, a0, a1,
+                self._bsr_blocks_wp,
+            ],
+        )
+
+    def _matvec_batch(self, V_in: Any, V_out: Any, col_active: Any, m: int, *, include_self_contact: bool = True) -> None:
+        """Zero-atomic batched ``V_out[col] = A_ss V_in[col]`` for ``m`` columns (incl. dynamic self-contact on all active cols)."""
+        import warp as wp
+
+        m_i = int(m)
+        wp.launch(
+            self.ek["bsr_matvec_batch"],
+            dim=(m_i, self.num_verts),
+            device=self.device,
+            inputs=[self._bsr_row_ptr_wp, self._bsr_col_wp, self._bsr_blocks_wp, self.pinned_wp, V_in, col_active, V_out],
+        )
+        oc = self.ogc_cfg
+        if include_self_contact and oc.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None:
+            inv_h = 1.0 / float(self._h)
+            for col in range(m_i):
+                wp.launch(
+                    self.ek["copy_2d_col_to_1d"],
+                    dim=self.num_verts,
+                    device=self.device,
+                    inputs=[V_in, col, col_active, self._p],
+                )
+                self._Ap.zero_()
+                wp.launch(
+                    self.ok["stencil4_matvec"],
+                    dim=self._sc_max_pairs,
+                    device=self.device,
+                    inputs=[self.x_wp, self.x_prev_wp, self._p, self.pinned_wp, self._sc_count, self._sc_max_pairs,
+                            self._sc_ids, self._sc_w, float(oc.self_contact_d_hat), float(oc.self_contact_offset),
+                            float(oc.self_contact_stiffness), float(oc.friction_mu), float(oc.friction_eps_v),
+                            inv_h, self._Ap],
+                )
+                wp.launch(
+                    self.ek["add_1d_to_2d_col"],
+                    dim=self.num_verts,
+                    device=self.device,
+                    inputs=[self._Ap, col, col_active, V_out],
+                )
+
+    def _apply_precond_batch(self, R_batch: Any, Z_batch: Any, col_active: Any, m: int) -> None:
+        import warp as wp
+
+        self.mas.apply_batch(self.pinned_wp, R_batch, Z_batch, col_active, int(m))
+        if self._coarse_gpu is not None:
+            self._coarse_gpu.apply_add_batch(R_batch, Z_batch, col_active, int(m))
+        wp.launch(
+            self.ek["precond_sanitize_batch"],
+            dim=(int(m), self.num_verts),
+            device=self.device,
+            inputs=[R_batch, self._nodal_diag, self.pinned_wp, col_active, Z_batch],
+        )
+
+    def _factor_precond(self, h: float, co: dict) -> None:
+        """Assemble BSR, factorize MAS blocks (gathered from BSR) and the GPU 6-DOF RBM/SA-AMG coarse space."""
+        import warp as wp
+
+        dev, nv = self.device, self.num_verts
+        self._assemble_bsr(h, co)
+        has_sc = bool(self.ogc_cfg.self_contact_enabled and self.num_tris > 0 and self._sc_count is not None)
+        sys_diag = None
+        if has_sc:
+            s_f, c_v = co["s_f"], co["c_v"]
+            self.mas.zero_blocks()
+            self._elastic_mas(self._x_alpha, s_f, s_f * c_v)
+            self._self_contact_mas()
             if self._coarse_gpu is not None and float(self.config.sa_amg_omega) > 0.0 and self.mas.num_levels >= 1:
                 wp.launch(self._coarse_gpu.kernels["extract_diag"], dim=nv, device=dev,
                           inputs=[self.mas.fine_to_cluster_wp[0], self.mas.fine_to_slot_wp[0], self.mas.block_dims[0],
                                   self.mas.blocks_wp[0], self._nodal_diag, self.pinned_wp, self._coarse_gpu._sys_diag_buf])
                 sys_diag = self._coarse_gpu._sys_diag_buf
             self.mas.add_nodal_diagonals_and_factorize(self.pinned_wp, self._nodal_diag, reg_eps=self.config.mas_reg_eps)
-            if self._coarse_gpu is not None:
-                self._coarse_gpu.assemble_and_factorize(
-                    self._matvec, float(c_m), smooth_omega=float(self.config.sa_amg_omega), sys_diag=sys_diag,
-                    pinned=self.pinned_wp,
-                )
+        else:
+            self.mas.assemble_from_bsr(self._bsr_blocks_wp)
+            if self._coarse_gpu is not None and float(self.config.sa_amg_omega) > 0.0:
+                wp.launch(self.ek["bsr_extract_diag"], dim=nv, device=dev,
+                          inputs=[self._bsr_diag_idx_wp, self._bsr_blocks_wp, self.pinned_wp, self._coarse_gpu._sys_diag_buf])
+                sys_diag = self._coarse_gpu._sys_diag_buf
+            self.mas.factorize(reg_eps=self.config.mas_reg_eps)
+        if self._coarse_gpu is not None:
+            self._coarse_gpu.assemble_and_factorize_batch(
+                lambda vin, vout, act, mc: self._matvec_batch(vin, vout, act, mc, include_self_contact=False),
+                smooth_omega=float(self.config.sa_amg_omega),
+                sys_diag=sys_diag,
+                pinned=self.pinned_wp,
+            )
+
+    def _assemble(self, h: float, co: dict, refactor: bool) -> None:
+        """Gradient, contact blocks, rigid-block terms and (when ``refactor``) the MAS / coarse factorization."""
+        self._assemble_state(h, co)
+        if refactor:
+            self._factor_precond(h, co)
 
     def _no_rb_args(self) -> list:
         import warp as wp
@@ -2508,12 +3556,20 @@ class SolverElasticOGC(SolverBase):
                           self._sc_w, d_hat, off, float(oc.self_contact_stiffness), float(oc.friction_mu),
                           float(oc.friction_eps_v), inv_h, self._grad, self._nodal_diag])
         if refactor:
-            for lv in range(self.mas.num_levels):
-                wp.launch(ok["stencil4_mas"], dim=self._sc_max_pairs, device=dev,
-                          inputs=[self.x_wp, self.x_prev_wp, self.pinned_wp, self._sc_count, self._sc_max_pairs,
-                                  self._sc_ids, self._sc_w, d_hat, off, float(oc.self_contact_stiffness),
-                                  self.mas.fine_to_cluster_wp[lv], self.mas.fine_to_slot_wp[lv], self.mas.block_dims[lv],
-                                  self.mas.blocks_wp[lv]])
+            self._self_contact_mas()
+
+    def _self_contact_mas(self) -> None:
+        import warp as wp
+
+        ok, dev, oc = self.ok, self.device, self.ogc_cfg
+        d_hat = float(oc.self_contact_d_hat)
+        off = float(oc.self_contact_offset)
+        for lv in range(self.mas.num_levels):
+            wp.launch(ok["stencil4_mas"], dim=self._sc_max_pairs, device=dev,
+                      inputs=[self.x_wp, self.x_prev_wp, self.pinned_wp, self._sc_count, self._sc_max_pairs,
+                              self._sc_ids, self._sc_w, d_hat, off, float(oc.self_contact_stiffness),
+                              self.mas.fine_to_cluster_wp[lv], self.mas.fine_to_slot_wp[lv], self.mas.block_dims[lv],
+                              self.mas.blocks_wp[lv]])
 
     def _apply_precond(self, r_wp: Any, z_wp: Any) -> None:
         import warp as wp
@@ -2579,13 +3635,51 @@ class SolverElasticOGC(SolverBase):
                 body()
 
     def _pcg_bound(self, graphed: bool) -> int:
-        """Captured graphs use the measured / configured cap; eager steps run to convergence within the
-        exact-arithmetic CG bound (3 DOFs per unpinned vertex) unless a fixed cap is configured."""
+        """Eager and conditional-graph steps run to convergence within the exact-arithmetic CG bound
+        (3 DOFs per unpinned vertex) unless a fixed cap is configured; unrolled masked graphs use the
+        measured / escalated cap."""
         if self.config.pcg_iters > 0:
             return int(self._pcg_cap)
-        if graphed and self._pcg_cap > 0:
+        if graphed and (not self._conditional) and self._pcg_cap > 0:
             return int(self._pcg_cap)
         return int(3 * max(1, int(np.count_nonzero(self.pinned_np == 0))))
+
+    def _pcg_batch(self, B_batch: Any, X_batch: Any, m: int, graphed: bool, *, has_rb: bool) -> None:
+        """Batched zero-atomic PCG solving ``A_ss X[col] = B[col]`` simultaneously for ``m`` RHS columns."""
+        import warp as wp
+
+        ek, dev, nv = self.ek, self.device, self.num_verts
+        m_i = int(m)
+        cap = self._pcg_bound(graphed)
+        wp.launch(ek["pcg_setup_batch"], dim=(m_i, nv), device=dev, inputs=[B_batch, self.pinned_wp, X_batch, self._R_b])
+        wp.launch(ek["pcg_mark_all_active"], dim=1, device=dev,
+                  inputs=[m_i, self._nl_active, 1 if has_rb else 0, self._c_norm2_b, self._col_active_b])
+        self._apply_precond_batch(self._R_b, self._Z_b, self._col_active_b, m_i)
+        wp.launch(ek["pcg_copy_z_to_p_batch"], dim=(m_i, nv), device=dev,
+                  inputs=[self._Z_b, self._col_active_b, self._P_b])
+        wp.launch_tiled(ek["batch_tile_dot"], dim=[m_i], block_dim=LS_TILE_BLOCK_DIM, device=dev,
+                        inputs=[self._R_b, self._Z_b, self._col_active_b, nv, self._rz_old_b])
+        wp.launch(ek["pcg_init_batch"], dim=1, device=dev,
+                  inputs=[m_i, self._nl_active, self._rz_old_b, cap, self._rz0_b, self._pcg_it,
+                          self._col_active_b, self._pcg_active])
+
+        def body() -> None:
+            self._matvec_batch(self._P_b, self._AP_b, self._col_active_b, m_i)
+            wp.launch_tiled(ek["batch_tile_dot"], dim=[m_i], block_dim=LS_TILE_BLOCK_DIM, device=dev,
+                            inputs=[self._P_b, self._AP_b, self._col_active_b, nv, self._pAp_b])
+            wp.launch(ek["pcg_alpha_batch"], dim=(m_i, nv), device=dev,
+                      inputs=[X_batch, self._R_b, self._P_b, self._AP_b, self._rz_old_b, self._pAp_b,
+                              self._pcg_it, self._col_active_b])
+            self._apply_precond_batch(self._R_b, self._Z_b, self._col_active_b, m_i)
+            wp.launch_tiled(ek["batch_tile_dot"], dim=[m_i], block_dim=LS_TILE_BLOCK_DIM, device=dev,
+                            inputs=[self._R_b, self._Z_b, self._col_active_b, nv, self._rz_new_b])
+            wp.launch(ek["pcg_beta_batch"], dim=(m_i, nv), device=dev,
+                      inputs=[self._P_b, self._Z_b, self._rz_old_b, self._rz_new_b, self._col_active_b])
+            wp.launch(ek["pcg_advance_batch"], dim=1, device=dev,
+                      inputs=[m_i, self._rz_old_b, self._rz_new_b, self._rz0_b, self._pAp_b, self._nl_state,
+                              cap, self._pcg_it, self._col_active_b, self._pcg_active, self._stats])
+
+        self._cond_while(self._pcg_active, body, cap, graphed)
 
     def _pcg(self, b: Any, x: Any, graphed: bool) -> None:
         """Masked PCG for ``A x = b`` stopping at ``r.z <= eta^2 r0.z0`` (device forcing ``eta``) or the cap."""
@@ -2627,8 +3721,8 @@ class SolverElasticOGC(SolverBase):
         if self.rigid_block is not None:
             self.rigid_block.norm(self._nl_acc)
         wp.launch(self.ek["nl_finalize"], dim=1, device=self.device,
-                  inputs=[self._nl_active, self._nl_acc, float(self.config.newton_tol), float(self._eta_floor()),
-                          self._nl_state, self._stats])
+                  inputs=[self._nl_active, self._nl_loop, self._nl_acc, float(self.config.newton_tol),
+                          float(self._eta_floor()), int(self._K), self._nl_state, self._stats])
 
     def _stiff_scale(self) -> float:
         co = self._co
@@ -2638,51 +3732,110 @@ class SolverElasticOGC(SolverBase):
         tol = float(self.config.newton_tol)
         return float(np.sqrt(tol)) if tol > 0.0 else float(self.config.pcg_rel_tol)
 
-    def _solve_and_update(self, h: float, graphed: bool) -> None:
-        """Newton step: soft PCG (or the rigid-block Schur elimination), step limiting and the clamped update."""
+    def _ls_eval_phi(self) -> None:
+        """Compute coupled directional derivative ``phi' = g_s . du + g_q . dq_ls`` into ``self._ls_dot[0]``."""
         import warp as wp
 
-        ek, ok, dev, nv = self.ek, self.ok, self.device, self.num_verts
+        wp.launch_tiled(self.ek["ls_tile_dot"], dim=[1], block_dim=LS_TILE_BLOCK_DIM, device=self.device,
+                        inputs=[self._grad, self._ls_du, self.num_verts, self._ls_dot])
         rb = self.rigid_block
-        wp.launch(ek["neg_copy"], dim=nv, inputs=[self._grad, self._rhs], device=dev)
+        if rb is not None and rb.n_q > 0:
+            rb.ls_add_dot(self._ls_dot)
+
+    def _solve_and_update(self, h: float, graphed: bool) -> None:
+        """Newton step: soft PCG (or rigid-block Schur elimination), OGC step limits, state reassembly, and
+        coupled directional-derivative line search when contact overshoot occurs."""
+        import warp as wp
+
+        ek, dev, nv = self.ek, self.device, self.num_verts
+        rb = self.rigid_block
         if rb is None or rb.n_q == 0:
-            self._pcg(self._rhs, self._dx, graphed)
+            wp.launch(ek["single_pack_rhs"], dim=nv, device=dev, inputs=[self._grad, self._B_b])
+            self._pcg_batch(self._B_b, self._X_b, 1, graphed, has_rb=False)
+            wp.launch(ek["single_unpack_dx"], dim=nv, device=dev, inputs=[self._X_b, self._dx])
         else:
-            self._pcg(self._rhs, self._dx0, graphed)
-            # Schur columns W_j = A_ss^-1 H_rb J_j = J_j - U_j with U_j = A_ss^-1 (A_ss J_j + C_j): a contact much
-            # stiffer than the soft body makes W_j ~ J_j, and solving for the small U_j keeps the Schur complement
-            # S = A_qq + C^T W free of the cancellation an inexact W_j would cause.
-            for j, (w_j, jc_j) in enumerate(zip(rb.column_views(), rb.jacobian_views())):
-                self._matvec(jc_j, self._rhs, 0.0)
-                wp.launch(ek["add_column"], dim=nv, inputs=[rb.C_wp, j, rb.n_q, self._rhs], device=dev)
-                self._pcg(self._rhs, w_j, graphed)
-                wp.launch(ek["sub_from"], dim=nv, inputs=[jc_j, w_j], device=dev)
+            # Batched monolithic Schur elimination: solve column 0 (A_ss dx0 = -g_s) and active coupling
+            # columns 1..n_q (A_ss U_j = A_ss J_j + C_j, W_j = J_j - U_j) simultaneously in one PCG loop.
+            nq = int(rb.n_q)
+            m = 1 + nq
+            wp.launch_tiled(ek["rb_c_norm2_tile"], dim=[nq], block_dim=LS_TILE_BLOCK_DIM, device=dev,
+                            inputs=[rb.C_wp, nq, nv, self._c_norm2_b, self._col_active_b])
+            wp.launch(ek["rb_pack_jc"], dim=(nq, nv), device=dev,
+                      inputs=[rb.Jc_wp, nv, self._c_norm2_b, self._X_b])
+            self._matvec_batch(self._X_b, self._B_b, self._col_active_b, m, include_self_contact=True)
+            wp.launch(ek["rb_build_rhs_batch"], dim=(m, nv), device=dev,
+                      inputs=[self._grad, rb.C_wp, nq, self._c_norm2_b, self._B_b])
+            self._pcg_batch(self._B_b, self._X_b, m, graphed, has_rb=True)
+            wp.launch(ek["rb_unpack_schur"], dim=(m, nv), device=dev,
+                      inputs=[self._X_b, rb.Jc_wp, nv, self._c_norm2_b, self._dx0, rb.W_wp])
             rb.schur_solve(self._dx0, self._dx, float(np.finfo(np.float32).eps))
-            # Limit the rigid step first and carry the coupled soft motion with the limited step
-            self._rigid_step_fraction()
+            # The block's own static contacts limit its step first (independent of the soft side) and the coupled soft
+            # motion is rebuilt with the limited step; the (vertex, block) pairs are bounded in _limit_and_update
+            g1, _g2, _rm = self._contact_scalars()
+            rb.static_step_limit(self._obs, g1)
             rb.scale_step_and_combine(self._dx0, self._dx)
+
+        use_ls = self._has_contact()
+        if use_ls:
+            wp.copy(self._ls_x0, self.x_wp)
+            if rb is not None and rb.n_q > 0:
+                rb.ls_save()
         self._limit_and_update(h)
+        if use_ls:
+            wp.launch(ek["ls_diff"], dim=nv, device=dev,
+                      inputs=[self.x_wp, self._ls_x0, self.pinned_wp, self._nl_active, self._ls_du])
+            if rb is not None and rb.n_q > 0:
+                rb.ls_diff(self._nl_active)
+            # phi'(0) evaluated against the pre-update gradient still in self._grad / rb.g_wp
+            self._ls_eval_phi()
+            wp.launch(ek["ls_save_phi0"], dim=1, device=dev, inputs=[self._ls_dot, self._ls_state])
+
+        # Reassemble gradient/contact state at the updated (x, q); reused directly by convergence check & next iter
+        self._assemble_state(h, self._co)
+        if not use_ls:
+            return
+
+        self._ls_eval_phi()
+        wp.launch(ek["ls_init"], dim=1, device=dev,
+                  inputs=[self._nl_active, self._ls_dot, self._ls_state, self._ls_it, self._ls_active, self._ls_restore])
+
+        def ls_body() -> None:
+            wp.launch(ek["ls_set_trial"], dim=nv, device=dev,
+                      inputs=[self._ls_x0, self._ls_du, self.pinned_wp, self._ls_active, self._ls_state, self.x_wp])
+            if rb is not None and rb.n_q > 0:
+                rb.ls_set_trial(self._ls_active, self._ls_state)
+                rb.fk(self._obs, 1.0 / float(h))
+            self._assemble_state(h, self._co)
+            self._ls_eval_phi()
+            wp.launch(ek["ls_advance"], dim=1, device=dev,
+                      inputs=[self._ls_active, self._ls_dot, LS_MAX_ITERS, self._ls_state, self._ls_it,
+                              self._ls_restore])
+
+        self._cond_while(self._ls_active, ls_body, LS_MAX_ITERS, graphed)
+
+        def ls_restore_best() -> None:
+            wp.launch(ek["ls_set_trial"], dim=nv, device=dev,
+                      inputs=[self._ls_x0, self._ls_du, self.pinned_wp, self._ls_restore, self._ls_state, self.x_wp])
+            if rb is not None and rb.n_q > 0:
+                rb.ls_set_trial(self._ls_restore, self._ls_state)
+                rb.fk(self._obs, 1.0 / float(h))
+            self._assemble_state(h, self._co)
+
+        self._cond_if(self._ls_restore, ls_restore_best, graphed)
 
     def _rigid_step_fraction(self) -> None:
-        """Rigid-block step fraction: block obstacles approach each boundary vertex by at most ``gamma_two d`` and
-        block sample points approach static obstacles by at most ``gamma_one d`` (accumulated into the block's
-        step fraction)."""
-        import warp as wp
-
         rb, obs = self.rigid_block, self._obs
-        g1, g2, _rm = self._contact_scalars()
-        if obs is not None and self.num_boundary > 0:
-            wp.launch(self.ok["rb_soft_step_limit"], dim=self.num_boundary, device=self.device,
-                      inputs=[self.x_wp, self.pinned_wp, self.boundary_wp, self._v_offset_wp, self._v_rmin_wp,
-                              obs.count, obs.kind, obs.dims, obs.rb, obs.X, float(g2), *rb.jacobian_args(),
-                              rb.dq_wp, rb.alpha_wp])
+        g1, _g2, _rm = self._contact_scalars()
         rb.static_step_limit(obs, g1)
+        rb.soft_pair_coupled_fraction(self.x_wp, self._dx, self.pinned_wp, self.boundary_wp, self.num_boundary,
+                                      self._safety_r, self._alpha_v, self._v_offset_wp, self._v_rmin_wp,
+                                      self._v_dhat_wp, obs, g1, 1.0)
 
     def _limit_and_update(self, h: float, relative_self_contact: bool = False) -> None:
         """Bound and apply the coupled step (all limits in the pre-update frame): convex-obstacle approach of
-        each boundary vertex (one-sided for static / kinematic, two-sided for rigid-block obstacles), inversion
-        guard, the rigid fraction from the obstacle-surface approach (two-sided) and rigid-static contacts; then
-        the rigid update and the clamped soft update (isotropic OGC bubbles for self contact)."""
+        each boundary vertex (one-sided for static / kinematic), inversion guard, then one common relative-pair
+        coupled fraction for rigid-block obstacles and rigid-static contacts; then the rigid update and the
+        clamped soft update (isotropic OGC bubbles for self contact)."""
         import warp as wp
 
         ok, dev, nv = self.ok, self.device, self.num_verts
@@ -2773,15 +3926,18 @@ class SolverElasticOGC(SolverBase):
         wp.launch(ek["scale_fraction"], dim=nv, inputs=[self._alpha_v, self._guard_beta, self._guard_g], device=dev)
 
     def _newton_iteration(self, h: float, graphed: bool, refactor: bool) -> None:
-        self._assemble(h, self._co, refactor)
+        if refactor:
+            self._factor_precond(h, self._co)
+        else:
+            self._assemble_bsr(h, self._co)
+        self._solve_and_update(h, graphed)
         self._check_convergence()
-        self._cond_if(self._nl_active, lambda: self._solve_and_update(h, graphed), graphed)
 
     def _final_check(self, h: float) -> None:
+        """Record an unconverged step when ``_nl_active`` is still set after all ``K`` iterations."""
         import warp as wp
 
-        self._assemble(h, self._co, False)
-        self._check_convergence()
+        del h
         wp.launch(self.ek["nl_unconverged"], dim=1, inputs=[self._nl_active, self._stats], device=self.device)
 
     def _integrator(self) -> str:
@@ -2806,15 +3962,18 @@ class SolverElasticOGC(SolverBase):
             rb.begin_step()
             rb.fk(self._obs, 1.0 / float(h))
         wp.launch(ek["nl_reset"], dim=1, device=dev,
-                  inputs=[self._nl_active, self._nl_state, float(self._eta_floor()), self._stats])
+                  inputs=[self._nl_active, self._nl_loop, self._nl_state, float(self._eta_floor()), self._stats])
         if self._integrator() != "quasi_static":
             self._predictor_step(h)
         frozen = str(self.config.precond_policy) == "frozen"
         frozen_ready = frozen and self._frozen_dt == float(h)
-        for k in range(int(self._K)):
-            refactor = (not frozen) or (k == 0 and not frozen_ready)
-            self._cond_if(self._nl_active, lambda rf=refactor: self._newton_iteration(h, graphed, rf), graphed)
-        self._cond_if(self._nl_active, lambda: self._final_check(h), graphed)
+        self._assemble_state(h, self._co)
+        if frozen and not frozen_ready:
+            self._factor_precond(h, self._co)
+        self._check_convergence()
+        refactor = not frozen
+        self._cond_while(self._nl_loop, lambda rf=refactor: self._newton_iteration(h, graphed, rf), int(self._K), graphed)
+        self._final_check(h)
         if frozen:
             self._frozen_dt = float(h)
         if self._integrator() != "quasi_static":
@@ -2834,7 +3993,7 @@ class SolverElasticOGC(SolverBase):
         if dev.is_cuda and dev.is_capturing:
             self._record_step(h, graphed=True)
             return
-        if self._measured and self.config.use_cuda_graph and dev.is_cuda:
+        if (self._measured or self._conditional) and self.config.use_cuda_graph and dev.is_cuda:
             key = (self.graph_key(), round(float(h), 12), self._frozen_dt == float(h))
             graph = self._step_graphs.get(key)
             if graph is None:

@@ -735,6 +735,107 @@ def get_hex8_sri_kernels():
             for col in range(3):
                 wp.atomic_add(level_blocks, base + (sa * 3 + r) * block_dim + (sb * 3 + col), Hab[r, col])
 
+    @wp.kernel
+    def hex8_tl_gauss_state_kernel(
+        x: wp.array[wp.vec3],
+        x0: wp.array[wp.vec3],
+        hexes: wp.array2d[int],
+        B_gauss: wp.array4d[float],
+        B_center: wp.array3d[float],
+        R_e: wp.array[wp.mat33],
+        mu_e: wp.array[float],
+        lam_e: wp.array[float],
+        F_gp: wp.array2d[wp.mat33],
+        Sp_gp: wp.array2d[wp.mat33],
+    ):
+        """Precompute deformation gradient ``F`` and PSD stress ``Sp`` once per ``(hex, q)`` (zero atomics)."""
+        e, q = wp.tid()
+        mu = mu_e[e]
+        lam = lam_e[e]
+        F = _tl_F(x, x0, hexes, B_gauss, B_center, R_e, e, q)
+        S = _tl_S(F, mu, lam, q)
+        F_gp[e, q] = F
+        if q < 8:
+            Sp_gp[e, q] = wp.diag(wp.vec3(wp.max(S[0, 0], 0.0), wp.max(S[1, 1], 0.0), wp.max(S[2, 2], 0.0)))
+        else:
+            Sp_gp[e, q] = _psd3(S)
+
+    @wp.kernel
+    def hex8_tl_elem_hess_kernel(
+        B_gauss: wp.array4d[float],
+        w_gauss: wp.array2d[float],
+        B_center: wp.array3d[float],
+        vol_hex: wp.array[float],
+        mu_e: wp.array[float],
+        lam_e: wp.array[float],
+        beta_e: wp.array[float],
+        F_gp: wp.array2d[wp.mat33],
+        Sp_gp: wp.array2d[wp.mat33],
+        a0: float,
+        a1: float,
+        hex_H: wp.array3d[wp.mat33],
+    ):
+        """Per-element 8x8 blocks of the TL SRI-Hex8 PSD tangent using cached ``(F_gp, Sp_gp)`` (zero atomics)."""
+        e, a, b = wp.tid()
+        scale = a0 + a1 * beta_e[e]
+        mu = mu_e[e]
+        lam = lam_e[e]
+        Hab = wp.mat33(0.0)
+        for q in range(8):
+            F = F_gp[e, q]
+            Sp = Sp_gp[e, q]
+            ba = wp.vec3(B_gauss[e, q, a, 0], B_gauss[e, q, a, 1], B_gauss[e, q, a, 2])
+            bb = wp.vec3(B_gauss[e, q, b, 0], B_gauss[e, q, b, 1], B_gauss[e, q, b, 2])
+            Dab = wp.diag(wp.vec3(ba[0] * bb[0], ba[1] * bb[1], ba[2] * bb[2]))
+            w = w_gauss[e, q]
+            Hm = (2.0 * mu) * (F * Dab * wp.transpose(F))
+            Hab = Hab + w * (Hm + wp.dot(ba, Sp * bb) * wp.identity(n=3, dtype=float))
+        # Center quadrature point (q == 8)
+        Fc = F_gp[e, 8]
+        Spc = Sp_gp[e, 8]
+        bac = wp.vec3(B_center[e, a, 0], B_center[e, a, 1], B_center[e, a, 2])
+        bbc = wp.vec3(B_center[e, b, 0], B_center[e, b, 1], B_center[e, b, 2])
+        Dabc = wp.diag(wp.vec3(bac[0] * bbc[0], bac[1] * bbc[1], bac[2] * bbc[2]))
+        ga = Fc * bac
+        gb = Fc * bbc
+        Hmc = lam * wp.outer(ga, gb) + mu * (
+            wp.dot(bac, bbc) * (Fc * wp.transpose(Fc)) + wp.outer(gb, ga) - 2.0 * (Fc * Dabc * wp.transpose(Fc))
+        )
+        Hab = Hab + vol_hex[e] * (Hmc + wp.dot(bac, Spc * bbc) * wp.identity(n=3, dtype=float))
+        hex_H[e, a, b] = scale * Hab
+
+    @wp.kernel
+    def hex8_sri_elem_hess_kernel(
+        B_gauss: wp.array4d[float],
+        w_gauss: wp.array2d[float],
+        B_center: wp.array3d[float],
+        vol_hex: wp.array[float],
+        mu: float,
+        lam: float,
+        hex_H: wp.array3d[wp.mat33],
+    ):
+        """Per-element 8x8 blocks of the small-strain SRI-Hex8 SPD tangent (zero float atomics)."""
+        e, a, b = wp.tid()
+        V = vol_hex[e]
+        two_mu = 2.0 * mu
+        bax = B_center[e, a, 0]; bay = B_center[e, a, 1]; baz = B_center[e, a, 2]
+        bbx = B_center[e, b, 0]; bby = B_center[e, b, 1]; bbz = B_center[e, b, 2]
+        h00 = V * (lam * bax * bbx + mu * (bay * bby + baz * bbz))
+        h11 = V * (lam * bay * bby + mu * (bax * bbx + baz * bbz))
+        h22 = V * (lam * baz * bbz + mu * (bax * bbx + bay * bby))
+        h01 = V * (lam * bax * bby + mu * bay * bbx)
+        h10 = V * (lam * bay * bbx + mu * bax * bby)
+        h02 = V * (lam * bax * bbz + mu * baz * bbx)
+        h20 = V * (lam * baz * bbx + mu * bax * bbz)
+        h12 = V * (lam * bay * bbz + mu * baz * bby)
+        h21 = V * (lam * baz * bby + mu * bay * bbz)
+        for q in range(8):
+            wq = two_mu * w_gauss[e, q]
+            h00 += wq * B_gauss[e, q, a, 0] * B_gauss[e, q, b, 0]
+            h11 += wq * B_gauss[e, q, a, 1] * B_gauss[e, q, b, 1]
+            h22 += wq * B_gauss[e, q, a, 2] * B_gauss[e, q, b, 2]
+        hex_H[e, a, b] = wp.mat33(h00, h01, h02, h10, h11, h12, h20, h21, h22)
+
     @wp.func
     def _hex_corner_nb(c: int) -> wp.vec3i:
         """Neighbours of hex corner ``c`` along its three edges (device copy of ``HEX_CORNER_EDGES``): right-handed
@@ -816,6 +917,9 @@ def get_hex8_sri_kernels():
         "tl_grad": assemble_hex8_tl_grad_kernel,
         "tl_matvec": matvec_hex8_tl_kernel,
         "tl_mas": assemble_hex8_tl_mas_level_kernel,
+        "tl_gauss_state": hex8_tl_gauss_state_kernel,
+        "tl_elem_hess": hex8_tl_elem_hess_kernel,
+        "sri_elem_hess": hex8_sri_elem_hess_kernel,
         "inversion_guard": hex8_inversion_guard_kernel,
         "inversion_step_fraction_func": inversion_step_fraction_func,
     }

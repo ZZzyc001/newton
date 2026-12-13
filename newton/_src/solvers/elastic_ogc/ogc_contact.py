@@ -218,6 +218,66 @@ def eval_obstacle_sdf_cpu(kind: int, x: np.ndarray, pos: np.ndarray, quat_xyzw: 
     return d, quat_rotate_cpu(q, n_l)
 
 
+def eval_obstacle_sdf_batch_cpu(
+    kind: int,
+    pts: np.ndarray,
+    pos: np.ndarray,
+    quat_xyzw: np.ndarray,
+    dims: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized CPU SDF ``(d[N], n[N, 3])`` for ``N`` points against one obstacle (matches ``eval_obstacle_sdf_cpu``)."""
+    pts_a = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    pos_a = np.asarray(pos, dtype=np.float64).reshape(3)
+    q = np.asarray(quat_xyzw, dtype=np.float64).reshape(4)
+    q = q / max(float(np.linalg.norm(q)), 1.0e-30)
+    x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    R = np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64)
+    p = (pts_a - pos_a) @ R  # R^T (x - pos)
+    dm = np.asarray(dims, dtype=np.float64).reshape(3)
+    n = len(pts_a)
+    if kind == OBS_HALF_SPACE:
+        d = p[:, 2].copy()
+        n_l = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (n, 1))
+    elif kind == OBS_BOX:
+        a = np.abs(p) - dm
+        out_mask = np.any(a > 0.0, axis=1)
+        d = np.empty(n, dtype=np.float64)
+        n_l = np.zeros((n, 3), dtype=np.float64)
+        if np.any(out_mask):
+            o = np.maximum(a[out_mask], 0.0)
+            do = np.linalg.norm(o, axis=1)
+            d[out_mask] = do
+            sgn = np.where(p[out_mask] >= 0.0, 1.0, -1.0)
+            n_l[out_mask] = (o / np.maximum(do, 1.0e-300)[:, None]) * sgn
+        if np.any(~out_mask):
+            ai = a[~out_mask]
+            pi = p[~out_mask]
+            idx = np.argmax(ai, axis=1)
+            rows = np.arange(len(idx))
+            d[~out_mask] = ai[rows, idx]
+            ni = np.zeros_like(pi)
+            ni[rows, idx] = np.where(pi[rows, idx] >= 0.0, 1.0, -1.0)
+            n_l[~out_mask] = ni
+    elif kind == OBS_SPHERE:
+        r = np.linalg.norm(p, axis=1)
+        d = r - float(dm[0])
+        n_l = np.where(r[:, None] > 0.0, p / np.maximum(r, 1.0e-300)[:, None], np.array([[0.0, 0.0, 1.0]]))
+    elif kind == OBS_CAPSULE:
+        c = np.zeros_like(p)
+        c[:, 2] = np.clip(p[:, 2], -float(dm[1]), float(dm[1]))
+        dv = p - c
+        r = np.linalg.norm(dv, axis=1)
+        d = r - float(dm[0])
+        n_l = np.where(r[:, None] > 0.0, dv / np.maximum(r, 1.0e-300)[:, None], np.array([[0.0, 0.0, 1.0]]))
+    else:
+        raise ValueError(f"unknown obstacle kind {kind}")
+    return d, n_l @ R.T
+
+
 def barrier_reach_cpu(d_raw: float, r_min: float, d_hat: float, entry: float, gamma_one: float) -> float:
     """CPU twin of the device ``_barrier_reach``: the full gap inside the barrier layer; outside it the reach down
     to the design compression ``d_hat (1 - entry)`` (scaled by ``1 / gamma_one``)."""
@@ -530,6 +590,7 @@ def get_ogc_kernels():
         obs_kind: wp.array[int],
         obs_dims: wp.array[wp.vec3],
         obs_mu: wp.array[float],
+        obs_k: wp.array[float],
         obs_rb: wp.array[int],
         obs_X: wp.array[wp.transform],
         obs_v: wp.array[wp.vec3],
@@ -567,7 +628,7 @@ def get_ogc_kernels():
         dxi = xi - x_prev[i]
         off = v_offset[i]
         d_hat = v_dhat[i]
-        kb = v_k[i]
+        vk = v_k[i]
         r_min = v_rmin[i]
         eps_v = v_epsv[i]
         I3 = wp.identity(n=3, dtype=float)
@@ -583,9 +644,19 @@ def get_ogc_kernels():
             d = res[3] - off
             rb = obs_rb[o]
             if d < d_hat:
+                kb = wp.max(vk, obs_k[o])
                 s = (d_hat - d) / d_hat
                 fn = kb * s * s
-                hn = (2.0 * kb * s) / d_hat
+                # Exact quadratic-secant normal tangent for f_n(s) = k s^2:
+                # Given current normal load f_eq = max(n.g_other, 0), target compression is s* = sqrt(f_eq / k).
+                # When backing out from deep penetration (s > s*), floor s* at s_min = s_design (= sqrt(tol), passed
+                # via 1 - gamma_one) so a single back-out step lands inside the barrier layer rather than ejecting
+                # outside d_hat (Hc = 0) and ping-ponging back in on the next iteration.
+                f_eq = wp.max(wp.dot(n, g), 0.0)
+                s_star = wp.sqrt(f_eq / kb) if kb > 0.0 else s
+                s_floor = wp.min(s, 1.0 - gamma_one)
+                s_tgt = wp.max(s_star, s_floor)
+                hn = (kb * (s + s_tgt)) / d_hat
                 nn = wp.outer(n, n)
                 gc = -fn * n
                 Hc = hn * nn
@@ -594,10 +665,23 @@ def get_ogc_kernels():
                     u_obs = (obs_v[o] + wp.cross(obs_w[o], xi - obs_c[o])) * h
                     u_rel = dxi - u_obs
                     v_t = (u_rel - wp.dot(u_rel, n) * n) / h
-                    vn = wp.sqrt(wp.dot(v_t, v_t) + eps_v * eps_v)
+                    vt2 = wp.dot(v_t, v_t)
+                    vn = wp.sqrt(vt2 + eps_v * eps_v)
                     coeff = mu * fn / vn
                     gc = gc + coeff * v_t
-                    Hc = Hc + (coeff / h) * (I3 - nn)
+                    # Zero-overshoot exact/secant PSD friction tangent along v_t:
+                    # Exact Hessian eigenvalue along v_t is (eps_v/vn)^2 * (coeff/h); secant majorizer is 1 * (coeff/h).
+                    # Subtracting the known pre-contact vertex diagonal h * v_t^T ND v_t (strict lower bound on total
+                    # diagonal curvature) yields exact Newton whenever the step stays on the sliding branch and falls
+                    # back smoothly to the non-overshooting secant tangent whenever braking toward v_t = 0.
+                    drop = float(0.0)
+                    if vt2 > 0.0 and coeff > 0.0:
+                        gf_dot = coeff * vt2
+                        gt_dot = wp.dot(g + gc, v_t) - h * wp.dot(v_t, ND * v_t)
+                        if gt_dot < gf_dot:
+                            s_par = wp.max((eps_v * eps_v) / (vn * vn), wp.max(gt_dot, 0.0) / gf_dot)
+                            drop = (1.0 - s_par) / vt2
+                    Hc = Hc + (coeff / h) * (I3 - nn - drop * wp.outer(v_t, v_t))
                 g = g + gc
                 D = D + Hc
                 ND = ND + Hc
@@ -675,19 +759,15 @@ def get_ogc_kernels():
         step = dx[i]
         frac = float(1.0)
         for o in range(n_obs):
+            if obs_rb[o] >= 0:
+                continue
             res = _obstacle_sdf(obs_kind[o], obs_X[o], obs_dims[o], xi)
             approach = -(res[0] * step[0] + res[1] * step[1] + res[2] * step[2])
             if approach > 0.0:
-                d = float(0.0)
-                gam = gamma_one
-                if obs_rb[o] >= 0:
-                    gam = gamma_two
-                    d = wp.max(res[3] - v_offset[i], v_rmin[i])
-                else:
-                    d = _barrier_reach(res[3] - v_offset[i], v_rmin[i], v_dhat[i], entry, gamma_one)
-                frac = wp.min(frac, gam * d / approach)
+                d = _barrier_reach(res[3] - v_offset[i], v_rmin[i], v_dhat[i], entry, gamma_one)
+                frac = wp.min(frac, gamma_one * d / approach)
         if frac < 1.0:
-            wp.atomic_min(alpha_v, i, frac)
+            alpha_v[i] = wp.min(alpha_v[i], frac)
 
     @wp.kernel
     def rb_soft_step_limit_kernel(
@@ -1174,6 +1254,7 @@ def get_ogc_kernels():
 
     _OGC_KERNELS = {
         "obstacle_sdf": _obstacle_sdf,
+        "barrier_reach": _barrier_reach,
         "rb_jacobian_column": rb_jacobian_column,
         "sync_obstacles": sync_obstacles_kernel,
         "init_inertia": init_inertia_kernel,

@@ -2323,6 +2323,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         self._last_step_data.save_collider_current_position(self._mpm_model.collider_body_q)
+        if self._idp is not None:
+            self._idp.refresh_colliders()
 
     def collider_face_materials(self, collider_id: int) -> wp.array[int]:
         """Return a writable view of the per-face material ids of a collider.
@@ -4190,6 +4192,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._require_collision_space_fields(scratch, last_step_data)
         self._require_velocity_space_fields(scratch, mpm_model.has_compliant_particles)
 
+        if self._idp is not None:
+            self._idp.detect_two_sided_thin(state_in, pic, scratch)
+
         # Rasterize colliders to discrete space
         self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume)
 
@@ -4232,7 +4237,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 if idp.transfer_mask_enabled:
                     idp.same_side_transfer(state_in, state_out, dt, pic)
                 if idp.pushback_enabled:
-                    idp.pushback(state_in, state_out, dt)
+                    idp.pushback(state_in, state_out, dt, scratch, pic)
                 if idp.projection_enabled:
                     idp.project(state_in, state_out, scratch)
 

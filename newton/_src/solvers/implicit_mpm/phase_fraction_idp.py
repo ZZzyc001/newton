@@ -121,6 +121,7 @@ from .rasterized_collisions import (
     _SDF_SIGN_FROM_AVERAGE_NORMAL,
     Collider,
     collision_sdf,
+    collision_sdf_skip_two_sided,
     get_average_face_normal,
     make_cell_locator,
     quadratic_bspline,
@@ -281,7 +282,24 @@ def _closest_surface(mesh: wp.uint64, x: wp.vec3, max_dist: float, winding: bool
 
 
 @wp.func
-def _sweep_tunnel(mesh: wp.uint64, collider: Collider, collider_id: int, start: wp.vec3, end: wp.vec3, radius: float):
+def _local_solid_thickness(mesh: wp.uint64, contact: wp.vec3, normal: wp.vec3, max_dist: float):
+    """Thickness of the solid behind ``contact`` along ``-normal`` (collider frame), capped at ``max_dist``."""
+    ray = wp.mesh_query_ray(mesh, contact - max_dist * normal, normal, max_dist)
+    if ray.result:
+        if wp.dot(wp.mesh_eval_face_normal(mesh, ray.face), normal) < 0.0:
+            return wp.max(max_dist - ray.t, 0.0)
+    return max_dist
+
+
+@wp.func
+def _sweep_tunnel(
+    mesh: wp.uint64,
+    collider: Collider,
+    collider_id: int,
+    start: wp.vec3,
+    end: wp.vec3,
+    radius: float,
+):
     """(a) Tunnelling: the segment ``start -> end`` (collider frame) enters the solid through a face; the end point
     goes back to ``radius + thickness`` in front of the entry point.
 
@@ -304,7 +322,13 @@ def _sweep_tunnel(mesh: wp.uint64, collider: Collider, collider_id: int, start: 
             face_normal = wp.mesh_eval_face_normal(mesh, ray.face)
             if wp.dot(direction, face_normal) < 0.0:
                 material = _face_material(collider, collider_id, ray.face)
-                p = start + ray.t * direction + (radius + collider.material_thickness[material]) * face_normal
+                hit_pt = start + ray.t * direction
+                eff_radius = radius
+                if collider.collider_two_sided_thin:
+                    if collider.collider_two_sided_thin[collider_id] != 0 and radius > 0.0:
+                        if _local_solid_thickness(mesh, hit_pt, face_normal, 2.0 * radius) < 2.0 * radius:
+                            eff_radius = 0.0
+                p = hit_pt + (eff_radius + collider.material_thickness[material]) * face_normal
                 normal = face_normal
                 face = ray.face
                 bary_u = ray.u
@@ -342,13 +366,18 @@ def _sweep_proximity(
     )
     if found:
         closest_material = _face_material(collider, collider_id, closest_face)
-        target = radius + collider.material_thickness[closest_material]
         offset = end - closest
         distance = wp.length(offset)
+        outward = surface_normal
+        if distance >= _CLOSEST_POINT_NORMAL_EPSILON:
+            outward = offset * (sign / distance)
+        eff_radius = radius
+        if collider.collider_two_sided_thin:
+            if collider.collider_two_sided_thin[collider_id] != 0 and radius > 0.0:
+                if _local_solid_thickness(mesh, closest, outward, 2.0 * radius) < 2.0 * radius:
+                    eff_radius = 0.0
+        target = eff_radius + collider.material_thickness[closest_material]
         if sign < 0.0 or distance < target:
-            outward = surface_normal
-            if distance >= _CLOSEST_POINT_NORMAL_EPSILON:
-                outward = offset * (sign / distance)
             p = closest + target * outward
             normal = outward
             material = closest_material
@@ -372,9 +401,7 @@ def _sweep_surface(
 ):
     """(a) then (b), position only: whether the end point moved, and the corrected end point."""
     tunnelled, p, _n0, _m0, _f0, _u0, _v0 = _sweep_tunnel(mesh, collider, collider_id, start, end, radius)
-    near, p, _n1, _m1, _f1, _u1, _v1 = _sweep_proximity(
-        mesh, winding, collider, collider_id, start, p, radius, min_reach
-    )
+    near, p, _n1, _m1, _f1, _u1, _v1 = _sweep_proximity(mesh, winding, collider, collider_id, start, p, radius, min_reach)
     return tunnelled or near, p
 
 
@@ -501,7 +528,12 @@ def _sweep_proximity_regime(
                 subgrid = _subgrid_contact(
                     mesh, collider_id, closest, outward, X, cell, gap, environment, collider, body_q
                 )
-            target = wp.where(subgrid, radius, resolved_radius) + thickness
+            eff_radius = radius
+            if collider.collider_two_sided_thin:
+                if collider.collider_two_sided_thin[collider_id] != 0 and resolved_radius > 0.0:
+                    if _local_solid_thickness(mesh, closest, outward, 2.0 * radius) < 2.0 * radius:
+                        eff_radius = 0.0
+            target = wp.where(subgrid, eff_radius, resolved_radius) + thickness
             if sign < 0.0 or distance < target:
                 p = closest + target * outward
                 normal = outward
@@ -515,7 +547,12 @@ def _sweep_proximity_regime(
 
 @wp.func
 def _segment_blocked(a: wp.vec3, b: wp.vec3, environment: int, collider: Collider, body_q: wp.array[wp.transform]):
-    """Whether the segment ``a -> b`` (world frame) crosses a collider surface of the world."""
+    """Whether the segment ``a -> b`` (world frame) crosses a collider surface of the world.
+
+    Skips dynamic two-sided sub-grid colliders (``collider.collider_two_sided_thin``): their non-penetration is
+    enforced directly on the exact mesh surface by swept push-back and displacement clipping, so Eulerian cell
+    splitting and half-box capacity quadrature do not introduce +/-50% stair-step artifacts across a sub-grid sheet.
+    """
     segment = b - a
     length = wp.length(segment)
     if length == 0.0:
@@ -524,6 +561,9 @@ def _segment_blocked(a: wp.vec3, b: wp.vec3, environment: int, collider: Collide
     begin, count, shared = _world_collider_range(environment, collider)
     for k in range(count):
         collider_id = _world_collider_id(collider, shared, begin, k)
+        if collider.collider_two_sided_thin:
+            if collider.collider_two_sided_thin[collider_id] != 0:
+                continue
         body = collider.collider_body_index[collider_id]
         X = wp.transform_identity()
         if body >= 0:
@@ -1139,14 +1179,14 @@ def _free_half_boxes(
     The half-box centres lie ``sqrt(3)/4 h`` from the cell centre, so a centre distance beyond that decides all eight
     (the distance is 1-Lipschitz) and the eight half-box queries are only made next to a surface.
     """
-    sdf, _n, _v, _c, _m = collision_sdf(center, environment, collider, body_q, body_qd, body_q_prev, 1.0)
+    sdf, _n, _v, _c, _m = collision_sdf_skip_two_sided(center, environment, collider, body_q, body_qd, body_q_prev, 1.0)
     mask = wp.uint32(0)
     if sdf > _HALF_BOX_REACH * h:
         mask = wp.uint32(255)
     elif sdf >= -_HALF_BOX_REACH * h:
         for k in range(8):
             q = wp.vec3(float(k // 4) - 0.5, float((k // 2) % 2) - 0.5, float(k % 2) - 0.5)
-            phi, _normal, _velocity, _collider, _material = collision_sdf(
+            phi, _normal, _velocity, _cid, _material = collision_sdf_skip_two_sided(
                 center + 0.5 * h * q, environment, collider, body_q, body_qd, body_q_prev, 1.0
             )
             if phi >= 0.0:
@@ -2635,7 +2675,9 @@ def clip_displacements(
     if environments:
         collider_environment = environments[p]
     # Start points are valid (pushed back) positions: no deep-inside search, min_reach = 0
-    positions[p] = _clip_segment(positions[p], target[p], particle_radius[p], collider_environment, collider, body_q)
+    positions[p] = _clip_segment(
+        positions[p], target[p], particle_radius[p], collider_environment, collider, body_q
+    )
 
 
 @wp.kernel
@@ -2775,6 +2817,335 @@ def same_side_transfer(
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Sub-grid two-sided dynamic thin bodies (pure P0)
+
+
+def make_two_sided_thin_kernel(pic):
+    """Flag dynamic rigid colliders that currently have liquid on both sides of a wall thinner than the collider node
+    spacing.
+
+    One thread per particle: active liquid particles within one cell outside a dynamic collider feature thinner than
+    ``node_spacing`` probe the opposite side of that same wall using the step's binned ``pic`` cell-particle lists.
+    Integer ``atomic_max`` only (zero float atomics, order-independent, CUDA-Graph safe).
+    """
+    domain = pic.domain
+    grid = domain.geometry
+    domain_indices = pic._use_domain_element_indices
+    containing_cell, neighbor_cell = make_cell_locator(grid)
+
+    @cache.dynamic_kernel(suffix=f"twoside_{grid.name}_{domain.name}_{domain_indices}")
+    def detect_two_sided_thin_colliders(
+        geo: grid.CellArg,
+        domain_arg: domain.ElementIndexArg,
+        particle_offsets: wp.array[int],
+        particle_indices: wp.array[int],
+        positions: wp.array[wp.vec3],
+        flags: wp.array[wp.int32],
+        projection_mask: wp.array[int],
+        environments: wp.array[int],
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        body_mass: wp.array[float],
+        separate_worlds: bool,
+        h: float,
+        node_spacing: float,
+        two_sided_thin: wp.array[int],
+    ):
+        p = wp.tid()
+        if (flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+            return
+        if projection_mask:
+            if projection_mask[p] == 0:
+                return
+        x_p = positions[p]
+        env = int(0)
+        if environments:
+            env = environments[p]
+        collider_env = wp.where(separate_worlds, env, _ALL_COLLIDER_WORLDS)
+        begin, count, shared = _world_collider_range(collider_env, collider)
+        for k in range(count):
+            cid = _world_collider_id(collider, shared, begin, k)
+            if two_sided_thin[cid] != 0:
+                continue
+            body = collider.collider_body_index[cid]
+            if body < 0:
+                continue
+            if body_mass:
+                if body_mass[body] <= 0.0:
+                    continue
+            X = body_q[body]
+            X_inv = wp.transform_inverse(X)
+            mesh = collider.collider_mesh[cid]
+            winding = collider.collider_winding_number[cid] != 0
+            x_loc = wp.transform_point(X_inv, x_p)
+            reach = h + collider.collider_max_thickness[cid]
+            found, cp, face_n, sign, face, _u, _v = _closest_surface(mesh, x_loc, reach, winding)
+            if not found or sign <= 0.0:
+                continue
+            offset = x_loc - cp
+            dist = wp.length(offset)
+            if dist >= h:
+                continue
+            n_face = wp.mesh_eval_face_normal(mesh, face)
+            indices = wp.mesh_get(mesh).indices
+            points = wp.mesh_get(mesh).points
+            c_face = (
+                points[indices[face * 3 + 0]]
+                + points[indices[face * 3 + 1]]
+                + points[indices[face * 3 + 2]]
+            ) / 3.0
+            cp_in = cp + 1.0e-3 * (c_face - cp)
+            mat = _face_material(collider, cid, face)
+            t_local = _local_solid_thickness(mesh, cp_in, n_face, node_spacing)
+            if t_local + 2.0 * collider.material_thickness[mat] >= node_spacing:
+                continue
+            c_w = wp.transform_point(X, cp)
+            n_w = wp.normalize(wp.transform_vector(X, n_face))
+            d0 = t_local + 0.1 * h
+            d1 = t_local + 0.75 * h
+            hit_opp = bool(False)
+            for probe_idx in range(2):
+                if hit_opp:
+                    break
+                x_opp = c_w - wp.where(probe_idx == 0, d0, d1) * n_w
+                local_cell, cell_center, ok = containing_cell(geo, x_opp, env, h)
+                if not ok:
+                    continue
+                cell = neighbor_cell(geo, local_cell, cell_center, wp.vec3i(0, 0, 0), env, h)
+                qp_cell = cell
+                if wp.static(domain_indices):
+                    if cell >= 0:
+                        qp_cell = domain.element_partition_index(domain_arg, cell)
+                if qp_cell >= 0 and qp_cell + 1 < particle_offsets.shape[0]:
+                    for entry in range(particle_offsets[qp_cell], particle_offsets[qp_cell + 1]):
+                        q = particle_indices[entry]
+                        if q < 0 or q == p:
+                            continue
+                        if (flags[q] & newton.ParticleFlags.ACTIVE) == 0:
+                            continue
+                        if projection_mask:
+                            if projection_mask[q] == 0:
+                                continue
+                        dx = positions[q] - c_w
+                        if wp.dot(dx, n_w) < -t_local and wp.length_sq(dx) < h * h:
+                            wp.atomic_max(two_sided_thin, cid, 1)
+                            hit_opp = True
+                            break
+
+    return detect_two_sided_thin_colliders
+
+
+def make_subgrid_buoyancy_kernel(pic):
+    """Ambient pressure-gradient (Froude-Krylov / Archimedes) impulse on two-sided sub-grid dynamic bodies.
+
+    Evaluates the discrete cell momentum balance directly from the fluid particles in each containing cell:
+    ``-dt * grad_h(p_c) = (1 / sum V_q) * sum_{q in c} m_q ((v_out[q] - v_start[q]) - dt * a_ext[q])``.
+    Because velocity updates lie in the image of the discrete divergence/gradient operator, this cancels pure-P0
+    pressure checkerboard modes while preserving exact Archimedes buoyancy in hydrostatic equilibrium, exact zero in
+    free fall or zero gravity, and exact Galilean invariance. Integrates over each thin face's true sub-grid volume
+    (``0.5 * A_f * t_eff``, ``t_eff < node_spacing``) into fixed-point ``int64`` ``body_overflow`` (zero float atomics,
+    bitwise deterministic, CUDA-Graph safe).
+    """
+    domain = pic.domain
+    grid = domain.geometry
+    domain_indices = pic._use_domain_element_indices
+    containing_cell, neighbor_cell = make_cell_locator(grid)
+
+    @cache.dynamic_kernel(suffix=f"subbuoy_{grid.name}_{domain.name}_{domain_indices}")
+    def subgrid_pressure_buoyancy(
+        geo: grid.CellArg,
+        domain_arg: domain.ElementIndexArg,
+        particle_offsets: wp.array[int],
+        particle_indices: wp.array[int],
+        flags: wp.array[int],
+        projection_mask: wp.array[int],
+        projection_volumes: wp.array[float],
+        particle_mass: wp.array[float],
+        particle_inv_mass: wp.array[float],
+        particle_world: wp.array[int],
+        v_start: wp.array[wp.vec3],
+        v_out: wp.array[wp.vec3],
+        particle_f: wp.array[wp.vec3],
+        gravity: wp.array[wp.vec3],
+        collider: Collider,
+        body_q: wp.array[wp.transform],
+        body_com: wp.array[wp.vec3],
+        two_sided_thin: wp.array[int],
+        dyn_face_collider: wp.array[int],
+        dyn_face_local: wp.array[int],
+        separate_worlds: bool,
+        h: float,
+        node_spacing: float,
+        dt: float,
+        body_overflow: wp.array2d[wp.int64],
+    ):
+        idx = wp.tid()
+        cid = dyn_face_collider[idx]
+        if two_sided_thin[cid] == 0:
+            return
+        body = collider.collider_body_index[cid]
+        if body < 0:
+            return
+        mesh = collider.collider_mesh[cid]
+        face = dyn_face_local[idx]
+        indices = wp.mesh_get(mesh).indices
+        points = wp.mesh_get(mesh).points
+        v0_loc = points[indices[face * 3 + 0]]
+        v1_loc = points[indices[face * 3 + 1]]
+        v2_loc = points[indices[face * 3 + 2]]
+        e1_loc = v1_loc - v0_loc
+        e2_loc = v2_loc - v0_loc
+        cross_loc = wp.cross(e1_loc, e2_loc)
+        area2 = wp.length(cross_loc)
+        if area2 <= 1.0e-12:
+            return
+        n_loc = cross_loc / area2
+        cp_loc = (v0_loc + v1_loc + v2_loc) / 3.0
+        t_local = _local_solid_thickness(mesh, cp_loc, n_loc, node_spacing)
+        mat = _face_material(collider, cid, face)
+        t_eff = t_local + 2.0 * collider.material_thickness[mat]
+        if t_eff >= node_spacing or t_eff <= 0.0:
+            return
+
+        X = body_q[body]
+        v0 = wp.transform_point(X, v0_loc)
+        v1 = wp.transform_point(X, v1_loc)
+        v2 = wp.transform_point(X, v2_loc)
+        e1 = v1 - v0
+        e2 = v2 - v0
+        n_w = wp.normalize(wp.transform_vector(X, n_loc))
+        com_loc = wp.vec3(0.0)
+        if body_com:
+            com_loc = body_com[body]
+        com_w = wp.transform_point(X, com_loc)
+        max_e = wp.max(wp.length(e1), wp.max(wp.length(e2), wp.length(v2 - v1)))
+        n_sub = wp.clamp(int(wp.ceil(max_e / h)), 1, 6)
+        sub_vol = 0.5 * (0.5 * area2 / float(n_sub * n_sub)) * t_eff
+        env = int(0)
+        if separate_worlds:
+            w_id = collider.collider_world[cid]
+            if w_id >= 0:
+                env = w_id
+
+        j_lin = wp.vec3(0.0)
+        j_ang = wp.vec3(0.0)
+        inv_n = 1.0 / float(n_sub)
+        for ii in range(n_sub):
+            for jj in range(n_sub - ii):
+                for tri_half in range(2):
+                    if tri_half == 1 and ii + jj + 1 >= n_sub:
+                        continue
+                    bu = (float(ii) + wp.where(tri_half == 0, 1.0 / 3.0, 2.0 / 3.0)) * inv_n
+                    bv = (float(jj) + wp.where(tri_half == 0, 1.0 / 3.0, 2.0 / 3.0)) * inv_n
+                    x_mid = v0 + bu * e1 + bv * e2 - (0.5 * t_local) * n_w
+                    local_cell, cell_center, found = containing_cell(geo, x_mid, env, h)
+                    if found:
+                        c = neighbor_cell(geo, local_cell, cell_center, wp.vec3i(0, 0, 0), env, h)
+                        qp_cell = c
+                        if wp.static(domain_indices):
+                            if c >= 0:
+                                qp_cell = domain.element_partition_index(domain_arg, c)
+                        if qp_cell >= 0 and qp_cell + 1 < particle_offsets.shape[0]:
+                            sum_dp = wp.vec3(0.0)
+                            sum_vol = float(0.0)
+                            for entry in range(particle_offsets[qp_cell], particle_offsets[qp_cell + 1]):
+                                q = particle_indices[entry]
+                                if q < 0:
+                                    continue
+                                if (flags[q] & newton.ParticleFlags.ACTIVE) == 0:
+                                    continue
+                                if projection_mask:
+                                    if projection_mask[q] == 0:
+                                        continue
+                                m_q = particle_mass[q]
+                                if m_q <= 0.0:
+                                    continue
+                                accel = wp.vec3(0.0)
+                                if gravity:
+                                    w_q = int(0)
+                                    if particle_world:
+                                        w_q = particle_world[q]
+                                    if w_q < 0 or w_q >= gravity.shape[0]:
+                                        w_q = 0
+                                    accel = gravity[w_q]
+                                if particle_f:
+                                    accel += particle_f[q] * particle_inv_mass[q]
+                                sum_dp += m_q * ((v_out[q] - v_start[q]) - dt * accel)
+                                sum_vol += projection_volumes[q]
+                            if sum_vol > 0.0:
+                                dj = (sub_vol / sum_vol) * sum_dp
+                                j_lin += dj
+                                j_ang += wp.cross(x_mid - com_w, dj)
+
+        if wp.length_sq(j_lin) > 0.0 or wp.length_sq(j_ang) > 0.0:
+            for k in range(3):
+                wp.atomic_add(body_overflow, body, k, _fixed(j_lin[k]))
+                wp.atomic_add(body_overflow, body, k + 3, _fixed(j_ang[k]))
+
+    return subgrid_pressure_buoyancy
+
+
+@wp.kernel
+def apply_buoyancy_to_reference_motion(
+    body_q: wp.array[wp.transform],
+    body_qd_in: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inv_inertia: wp.array[wp.mat33],
+    body_overflow: wp.array2d[wp.int64],
+    dt: float,
+    body_qd_ref: wp.array[wp.spatial_vector],
+    body_q_end: wp.array[wp.transform],
+    body_com_end: wp.array[wp.vec3],
+):
+    """Apply pre-contact sub-grid pressure-gradient impulse to the body's reference velocity and end frame.
+
+    Ensures unilateral push-back acts on the buoyed net motion (gravity + ambient pressure gradient) rather than
+    un-buoyed gravity alone, preventing buoyancy/contact double-counting while keeping non-thin bodies bit-exact.
+    """
+    b = wp.tid()
+    qd = wp.spatial_vector()
+    if body_qd_in:
+        qd = body_qd_in[b]
+    j0 = body_overflow[b, 0]
+    j1 = body_overflow[b, 1]
+    j2 = body_overflow[b, 2]
+    j3 = body_overflow[b, 3]
+    j4 = body_overflow[b, 4]
+    j5 = body_overflow[b, 5]
+    if (
+        j0 == wp.int64(0)
+        and j1 == wp.int64(0)
+        and j2 == wp.int64(0)
+        and j3 == wp.int64(0)
+        and j4 == wp.int64(0)
+        and j5 == wp.int64(0)
+    ):
+        body_qd_ref[b] = qd
+        return
+    m = body_mass[b]
+    if m <= 0.0:
+        body_qd_ref[b] = qd
+        return
+    inv_s = 1.0 / _FIXED_SCALE
+    j_lin = wp.vec3(float(j0) * inv_s, float(j1) * inv_s, float(j2) * inv_s)
+    j_ang = wp.vec3(float(j3) * inv_s, float(j4) * inv_s, float(j5) * inv_s)
+    X_b = body_q[b]
+    q0 = wp.transform_get_rotation(X_b)
+    R = wp.quat_to_matrix(q0)
+    v_c = wp.spatial_top(qd) + j_lin / m
+    w = wp.spatial_bottom(qd) + R * (body_inv_inertia[b] * (wp.transpose(R) * j_ang))
+    body_qd_ref[b] = wp.spatial_vector(v_c, w)
+    com = wp.vec3(0.0)
+    if body_com:
+        com = body_com[b]
+    x_c1 = wp.transform_point(X_b, com) + v_c * dt
+    q1 = _quat_integrate(q0, w, dt)
+    body_q_end[b] = wp.transform(x_c1 - wp.quat_rotate(q1, com), q1)
+    body_com_end[b] = x_c1
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Host driver
 
 
@@ -2839,6 +3210,7 @@ class PhaseFractionIDP:
         body_count = int(model.body_count)
         with wp.ScopedDevice(self.device):
             self.x_start = wp.empty(particle_count, dtype=wp.vec3)
+            self.v_start = wp.zeros(particle_count, dtype=wp.vec3)
             self.body_q_end = wp.empty(body_count, dtype=wp.transform) if body_count > 0 else None
             self.body_com_end = wp.empty(body_count, dtype=wp.vec3) if body_count > 0 else None
             self.body_wall_impulse = (
@@ -2887,6 +3259,13 @@ class PhaseFractionIDP:
         self.profile: dict | None = None
         """Set to a dict to accumulate synchronized per-stage wall times [ms] (eager steps only)."""
 
+        self.collider_two_sided_thin: wp.array | None = None
+        self._dyn_face_collider: wp.array | None = None
+        self._dyn_face_local: wp.array | None = None
+        self._dyn_face_count = 0
+        self._has_dynamic_collider = False
+        self._pic_kernels: dict = {}
+
         self.tolerance = 1.0
         self.max_iterations = 1
         self._cell_capacity = 0
@@ -2902,10 +3281,104 @@ class PhaseFractionIDP:
             self._require_bin_buffers(particle_count)
         if self.pushback_enabled:
             self._require_particle_impulse()
+        self.refresh_colliders()
         grid = getattr(solver._scratchpad, "grid", None)
         if self.projection_enabled and grid is not None:
             # Persistent grids (fixed, rebuildable sparse) keep these buffers; the first step can then be captured
             self._require_grid_buffers(grid)
+
+    def refresh_colliders(self):
+        """Allocate per-collider sub-grid thin-body buffers (host metadata read; call outside graph capture)."""
+        mpm_model = self._solver._mpm_model
+        collider = mpm_model.collider
+        collider_count = int(collider.collider_mesh.shape[0]) if collider.collider_mesh is not None else 0
+        body_ids = collider.collider_body_index.numpy() if collider_count > 0 else np.empty(0, dtype=np.int32)
+        body_mass = (
+            mpm_model.collider_body_mass.numpy()
+            if mpm_model.collider_body_mass is not None and mpm_model.collider_body_mass.shape[0] > 0
+            else None
+        )
+        dyn_cids = []
+        dyn_face_cids = []
+        dyn_face_locals = []
+        meshes = getattr(mpm_model, "_collider_meshes", None)
+        for cid in range(collider_count):
+            bid = int(body_ids[cid])
+            if bid >= 0 and (body_mass is None or (bid < len(body_mass) and float(body_mass[bid]) > 0.0)):
+                dyn_cids.append(cid)
+                if meshes is not None and cid < len(meshes) and meshes[cid] is not None:
+                    n_faces = int(meshes[cid].indices.shape[0]) // 3
+                    if n_faces > 0:
+                        dyn_face_cids.append(np.full(n_faces, cid, dtype=np.int32))
+                        dyn_face_locals.append(np.arange(n_faces, dtype=np.int32))
+        self._has_dynamic_collider = len(dyn_cids) > 0
+        with wp.ScopedDevice(self.device):
+            self.collider_two_sided_thin = wp.zeros(max(1, collider_count), dtype=int)
+            if dyn_face_cids:
+                c_arr = np.concatenate(dyn_face_cids)
+                f_arr = np.concatenate(dyn_face_locals)
+                self._dyn_face_collider = wp.array(c_arr, dtype=int)
+                self._dyn_face_local = wp.array(f_arr, dtype=int)
+                self._dyn_face_count = int(len(c_arr))
+            else:
+                self._dyn_face_collider = None
+                self._dyn_face_local = None
+                self._dyn_face_count = 0
+        collider.collider_two_sided_thin = self._active_two_sided_thin()
+
+    def _active_two_sided_thin(self):
+        if self.projection_enabled and self._has_dynamic_collider and self.collider_two_sided_thin is not None:
+            return self.collider_two_sided_thin
+        return None
+
+    def _pic_kernel_bundle(self, pic):
+        key = (pic.domain.geometry.name, pic.domain.name, pic._use_domain_element_indices)
+        bundle = self._pic_kernels.get(key)
+        if bundle is None:
+            bundle = (
+                make_two_sided_thin_kernel(pic),
+                make_subgrid_buoyancy_kernel(pic),
+            )
+            self._pic_kernels[key] = bundle
+        return bundle
+
+    def detect_two_sided_thin(self, state_in, pic, scratch):
+        """Flag dynamic rigid colliders immersed with liquid on both sides of a sub-node-spacing wall."""
+        two_sided = self._active_two_sided_thin()
+        if two_sided is None:
+            return None
+        two_sided.zero_()
+        solver = self._solver
+        mpm_model = solver._mpm_model
+        h = mpm_model.voxel_size
+        pos_field = getattr(scratch, "collider_position_field", None)
+        degree = pos_field.degree if pos_field is not None and pos_field.degree > 0 else 1
+        node_spacing = h / float(degree)
+        detect_kernel, _buoy = self._pic_kernel_bundle(pic)
+        separate = solver._separate_worlds and solver._environment_count > 1
+        wp.launch(
+            detect_kernel,
+            dim=state_in.particle_q.shape[0],
+            inputs=[
+                pic.domain.geometry.cell_arg_value(self.device),
+                pic.domain.element_index_arg_value(self.device),
+                pic.cell_particle_offsets,
+                pic.cell_particle_indices,
+                state_in.particle_q,
+                mpm_model.particle_flags,
+                self.projection_mask,
+                solver._particle_environment if separate else None,
+                mpm_model.collider,
+                state_in.body_q,
+                mpm_model.collider_body_mass,
+                separate,
+                h,
+                node_spacing,
+            ],
+            outputs=[two_sided],
+            device=self.device,
+        )
+        return two_sided
 
     # -- configuration ------------------------------------------------------------------------------------------------
 
@@ -2970,8 +3443,9 @@ class PhaseFractionIDP:
     # -- per step -------------------------------------------------------------------------------------------------
 
     def snapshot(self, state_in):
-        """Positions at the start of the step (in-place stepping overwrites them during advection)."""
+        """Positions and velocities at the start of the step (in-place stepping overwrites them during advection)."""
         wp.copy(self.x_start, state_in.particle_q)
+        wp.copy(self.v_start, state_in.particle_qd)
 
     def reference_body_velocity(self, state_in, rigidity_operator, collider_impulse):
         """Body velocities the grid solve converged to, the reference of the push-back and of the end frames.
@@ -3074,14 +3548,84 @@ class PhaseFractionIDP:
             temporary_store=solver.temporary_store,
         )
 
-    def pushback(self, state_in, state_out, dt: float):
+    def pushback(self, state_in, state_out, dt: float, scratch=None, pic=None):
         """Swept wall push-back of every MPM particle against the colliders of its world."""
         with self._stage("pushback"):
-            self._pushback(state_in, state_out, dt)
+            self._pushback(state_in, state_out, dt, scratch, pic)
 
-    def _pushback(self, state_in, state_out, dt: float):
+    def _pushback(self, state_in, state_out, dt: float, scratch=None, pic=None):
         solver = self._solver
         mpm_model = solver._mpm_model
+        two_sided = self._active_two_sided_thin()
+        qd_ref = self._reference_qd(state_in)
+        if (
+            two_sided is not None
+            and self.body_wall_impulse is not None
+            and self.body_qd_ref is not None
+            and self.body_q_end is not None
+            and self.body_com_end is not None
+            and state_in.body_q is not None
+            and mpm_model.collider_body_mass is not None
+            and mpm_model.collider_body_inv_inertia is not None
+            and self._dyn_face_count > 0
+            and scratch is not None
+            and pic is not None
+            and dt > 0.0
+        ):
+            _detect, subgrid_pressure_buoyancy = self._pic_kernel_bundle(pic)
+            h = mpm_model.voxel_size
+            pos_field = getattr(scratch, "collider_position_field", None)
+            degree = pos_field.degree if pos_field is not None and pos_field.degree > 0 else 1
+            node_spacing = h / float(degree)
+            separate = solver._separate_worlds and solver._environment_count > 1
+            wp.launch(
+                subgrid_pressure_buoyancy,
+                dim=self._dyn_face_count,
+                inputs=[
+                    pic.domain.geometry.cell_arg_value(self.device),
+                    pic.domain.element_index_arg_value(self.device),
+                    pic.cell_particle_offsets,
+                    pic.cell_particle_indices,
+                    mpm_model.particle_flags,
+                    self.projection_mask,
+                    self.projection_volumes,
+                    solver.model.particle_mass,
+                    solver.model.particle_inv_mass,
+                    solver.model.particle_world,
+                    self.v_start,
+                    state_out.particle_qd,
+                    state_in.particle_f,
+                    solver.model.gravity,
+                    mpm_model.collider,
+                    state_in.body_q,
+                    mpm_model.collider.body_com,
+                    two_sided,
+                    self._dyn_face_collider,
+                    self._dyn_face_local,
+                    separate,
+                    h,
+                    node_spacing,
+                    dt,
+                ],
+                outputs=[self.body_overflow],
+                device=self.device,
+            )
+            wp.launch(
+                apply_buoyancy_to_reference_motion,
+                dim=self.body_qd_ref.shape[0],
+                inputs=[
+                    state_in.body_q,
+                    qd_ref,
+                    mpm_model.collider.body_com,
+                    mpm_model.collider_body_mass,
+                    mpm_model.collider_body_inv_inertia,
+                    self.body_overflow,
+                    dt,
+                ],
+                outputs=[self.body_qd_ref, self.body_q_end, self.body_com_end],
+                device=self.device,
+            )
+            qd_ref = self.body_qd_ref
         split = (
             self.split_body.shape[0] > 0
             and mpm_model.collider_body_mass is not None
@@ -3101,7 +3645,7 @@ class PhaseFractionIDP:
                 mpm_model.collider,
                 state_in.body_q,
                 self._end_frames(state_in),
-                self._reference_qd(state_in),
+                qd_ref,
                 self.body_com_end,
                 mpm_model.collider_body_mass if split else None,
                 dt,

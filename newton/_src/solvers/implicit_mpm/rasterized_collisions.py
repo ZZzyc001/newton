@@ -119,10 +119,13 @@ class Collider:
     """Per collider, nonzero to sign distances with generalized winding numbers (closed meshes built with
     ``support_winding_number=True``); zero to sign them from the average normal around the closest point."""
 
+    collider_two_sided_thin: wp.array[int]
+    """Optional per-collider flag (nonzero when a dynamic sub-node-spacing solid is immersed with liquid on both sides)."""
+
 
 @wp.func
-def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
-    """Return the weighted pseudonormal of triangle (0, e1, e2) at its closest point to ``q``.
+def _triangle_pseudonormal_dist(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
+    """Return ``(weighted_normal, dist_sq, signed_plane_dist)`` of triangle (0, e1, e2) at its closest point to ``q``.
 
     Reuse the projection coordinates for vertex/edge classification. Degenerate
     faces and faces beyond the adaptive neighborhood contribute a zero normal.
@@ -136,7 +139,7 @@ def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
     normal_sq = wp.length_sq(normal)
     edge_scale = wp.max(wp.max(e1_sq, e2_sq), e3_sq)
     if normal_sq <= (_SLIVER_NORMAL_RATIO * edge_scale) * (_SLIVER_NORMAL_RATIO * edge_scale):
-        return wp.vec3(0.0)
+        return wp.vec3(0.0), _INFINITY, float(0.0)
 
     # Keep vertex neighborhoods disjoint, even on faces smaller than the search radius.
     eps_sq = wp.min(
@@ -176,10 +179,13 @@ def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
             s = vb * denom
             t = vc * denom
             closest = s * e1 + t * e2
-    if wp.length_sq(q - closest) >= eps_sq:
-        return wp.vec3(0.0)
+    offset = q - closest
+    dist_sq = wp.length_sq(offset)
+    if dist_sq >= eps_sq:
+        return wp.vec3(0.0), dist_sq, float(0.0)
 
     normal_length = wp.sqrt(normal_sq)
+    signed_plane_dist = wp.dot(offset, normal) / normal_length
     # Divide all weights by pi; only vertex weights need angles.
     weight = float(2.0)
     if wp.length_sq(closest) < eps_sq:
@@ -198,7 +204,14 @@ def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
             or u * u * normal_sq < eps_sq * e3_sq
         ):
             weight = 1.0
-    return normal * (weight / normal_length)
+    return normal * (weight / normal_length), dist_sq, signed_plane_dist
+
+
+@wp.func
+def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
+    """Return the weighted pseudonormal of triangle (0, e1, e2) at its closest point to ``q``."""
+    weighted_normal, _dist_sq, _signed_plane_dist = _triangle_pseudonormal_dist(q, e1, e2, eps_sq)
+    return weighted_normal
 
 
 @wp.func
@@ -211,6 +224,10 @@ def get_average_face_normal(
     Use corner angles at vertices, pi at edges, and 2*pi in face interiors.
     Face selection and feature classification use the same radius, capped at
     one tenth of each face's shortest edge and the absolute search radius.
+    On sub-millimetre walls thinner than ``_CLOSEST_POINT_NORMAL_EPSILON``, back-side
+    faces strictly behind ``point`` whose outward normal opposes the strictly incident
+    surface normal are excluded so the opposite side of a thin sheet cannot cancel or
+    flip the front-side normal.
 
     Args:
         mesh_id: The mesh to query.
@@ -223,10 +240,14 @@ def get_average_face_normal(
 
     face_normal = wp.vec3(0.0)
     weight_sq_sum = float(0.0)
+    inc_normal = wp.vec3(0.0)
+    has_back_face = bool(False)
 
     vidx = wp.mesh_get(mesh_id).indices
     points = wp.mesh_get(mesh_id).points
     eps_sq = _CLOSEST_POINT_NORMAL_EPSILON * _CLOSEST_POINT_NORMAL_EPSILON
+    inc_eps = wp.min(_CLOSEST_POINT_NORMAL_EPSILON, 1.0e-5 * wp.max(0.1, wp.length(point)))
+    inc_eps_sq = inc_eps * inc_eps
 
     epsilon = wp.vec3(_CLOSEST_POINT_NORMAL_EPSILON)
     aabb_query = wp.mesh_query_aabb(mesh_id, point - epsilon, point + epsilon)
@@ -236,9 +257,33 @@ def get_average_face_normal(
         V1 = points[vidx[face_index * 3 + 1]]
         V2 = points[vidx[face_index * 3 + 2]]
 
-        weighted_normal = _triangle_pseudonormal(point - V0, V1 - V0, V2 - V0, eps_sq)
+        weighted_normal, dist_sq, signed_plane_dist = _triangle_pseudonormal_dist(point - V0, V1 - V0, V2 - V0, eps_sq)
+        w_sq = wp.length_sq(weighted_normal)
         face_normal += weighted_normal
-        weight_sq_sum += wp.length_sq(weighted_normal)
+        weight_sq_sum += w_sq
+        if w_sq > 0.0:
+            if dist_sq <= inc_eps_sq:
+                inc_normal += weighted_normal
+            elif signed_plane_dist < -inc_eps:
+                has_back_face = True
+
+    if has_back_face and wp.length_sq(inc_normal) > 0.0:
+        face_normal = wp.vec3(0.0)
+        weight_sq_sum = float(0.0)
+        aabb_query = wp.mesh_query_aabb(mesh_id, point - epsilon, point + epsilon)
+        face_index = wp.int32(0)
+        while wp.mesh_query_aabb_next(aabb_query, face_index):
+            V0 = points[vidx[face_index * 3 + 0]]
+            V1 = points[vidx[face_index * 3 + 1]]
+            V2 = points[vidx[face_index * 3 + 2]]
+
+            weighted_normal, dist_sq, signed_plane_dist = _triangle_pseudonormal_dist(
+                point - V0, V1 - V0, V2 - V0, eps_sq
+            )
+            if signed_plane_dist < -inc_eps and wp.dot(weighted_normal, inc_normal) < 0.0:
+                continue
+            face_normal += weighted_normal
+            weight_sq_sum += wp.length_sq(weighted_normal)
 
     if wp.length_sq(face_normal) <= _CANCELLED_NORMAL_RATIO * _CANCELLED_NORMAL_RATIO * weight_sq_sum:
         return wp.vec3(0.0)
@@ -318,7 +363,7 @@ def _query_collider_sdf(
 
 
 @wp.func
-def collision_sdf(
+def _collision_sdf_impl(
     x: wp.vec3,
     environment_index: int,
     collider: Collider,
@@ -326,6 +371,7 @@ def collision_sdf(
     body_qd: wp.array[wp.spatial_vector],
     body_q_prev: wp.array[wp.transform],
     dt: float,
+    skip_two_sided_thin: bool,
 ):
     min_sdf = float(_INFINITY)
     sdf_grad = wp.vec3(0.0)
@@ -346,6 +392,9 @@ def collision_sdf(
         stable_collider_id = query_offset
         if not shared_worlds:
             stable_collider_id = collider.world_collider_ids[query_begin + query_offset]
+        if skip_two_sided_thin and collider.collider_two_sided_thin:
+            if collider.collider_two_sided_thin[stable_collider_id] != 0:
+                continue
 
         query_result, sdf, query_grad, query_vel, query_closest_point, query_material_id = _query_collider_sdf(
             x, collider, body_q, stable_collider_id
@@ -395,6 +444,32 @@ def collision_sdf(
                     sdf_vel += b_v + wp.cross(b_w, com_offset_cur)
 
     return min_sdf, sdf_grad, sdf_vel, collider_id, material_id
+
+
+@wp.func
+def collision_sdf(
+    x: wp.vec3,
+    environment_index: int,
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    dt: float,
+):
+    return _collision_sdf_impl(x, environment_index, collider, body_q, body_qd, body_q_prev, dt, False)
+
+
+@wp.func
+def collision_sdf_skip_two_sided(
+    x: wp.vec3,
+    environment_index: int,
+    collider: Collider,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    body_q_prev: wp.array[wp.transform],
+    dt: float,
+):
+    return _collision_sdf_impl(x, environment_index, collider, body_q, body_qd, body_q_prev, dt, True)
 
 
 @wp.func
@@ -862,7 +937,7 @@ def rasterize_collider_kernel(
         environment_index = int(_ALL_COLLIDER_WORLDS)
         if node_environment_offsets:
             environment_index = environment_from_offsets(i, node_environment_offsets)
-        sdf, sdf_gradient, sdf_vel, collider_id, material_id = collision_sdf(
+        sdf, sdf_gradient, sdf_vel, collider_id, material_id = collision_sdf_skip_two_sided(
             x, environment_index, collider, body_q, body_qd, body_q_prev, dt
         )
         activation = activation_distance * voxel_size
@@ -932,7 +1007,7 @@ def orient_inside_tie_contacts(
     environment = int(_ALL_COLLIDER_WORLDS)
     if node_environment_offsets:
         environment = environment_from_offsets(i, node_environment_offsets)
-    sdf, normal, velocity, collider_id, material_id = collision_sdf(
+    sdf, normal, velocity, collider_id, material_id = collision_sdf_skip_two_sided(
         x, environment, collider, body_q, body_qd, body_q_prev, dt
     )
     if collider_id != collider_ids[i]:
@@ -985,7 +1060,7 @@ def close_thin_wall_contacts(
     collider_adhesion: wp.array[float],
     collider_ids: wp.array[int],
 ):
-    """Close the contacts of collider nodes next to walls thinner than the node spacing.
+    """Close the contacts of collider nodes next to walls thinner than one cell.
 
     Grid nodes never move, so a wall lying between two nodes leaves both outside every solid with a positive gap
     that never closes: the native contact stays inactive and the velocity solve sees no wall there. For a node
@@ -1029,6 +1104,9 @@ def close_thin_wall_contacts(
         stable_collider_id = query_offset
         if not shared_worlds:
             stable_collider_id = collider.world_collider_ids[query_begin + query_offset]
+        if collider.collider_two_sided_thin:
+            if collider.collider_two_sided_thin[stable_collider_id] != 0:
+                continue
         mesh = collider.collider_mesh[stable_collider_id]
         body_id = collider.collider_body_index[stable_collider_id]
         b_xform = wp.transform_identity()
@@ -1044,7 +1122,7 @@ def close_thin_wall_contacts(
             )
             ray = wp.mesh_query_ray(mesh, x_local, wp.quat_rotate_inv(b_rot, direction), voxel_size)
             if ray.result and ray.t < best_t:
-                far_sdf, _n, _v, _c, _m = collision_sdf(
+                far_sdf, _n, _v, _c, _m = collision_sdf_skip_two_sided(
                     x + voxel_size * direction, environment, collider, body_q, body_qd, body_q_prev, dt
                 )
                 if far_sdf > 0.0:
@@ -1458,8 +1536,14 @@ def _make_reflect_kernels(grid):
         world = int(_ALL_COLLIDER_WORLDS)
         if separate_worlds != 0:
             world = environment
-        sdf, _gradient, _velocity, _collider_id, _material_id = collision_sdf(
-            vertex_position(geo, vertex_ijk, index, environment), world, collider, body_q, body_qd, body_q, 1.0
+        sdf, _gradient, _velocity, _collider_id, _material_id = collision_sdf_skip_two_sided(
+            vertex_position(geo, vertex_ijk, index, environment),
+            world,
+            collider,
+            body_q,
+            body_qd,
+            body_q,
+            1.0,
         )
         values[index] = wp.min(sdf, max_distance)
 

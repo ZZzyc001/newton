@@ -27,12 +27,17 @@ from .contact_solver_kernels import (
     compute_collider_delassus_diagonal,
     compute_collider_inv_mass,
     compute_collider_unsplit_diagonal,
+    contact_viscous_drag,
     environment_index,
     environment_stopped,
+    is_contact_bilateral,
+    solve_coulomb_isotropic,
+    solve_coulomb_isotropic_bilateral,
     solve_nodal_friction,
     solve_subgrid_friction,
+    viscous_wall_shear,
 )
-from .pressure_multigrid import PressureMultigrid
+from .pressure_multigrid import PressureMultigrid, advance_loop_range, cached_topology, init_loop_range
 from .rheology_solver_kernels import (
     StrainMatrixRows,
     StrainMatrixRowsSoA,
@@ -429,6 +434,352 @@ def _nesterov_extrapolate(
             collider_velocity_prev[i] = v_col
 
 
+@wp.kernel
+def _nesterov_extrapolate_indexed(
+    sweep_state: wp.array[int],
+    state: wp.array2d[float],
+    strain_gate: EnvironmentGate,
+    velocity_gate: EnvironmentGate,
+    collider_gate: EnvironmentGate,
+    stress: wp.array[vec6],
+    stress_prev: wp.array[vec6],
+    velocity: wp.array[wp.vec3],
+    velocity_prev: wp.array[wp.vec3],
+    impulse: wp.array[wp.vec3],
+    impulse_prev: wp.array[wp.vec3],
+    collider_friction: wp.array[float],
+    collider_velocity: wp.array[wp.vec3],
+    collider_velocity_prev: wp.array[wp.vec3],
+):
+    """Device-indexed Nesterov extrapolation for ``wp.capture_while`` sweep batches (bitwise equal to ``_nesterov_extrapolate``)."""
+    offset = sweep_state[0] - 1
+    momentum = wp.where(offset == _NESTEROV_RESTART_INTERVAL - 2, 0.0, 1.0)
+    i = wp.tid()
+
+    if i < stress.shape[0]:
+        beta = _nesterov_weight(strain_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            sig = stress[i]
+            stress[i] = sig + beta * (sig - stress_prev[i])
+            stress_prev[i] = sig
+    if i < velocity.shape[0]:
+        beta = _nesterov_weight(velocity_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            v = velocity[i]
+            velocity[i] = v + beta * (v - velocity_prev[i])
+            velocity_prev[i] = v
+    if i < impulse.shape[0] or i < collider_velocity.shape[0]:
+        beta = _nesterov_weight(collider_gate, i, offset, momentum, state)
+        if beta >= 0.0 and i < impulse.shape[0] and collider_friction[i] >= 0.0:
+            lam = impulse[i]
+            impulse[i] = lam + beta * (lam - impulse_prev[i])
+            impulse_prev[i] = lam
+        if beta >= 0.0 and i < collider_velocity.shape[0]:
+            v_col = collider_velocity[i]
+            collider_velocity[i] = v_col + beta * (v_col - collider_velocity_prev[i])
+            collider_velocity_prev[i] = v_col
+
+
+@wp.kernel
+def _nesterov_extrapolate_compact(
+    offset: int,
+    momentum: float,
+    col_stride: int,
+    active_contacts: wp.array[int],
+    active_col_count: wp.array[int],
+    state: wp.array2d[float],
+    strain_gate: EnvironmentGate,
+    velocity_gate: EnvironmentGate,
+    collider_gate: EnvironmentGate,
+    stress: wp.array[vec6],
+    stress_prev: wp.array[vec6],
+    velocity: wp.array[wp.vec3],
+    velocity_prev: wp.array[wp.vec3],
+    impulse: wp.array[wp.vec3],
+    impulse_prev: wp.array[wp.vec3],
+):
+    """Compact Nesterov extrapolation touching only active contacts (bitwise equal to ``_nesterov_extrapolate``)."""
+    i = wp.tid()
+
+    if i < stress.shape[0]:
+        beta = _nesterov_weight(strain_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            sig = stress[i]
+            stress[i] = sig + beta * (sig - stress_prev[i])
+            stress_prev[i] = sig
+    if i < velocity.shape[0]:
+        beta = _nesterov_weight(velocity_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            v = velocity[i]
+            velocity[i] = v + beta * (v - velocity_prev[i])
+            velocity_prev[i] = v
+    if i < col_stride:
+        n_act = active_col_count[0]
+        k = i
+        while k < n_act:
+            c = active_contacts[k]
+            beta = _nesterov_weight(collider_gate, c, offset, momentum, state)
+            if beta >= 0.0:
+                lam = impulse[c]
+                impulse[c] = lam + beta * (lam - impulse_prev[c])
+                impulse_prev[c] = lam
+            k += col_stride
+
+
+@wp.kernel
+def _nesterov_extrapolate_indexed_compact(
+    sweep_state: wp.array[int],
+    col_stride: int,
+    active_contacts: wp.array[int],
+    active_col_count: wp.array[int],
+    state: wp.array2d[float],
+    strain_gate: EnvironmentGate,
+    velocity_gate: EnvironmentGate,
+    collider_gate: EnvironmentGate,
+    stress: wp.array[vec6],
+    stress_prev: wp.array[vec6],
+    velocity: wp.array[wp.vec3],
+    velocity_prev: wp.array[wp.vec3],
+    impulse: wp.array[wp.vec3],
+    impulse_prev: wp.array[wp.vec3],
+):
+    """Device-indexed compact Nesterov extrapolation for ``wp.capture_while`` sweep batches."""
+    offset = sweep_state[0] - 1
+    momentum = wp.where(offset == _NESTEROV_RESTART_INTERVAL - 2, 0.0, 1.0)
+    i = wp.tid()
+
+    if i < stress.shape[0]:
+        beta = _nesterov_weight(strain_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            sig = stress[i]
+            stress[i] = sig + beta * (sig - stress_prev[i])
+            stress_prev[i] = sig
+    if i < velocity.shape[0]:
+        beta = _nesterov_weight(velocity_gate, i, offset, momentum, state)
+        if beta >= 0.0:
+            v = velocity[i]
+            velocity[i] = v + beta * (v - velocity_prev[i])
+            velocity_prev[i] = v
+    if i < col_stride:
+        n_act = active_col_count[0]
+        k = i
+        while k < n_act:
+            c = active_contacts[k]
+            beta = _nesterov_weight(collider_gate, c, offset, momentum, state)
+            if beta >= 0.0:
+                lam = impulse[c]
+                impulse[c] = lam + beta * (lam - impulse_prev[c])
+                impulse_prev[c] = lam
+            k += col_stride
+
+
+@wp.kernel
+def _nesterov_rebase_compact(
+    col_stride: int,
+    active_contacts: wp.array[int],
+    active_col_count: wp.array[int],
+    stress: wp.array[vec6],
+    stress_prev: wp.array[vec6],
+    velocity: wp.array[wp.vec3],
+    velocity_prev: wp.array[wp.vec3],
+    impulse: wp.array[wp.vec3],
+    impulse_prev: wp.array[wp.vec3],
+):
+    """Rebase Nesterov previous iterates onto current stress, velocity and active contact impulses in one launch."""
+    i = wp.tid()
+    if i < stress.shape[0]:
+        stress_prev[i] = stress[i]
+    if i < velocity.shape[0]:
+        velocity_prev[i] = velocity[i]
+    if i < col_stride:
+        n_act = active_col_count[0]
+        k = i
+        while k < n_act:
+            c = active_contacts[k]
+            impulse_prev[c] = impulse[c]
+            k += col_stride
+
+
+@wp.kernel
+def _count_active_contacts_chunks(
+    collider_friction: wp.array[float],
+    count: int,
+    chunk: int,
+    totals: wp.array[int],
+):
+    """Count active contacts (``friction >= 0``) per contiguous chunk (capture-safe, zero atomics)."""
+    ch = wp.tid()
+    beg = ch * chunk
+    end = wp.min(beg + chunk, count)
+    s = int(0)
+    for c in range(beg, end):
+        if collider_friction[c] >= 0.0:
+            s += 1
+    totals[ch] = s
+
+
+@wp.kernel
+def _scan_chunk_offsets_and_total(
+    totals: wp.array[int],
+    chunks: int,
+    offsets: wp.array[int],
+    total_out: wp.array[int],
+):
+    """Exclusive prefix sum of chunk counts plus total active count (one thread, deterministic)."""
+    s = int(0)
+    for ch in range(chunks):
+        offsets[ch] = s
+        s += totals[ch]
+    total_out[0] = s
+
+
+@wp.kernel
+def _scatter_active_contacts_chunks(
+    collider_friction: wp.array[float],
+    count: int,
+    chunk: int,
+    offsets: wp.array[int],
+    active_contacts: wp.array[int],
+):
+    """Scatter active contact indices in strictly ascending order per chunk (zero atomics)."""
+    ch = wp.tid()
+    beg = ch * chunk
+    end = wp.min(beg + chunk, count)
+    pos = offsets[ch]
+    for c in range(beg, end):
+        if collider_friction[c] >= 0.0:
+            active_contacts[pos] = c
+            pos += 1
+
+
+@wp.kernel
+def _count_active_vels_chunks(
+    tr_offsets: wp.array[int],
+    tr_columns: wp.array[int],
+    collider_friction: wp.array[float],
+    count: int,
+    chunk: int,
+    totals: wp.array[int],
+):
+    """Count velocity nodes touching at least one active contact per chunk (capture-safe, zero atomics)."""
+    ch = wp.tid()
+    beg = ch * chunk
+    end = wp.min(beg + chunk, count)
+    s = int(0)
+    for u in range(beg, end):
+        found = int(0)
+        for b in range(tr_offsets[u], tr_offsets[u + 1]):
+            if collider_friction[tr_columns[b]] >= 0.0:
+                found = 1
+                break
+        s += found
+    totals[ch] = s
+
+
+@wp.kernel
+def _scatter_active_vels_chunks(
+    tr_offsets: wp.array[int],
+    tr_columns: wp.array[int],
+    collider_friction: wp.array[float],
+    count: int,
+    chunk: int,
+    offsets: wp.array[int],
+    active_vels: wp.array[int],
+):
+    """Scatter active-contact velocity node indices in strictly ascending order per chunk (zero atomics)."""
+    ch = wp.tid()
+    beg = ch * chunk
+    end = wp.min(beg + chunk, count)
+    pos = offsets[ch]
+    for u in range(beg, end):
+        found = int(0)
+        for b in range(tr_offsets[u], tr_offsets[u + 1]):
+            if collider_friction[tr_columns[b]] >= 0.0:
+                found = 1
+                break
+        if found != 0:
+            active_vels[pos] = u
+            pos += 1
+
+
+@wp.kernel
+def _solve_subgrid_friction_compact(
+    stride: int,
+    active_contacts: wp.array[int],
+    active_col_count: wp.array[int],
+    gate: EnvironmentGate,
+    velocity: wp.array[wp.vec3],
+    collider_mat_offsets: wp.array[int],
+    collider_mat_columns: wp.array[int],
+    collider_mat_values: wp.array[float],
+    collider_friction: wp.array[float],
+    collider_adhesion: wp.array[float],
+    collider_viscous_drag: wp.array[float],
+    collider_bilateral: wp.array[wp.int8],
+    collider_normals: wp.array[wp.vec3],
+    collider_delassus_diagonal: wp.array[float],
+    collider_velocities: wp.array[wp.vec3],
+    impulse: wp.array[wp.vec3],
+    delta_impulse: wp.array[wp.vec3],
+):
+    """Active-contact compacted subgrid friction solve (bitwise equal to ``solve_subgrid_friction``)."""
+    k = wp.tid()
+    n_act = active_col_count[0]
+    while k < n_act:
+        i = active_contacts[k]
+        if environment_stopped(gate, i):
+            delta_impulse[i] = wp.vec3(0.0)
+        else:
+            w = collider_delassus_diagonal[i]
+            friction_coeff = collider_friction[i]
+            if w > 0.0 and friction_coeff >= 0.0:
+                beg = collider_mat_offsets[i]
+                end = collider_mat_offsets[i + 1]
+                u0 = -collider_velocities[i]
+                for b in range(beg, end):
+                    u_i = collider_mat_columns[b]
+                    u0 += collider_mat_values[b] * velocity[u_i]
+                n = collider_normals[i]
+                if is_contact_bilateral(collider_bilateral, i):
+                    u = solve_coulomb_isotropic_bilateral(friction_coeff, n, u0 - impulse[i] * w)
+                else:
+                    u = solve_coulomb_isotropic(friction_coeff, n, u0 - (impulse[i] + collider_adhesion[i] * n) * w)
+                u = viscous_wall_shear(u, n, w, contact_viscous_drag(collider_viscous_drag, i))
+                delta_lambda = (u - u0) / w
+                impulse[i] += delta_lambda
+                delta_impulse[i] = delta_lambda
+        k += stride
+
+
+@wp.kernel
+def _apply_subgrid_impulse_compact(
+    stride: int,
+    active_vels: wp.array[int],
+    active_vel_count: wp.array[int],
+    tr_collider_mat_offsets: wp.array[int],
+    tr_collider_mat_columns: wp.array[int],
+    tr_collider_mat_values: wp.array[float],
+    collider_friction: wp.array[float],
+    inv_mass: wp.array[float],
+    impulses: wp.array[wp.vec3],
+    velocities: wp.array[wp.vec3],
+):
+    """Active-node compacted subgrid impulse scatter (bitwise equal to ``apply_subgrid_impulse``)."""
+    k = wp.tid()
+    n_act = active_vel_count[0]
+    while k < n_act:
+        u_i = active_vels[k]
+        beg = tr_collider_mat_offsets[u_i]
+        end = tr_collider_mat_offsets[u_i + 1]
+        delta_f = wp.vec3(0.0)
+        for b in range(beg, end):
+            c = tr_collider_mat_columns[b]
+            if collider_friction[c] >= 0.0:
+                delta_f += tr_collider_mat_values[b] * impulses[c]
+        velocities[u_i] += inv_mass[u_i] * delta_f
+        k += stride
+
+
 class _EnvironmentGates:
     """Environment ranges of strain, velocity and collider nodes, and the environments' stop status.
 
@@ -477,6 +828,9 @@ class _NesterovAcceleration:
         collision: CollisionData,
         environment_gates: _EnvironmentGates,
         temporary_store: fem.TemporaryStore | None = None,
+        active_contacts: wp.array[int] | None = None,
+        active_col_count: wp.array[int] | None = None,
+        col_stride: int = 0,
     ):
         device = momentum.velocity.device
         # Collider velocities only change with the impulses through the rigidity coupling
@@ -492,12 +846,56 @@ class _NesterovAcceleration:
 
         stress, velocity, impulse, collider_velocity = self.iterates
         stress_prev, velocity_prev, impulse_prev, collider_velocity_prev = self.previous
-        self.extrapolate_launch = wp.launch(
-            _nesterov_extrapolate,
-            dim=max(x.shape[0] for x in self.iterates),
-            inputs=[
-                0,
-                1.0,
+        self._use_compact = (
+            active_contacts is not None
+            and active_col_count is not None
+            and col_stride > 0
+            and collider_velocity.shape[0] == 0
+        )
+        if self._use_compact:
+            self._extrapolate_dim = max(stress.shape[0], velocity.shape[0], col_stride)
+            self._extrapolate_compact_tail = [
+                col_stride,
+                active_contacts,
+                active_col_count,
+                self.state,
+                environment_gates.strain,
+                environment_gates.velocity,
+                environment_gates.collider,
+                stress,
+                stress_prev,
+                velocity,
+                velocity_prev,
+                impulse,
+                impulse_prev,
+            ]
+            self.extrapolate_launch = wp.launch(
+                _nesterov_extrapolate_compact,
+                dim=self._extrapolate_dim,
+                inputs=[0, 1.0, *self._extrapolate_compact_tail],
+                device=device,
+                record_cmd=True,
+            )
+            self._rebase_launch = wp.launch(
+                _nesterov_rebase_compact,
+                dim=self._extrapolate_dim,
+                inputs=[
+                    col_stride,
+                    active_contacts,
+                    active_col_count,
+                    stress,
+                    stress_prev,
+                    velocity,
+                    velocity_prev,
+                    impulse,
+                    impulse_prev,
+                ],
+                device=device,
+                record_cmd=True,
+            )
+        else:
+            self._extrapolate_dim = max(x.shape[0] for x in self.iterates)
+            self._extrapolate_tail = [
                 self.state,
                 environment_gates.strain,
                 environment_gates.velocity,
@@ -511,15 +909,28 @@ class _NesterovAcceleration:
                 collision.collider_friction,
                 collider_velocity,
                 collider_velocity_prev,
-            ],
-            device=device,
-            record_cmd=True,
-        )
+            ]
+            self.extrapolate_launch = wp.launch(
+                _nesterov_extrapolate,
+                dim=self._extrapolate_dim,
+                inputs=[0, 1.0, *self._extrapolate_tail],
+                device=device,
+                record_cmd=True,
+            )
+            self._rebase_launch = None
 
     def reset(self):
         wp.launch(_nesterov_reset, dim=self.state.shape[1], inputs=[self.state], device=self.state.device)
         for x, x_prev in zip(self.iterates, self.previous, strict=True):
             wp.copy(x_prev, x)
+
+    def rebase(self):
+        """Take the current iterates as the previous ones without restarting the momentum schedule."""
+        if self._rebase_launch is not None:
+            self._rebase_launch.launch()
+        else:
+            for x, x_prev in zip(self.iterates, self.previous, strict=True):
+                wp.copy(x_prev, x)
 
     def extrapolate(self, offset: int):
         """Extrapolate with the momentum of the ``offset``-th iteration since the last restart check.
@@ -532,6 +943,23 @@ class _NesterovAcceleration:
         self.extrapolate_launch.set_param_at_index(0, offset)
         self.extrapolate_launch.set_param_at_index(1, 0.0 if offset == _NESTEROV_RESTART_INTERVAL - 2 else 1.0)
         self.extrapolate_launch.launch()
+
+    def extrapolate_indexed(self, sweep_state: wp.array[int]):
+        """Device-indexed extrapolation reading ``k = sweep_state[0]`` (``offset = k - 1``)."""
+        if self._use_compact:
+            wp.launch(
+                _nesterov_extrapolate_indexed_compact,
+                dim=self._extrapolate_dim,
+                inputs=[sweep_state, *self._extrapolate_compact_tail],
+                device=self.state.device,
+            )
+        else:
+            wp.launch(
+                _nesterov_extrapolate_indexed,
+                dim=self._extrapolate_dim,
+                inputs=[sweep_state, *self._extrapolate_tail],
+                device=self.state.device,
+            )
 
     def check_restart(self, residual: wp.array2d[float]):
         wp.launch(
@@ -2010,28 +2438,121 @@ class _SubgridContactSolver(_ContactSolver):
                 ],
             )
 
-        # define solve operation
-        self.apply_collider_impulse_launch = wp.launch(
-            apply_subgrid_impulse,
-            dim=self.momentum.velocity.shape[0],
-            inputs=[
-                self.collision.transposed_collider_mat.offsets,
-                self.collision.transposed_collider_mat.columns,
-                self.collision.transposed_collider_mat.values,
-                self.momentum.inv_volume,
-                self.delta_impulse,
-                self.momentum.velocity,
-            ],
-            record_cmd=True,
-        )
+        # Compact active contacts (friction >= 0) and active-contact velocity nodes once per step (capture-safe,
+        # zero atomics, zero host sync) so every GS sweep and FISTA pass skips dead interior nodes and rows.
+        self.active_contacts = None
+        self.active_col_count = None
+        self.active_col_stride = 0
+        self.active_vels = None
+        self.active_vel_count = None
+        self.active_vel_stride = 0
+        n_col = int(self.collision.collider_impulse.shape[0])
+        n_vel = int(self.momentum.velocity.shape[0])
+        device = self.momentum.velocity.device
+        use_compact = self.collision.colored_cell_offsets is None and n_col > 0 and n_vel > 0
 
-        # Colored contacts are solved inside the strain color sweep.
-        self.solve_collider_launch = None
-        if self.collision.colored_cell_offsets is None:
-            self.solve_collider_launch = wp.launch(
-                kernel=solve_subgrid_friction,
-                dim=self.collision.collider_impulse.shape[0],
+        if use_compact:
+            col_chunk = max(1, int(math.ceil(math.sqrt(n_col))))
+            col_chunks = (n_col + col_chunk - 1) // col_chunk
+            col_totals = fem.borrow_temporary(temporary_store, shape=(col_chunks,), dtype=int, device=device)
+            col_offsets = fem.borrow_temporary(temporary_store, shape=(col_chunks,), dtype=int, device=device)
+            self.active_contacts = fem.borrow_temporary(temporary_store, shape=(n_col,), dtype=int, device=device)
+            self.active_col_count = fem.borrow_temporary(temporary_store, shape=(1,), dtype=int, device=device)
+            wp.launch(
+                _count_active_contacts_chunks,
+                dim=col_chunks,
+                inputs=[self.collision.collider_friction, n_col, col_chunk],
+                outputs=[col_totals],
+                device=device,
+            )
+            wp.launch(
+                _scan_chunk_offsets_and_total,
+                dim=1,
+                inputs=[col_totals, col_chunks],
+                outputs=[col_offsets, self.active_col_count],
+                device=device,
+            )
+            wp.launch(
+                _scatter_active_contacts_chunks,
+                dim=col_chunks,
+                inputs=[self.collision.collider_friction, n_col, col_chunk, col_offsets],
+                outputs=[self.active_contacts],
+                device=device,
+            )
+            col_totals.release()
+            col_offsets.release()
+
+            vel_chunk = max(1, int(math.ceil(math.sqrt(n_vel))))
+            vel_chunks = (n_vel + vel_chunk - 1) // vel_chunk
+            vel_totals = fem.borrow_temporary(temporary_store, shape=(vel_chunks,), dtype=int, device=device)
+            vel_offsets = fem.borrow_temporary(temporary_store, shape=(vel_chunks,), dtype=int, device=device)
+            self.active_vels = fem.borrow_temporary(temporary_store, shape=(n_vel,), dtype=int, device=device)
+            self.active_vel_count = fem.borrow_temporary(temporary_store, shape=(1,), dtype=int, device=device)
+            wp.launch(
+                _count_active_vels_chunks,
+                dim=vel_chunks,
                 inputs=[
+                    self.collision.transposed_collider_mat.offsets,
+                    self.collision.transposed_collider_mat.columns,
+                    self.collision.collider_friction,
+                    n_vel,
+                    vel_chunk,
+                ],
+                outputs=[vel_totals],
+                device=device,
+            )
+            wp.launch(
+                _scan_chunk_offsets_and_total,
+                dim=1,
+                inputs=[vel_totals, vel_chunks],
+                outputs=[vel_offsets, self.active_vel_count],
+                device=device,
+            )
+            wp.launch(
+                _scatter_active_vels_chunks,
+                dim=vel_chunks,
+                inputs=[
+                    self.collision.transposed_collider_mat.offsets,
+                    self.collision.transposed_collider_mat.columns,
+                    self.collision.collider_friction,
+                    n_vel,
+                    vel_chunk,
+                    vel_offsets,
+                ],
+                outputs=[self.active_vels],
+                device=device,
+            )
+            vel_totals.release()
+            vel_offsets.release()
+
+            self.active_col_stride = max(1, (n_col + 3) // 4)
+            self.active_vel_stride = max(1, (n_vel + 3) // 4)
+
+            self.apply_collider_impulse_launch = wp.launch(
+                _apply_subgrid_impulse_compact,
+                dim=self.active_vel_stride,
+                inputs=[
+                    self.active_vel_stride,
+                    self.active_vels,
+                    self.active_vel_count,
+                    self.collision.transposed_collider_mat.offsets,
+                    self.collision.transposed_collider_mat.columns,
+                    self.collision.transposed_collider_mat.values,
+                    self.collision.collider_friction,
+                    self.momentum.inv_volume,
+                    self.delta_impulse,
+                    self.momentum.velocity,
+                ],
+                device=device,
+                record_cmd=True,
+            )
+            self.solve_collider_launch = wp.launch(
+                kernel=_solve_subgrid_friction_compact,
+                dim=self.active_col_stride,
+                inputs=[
+                    self.active_col_stride,
+                    self.active_contacts,
+                    self.active_col_count,
                     self.environment_gates.collider,
                     self.momentum.velocity,
                     self.collision.collider_mat.offsets,
@@ -2047,8 +2568,49 @@ class _SubgridContactSolver(_ContactSolver):
                     self.collision.collider_impulse,
                     self.delta_impulse,
                 ],
+                device=device,
                 record_cmd=True,
             )
+        else:
+            # define solve operation
+            self.apply_collider_impulse_launch = wp.launch(
+                apply_subgrid_impulse,
+                dim=n_vel,
+                inputs=[
+                    self.collision.transposed_collider_mat.offsets,
+                    self.collision.transposed_collider_mat.columns,
+                    self.collision.transposed_collider_mat.values,
+                    self.momentum.inv_volume,
+                    self.delta_impulse,
+                    self.momentum.velocity,
+                ],
+                record_cmd=True,
+            )
+
+            # Colored contacts are solved inside the strain color sweep.
+            self.solve_collider_launch = None
+            if self.collision.colored_cell_offsets is None:
+                self.solve_collider_launch = wp.launch(
+                    kernel=solve_subgrid_friction,
+                    dim=n_col,
+                    inputs=[
+                        self.environment_gates.collider,
+                        self.momentum.velocity,
+                        self.collision.collider_mat.offsets,
+                        self.collision.collider_mat.columns,
+                        self.collision.collider_mat.values,
+                        self.collision.collider_friction,
+                        self.collision.collider_adhesion,
+                        self.collision.collider_viscous_drag,
+                        self.collision.collider_bilateral,
+                        self.collision.collider_normals,
+                        self.collider_delassus_diagonal,
+                        self.collision.collider_velocities,
+                        self.collision.collider_impulse,
+                        self.delta_impulse,
+                    ],
+                    record_cmd=True,
+                )
 
     def apply_initial_guess(self):
         wp.launch(
@@ -2074,6 +2636,11 @@ class _SubgridContactSolver(_ContactSolver):
         self.apply_rigidity_operator()
 
     def release(self):
+        if self.active_contacts is not None:
+            self.active_contacts.release()
+            self.active_col_count.release()
+            self.active_vels.release()
+            self.active_vel_count.release()
         self.collider_delassus_diagonal.release()
         super().release()
 
@@ -2136,34 +2703,20 @@ def _run_solver_loop(
     acceleration: _NesterovAcceleration | None = None,
     coarse_correction: PressureMultigrid | None = None,
 ):
-    def correct():
-        """Pressure V-cycle in the middle of every batch of sweeps: the first half has resolved the contacts and the
-        active set the residual is measured on (a correction before any sweep would pressurize against wall-normal
-        velocities the contact impulses remove, a double count that pumps energy), the second half restores the active
-        set from the corrected iterate, so a solve always ends on Gauss-Seidel sweeps. The extrapolation restarts from
-        the corrected iterate."""
-        if coarse_correction is not None:
-            coarse_correction.correct()
-            if acceleration is not None:
-                acceleration.reset()
-
-    # With the V-cycle, captured and uncaptured loops share one batch: the sweeps of the Gauss-Seidel solver's own
-    # batch (restart checks inside), within the iteration budget, a whole number of restart intervals
-    corrected_batch = 0
-    pre_sweeps = 0
     if coarse_correction is not None:
-        corrected_batch = min(rheology_solver.solve_granularity, max_iterations)
-        corrected_batch = max(2 * _NESTEROV_RESTART_INTERVAL, corrected_batch - corrected_batch % _NESTEROV_RESTART_INTERVAL)
-        # Pre-smoothing half (whole restart intervals) before the correction, post-smoothing rest after it
-        pre_sweeps = (corrected_batch // _NESTEROV_RESTART_INTERVAL // 2) * _NESTEROV_RESTART_INTERVAL
-
-    def corrected_iterate(count: int, checked_externally: bool):
-        if coarse_correction is None:
-            iterate(count, checked_externally)
-            return
-        iterate(pre_sweeps, checked_externally)
-        correct()
-        iterate(count - pre_sweeps, checked_externally)
+        return _run_corrected_solver_loop(
+            rheology_solver,
+            contact_solver,
+            max_iterations,
+            tolerance,
+            l2_tolerance_scale,
+            use_graph,
+            verbose,
+            temporary_store,
+            coarse_correction,
+            environment_status=environment_status,
+            acceleration=acceleration,
+        )
 
     def iterate(count: int, checked_externally: bool):
         """Run ``count`` iterations; with acceleration, extrapolate before each and check restarts periodically.
@@ -2187,63 +2740,63 @@ def _run_solver_loop(
     if tolerance > 0.0 and environment_status is not None:
         convergence = _EnvironmentConvergence(environment_status, tolerance, l2_tolerance_scale, temporary_store)
 
+    # Captured and eager loops execute the exact same device batch and stop test for bitwise parity.
+    solve_granularity = _GRAPH_SOLVE_GRANULARITY
+
+    iteration_and_condition = fem.borrow_temporary(temporary_store, shape=(2,), dtype=int)
+    iteration_and_condition.fill_(1)
+
+    iteration = iteration_and_condition[:1]
+    condition = iteration_and_condition[1:]
+
+    def do_iteration_with_condition():
+        iterate(solve_granularity, checked_externally=True)
+        residual = rheology_solver.eval_residual()
+        if acceleration is not None:
+            acceleration.check_restart(residual)
+        if convergence is not None:
+            convergence.update(residual)
+            wp.launch(
+                _update_environment_stop_condition,
+                dim=1,
+                inputs=[
+                    solve_granularity,
+                    max_iterations,
+                    convergence.status,
+                    iteration,
+                    condition,
+                ],
+            )
+        elif rheology_solver.rheology.strain_environment_offsets is None:
+            wp.launch(
+                update_condition,
+                dim=1,
+                inputs=[
+                    tolerance * tolerance,
+                    l2_tolerance_scale * l2_tolerance_scale,
+                    solve_granularity,
+                    max_iterations,
+                    residual,
+                    iteration,
+                    condition,
+                ],
+            )
+        else:
+            wp.launch(
+                update_batched_condition,
+                dim=1,
+                inputs=[
+                    tolerance * tolerance,
+                    l2_tolerance_scale,
+                    solve_granularity,
+                    max_iterations,
+                    residual,
+                    iteration,
+                    condition,
+                ],
+            )
+
     if use_graph:
-        # Momentum restart checks reuse the convergence residual
-        solve_granularity = _GRAPH_SOLVE_GRANULARITY if corrected_batch == 0 else corrected_batch
-
-        iteration_and_condition = fem.borrow_temporary(temporary_store, shape=(2,), dtype=int)
-        iteration_and_condition.fill_(1)
-
-        iteration = iteration_and_condition[:1]
-        condition = iteration_and_condition[1:]
-
-        def do_iteration_with_condition():
-            corrected_iterate(solve_granularity, checked_externally=corrected_batch == 0)
-            residual = rheology_solver.eval_residual()
-            if acceleration is not None and corrected_batch == 0:
-                acceleration.check_restart(residual)
-            if convergence is not None:
-                convergence.update(residual)
-                wp.launch(
-                    _update_environment_stop_condition,
-                    dim=1,
-                    inputs=[
-                        solve_granularity,
-                        max_iterations,
-                        convergence.status,
-                        iteration,
-                        condition,
-                    ],
-                )
-            elif rheology_solver.rheology.strain_environment_offsets is None:
-                wp.launch(
-                    update_condition,
-                    dim=1,
-                    inputs=[
-                        tolerance * tolerance,
-                        l2_tolerance_scale * l2_tolerance_scale,
-                        solve_granularity,
-                        max_iterations,
-                        residual,
-                        iteration,
-                        condition,
-                    ],
-                )
-            else:
-                wp.launch(
-                    update_batched_condition,
-                    dim=1,
-                    inputs=[
-                        tolerance * tolerance,
-                        l2_tolerance_scale,
-                        solve_granularity,
-                        max_iterations,
-                        residual,
-                        iteration,
-                        condition,
-                    ],
-                )
-
         device = rheology_solver.device
         if device.is_capturing:
             with _ScopedDisableGC():
@@ -2272,45 +2825,266 @@ def _run_solver_loop(
                     res_l2,
                     res_linf,
                 )
-
-        iteration_and_condition.release()
     else:
-        solve_granularity = rheology_solver.solve_granularity if corrected_batch == 0 else corrected_batch
-        if acceleration is not None and solve_granularity % _NESTEROV_RESTART_INTERVAL != 0:
-            raise RuntimeError("Accelerated batches must end on a restart check")
-        host_tolerance_scale = (
-            l2_tolerance_scale
-            if rheology_solver.rheology.strain_environment_offsets is None
-            else l2_tolerance_scale.numpy()
-        )
-
-        # Round up like the graph path, so budgets below one batch still iterate.
-        for batch in range((max_iterations + solve_granularity - 1) // solve_granularity):
-            corrected_iterate(solve_granularity, checked_externally=False)
-
-            residual = rheology_solver.eval_residual()
-            if convergence is not None:
-                convergence.update(residual)
-            residual = residual.numpy()
-            res_l2, res_linf = _nonlinear_solver_result_norms(residual, host_tolerance_scale)
-
-            if verbose:
-                logger.info(
-                    "%s iteration #%s \t res(l2)=%s, res(linf)=%s",
-                    rheology_solver.name,
-                    (batch + 1) * solve_granularity,
-                    res_l2,
-                    res_linf,
-                )
-            if convergence is not None:
-                if int(np.min(convergence.status.numpy())) != 0:
-                    break
-            elif res_l2 < tolerance and res_linf < tolerance:
+        while True:
+            do_iteration_with_condition()
+            if int(condition.numpy()[0]) == 0:
                 break
+        if verbose:
+            residual = rheology_solver.eval_residual().numpy() if convergence is None else convergence.residual.numpy()
+            host_tolerance_scale = (
+                l2_tolerance_scale
+                if rheology_solver.rheology.strain_environment_offsets is None
+                else l2_tolerance_scale.numpy()
+            )
+            res_l2, res_linf = _nonlinear_solver_result_norms(residual, host_tolerance_scale)
+            logger.info(
+                "%s terminated after %s iterations with residuals %s, %s",
+                rheology_solver.name,
+                iteration_and_condition.numpy()[0],
+                res_l2,
+                res_linf,
+            )
+
+    iteration_and_condition.release()
 
     if convergence is not None:
         convergence.release()
 
+    return solve_graph
+
+
+@wp.kernel
+def _check_correction_due(
+    condition: wp.array[int],
+    t_star: wp.array[float],
+    phase: wp.array[int],
+    corrections: wp.array[int],
+    due_flag: wp.array[int],
+):
+    """First stage of the device trust-region schedule (one thread).
+
+    Waits two plain Gauss-Seidel batches before the first check so fast solves skip both spherical dominance
+    and hierarchy assembly. After each fired correction, doubles the stride up to 32 batches whenever
+    ``max_w t*[w] < 0.25`` and halves it symmetrically down to 1 whenever ``max_w t*[w] >= 0.25``. Raises
+    ``due_flag[0] = 1`` only on batches where a correction is eligible to fire so ``check_spherical_dominance``
+    is skipped during backoff intervals.
+    """
+    if condition[0] == 0:
+        due_flag[0] = 0
+        return
+    bseen = phase[0] + 1
+    phase[0] = bseen
+    if bseen < 2:
+        due_flag[0] = 0
+        return
+    stride = phase[1]
+    if stride <= 0:
+        stride = 1
+        phase[1] = stride
+    since = phase[2] + 1
+    if corrections[0] > 0 and since == 1:
+        max_t = float(0.0)
+        for w in range(t_star.shape[0]):
+            max_t = wp.max(max_t, t_star[w])
+        if max_t < 0.25:
+            stride = wp.min(stride * 2, 32)
+        else:
+            stride = wp.max(stride // 2, 1)
+        phase[1] = stride
+    phase[2] = since
+    if corrections[0] == 0 or since >= stride:
+        due_flag[0] = 1
+    else:
+        due_flag[0] = 0
+
+
+@wp.kernel
+def _finalize_correction_schedule(
+    due_flag: wp.array[int],
+    assembled: wp.array[int],
+    sph_dominant: wp.array[int],
+    phase: wp.array[int],
+    corrections: wp.array[int],
+    flags: wp.array[int],
+):
+    """Second stage of the device trust-region schedule: fire iff due and spherical residual dominates."""
+    if due_flag[0] != 0 and sph_dominant[0] != 0:
+        phase[2] = 0
+        flags[0] = 1
+        flags[1] = wp.where(assembled[0] == 0, 1, 0)
+        corrections[0] = corrections[0] + 1
+    else:
+        flags[0] = 0
+        flags[1] = 0
+
+
+def _run_corrected_solver_loop(
+    rheology_solver: _RheologySolver,
+    contact_solver: _ContactSolver,
+    max_iterations: int,
+    tolerance: float,
+    l2_tolerance_scale: float | wp.array,
+    use_graph: bool,
+    verbose: bool,
+    temporary_store: fem.TemporaryStore,
+    coarse_correction: PressureMultigrid,
+    environment_status: wp.array[int] | None = None,
+    acceleration: _NesterovAcceleration | None = None,
+):
+    """Projected Gauss-Seidel batches with the contact-aware coupled pressure correction between them.
+
+    Captured and uncaptured solves run the exact same device loop: batches of the restart interval, followed by the
+    residual check, stop test, and two-stage trust-region schedule (:func:`_check_correction_due` + gated spherical
+    dominance + :func:`_finalize_correction_schedule`). On its first fired correction the hierarchy assembles the fine
+    held stencil, rebuilds aggregation topology on device if cells changed, and builds the static coarse Galerkin
+    operators once for the solve; subsequent fired corrections reuse them. After each correction Nesterov iterates are
+    rebased onto the corrected state while preserving the warm momentum counter. A solve always ends on Gauss-Seidel
+    sweeps."""
+    device = rheology_solver.device
+    granularity = _NESTEROV_RESTART_INTERVAL
+    convergence = None
+    if tolerance > 0.0 and environment_status is not None:
+        convergence = _EnvironmentConvergence(environment_status, tolerance, l2_tolerance_scale, temporary_store)
+    batched = rheology_solver.rheology.strain_environment_offsets is not None
+    topology = coarse_correction.topology
+
+    # [iteration, condition, correct, assemble, corrections, batches_seen, stride, batches_since_corr, due]
+    loop_state = fem.borrow_temporary(temporary_store, shape=(9,), dtype=int, device=device)
+    loop_state.zero_()
+    loop_state[0:2].fill_(1)
+    iteration = loop_state[0:1]
+    condition = loop_state[1:2]
+    flags = loop_state[2:4]
+    correct_flag = loop_state[2:3]
+    assemble_flag = loop_state[3:4]
+    corrections = loop_state[4:5]
+    phase = loop_state[5:8]
+    due_flag = loop_state[8:9]
+    sweep_state = fem.borrow_temporary(temporary_store, shape=(2,), dtype=int, device=device)
+
+    def correct():
+        coarse_correction.correct(contact_solver)
+        if acceleration is not None:
+            acceleration.rebase()
+
+    def one_sweep_indexed():
+        if acceleration is not None:
+            acceleration.extrapolate_indexed(sweep_state)
+        contact_solver.solve()
+        rheology_solver.solve()
+        wp.launch(advance_loop_range, dim=1, inputs=[granularity, 1], outputs=[sweep_state], device=device)
+
+    def sweeps_and_schedule():
+        if device.is_capturing:
+            wp.launch(init_loop_range, dim=1, inputs=[0, granularity, 1], outputs=[sweep_state], device=device)
+            wp.capture_while(sweep_state[1:2], one_sweep_indexed)
+        else:
+            for k in range(granularity):
+                if acceleration is not None:
+                    acceleration.extrapolate(k - 1)
+                contact_solver.solve()
+                rheology_solver.solve()
+        residual = rheology_solver.eval_residual()
+        if acceleration is not None:
+            acceleration.check_restart(residual)
+        if convergence is not None:
+            convergence.update(residual)
+            wp.launch(
+                _update_environment_stop_condition,
+                dim=1,
+                inputs=[granularity, max_iterations, convergence.status, iteration, condition],
+                device=device,
+            )
+        elif not batched:
+            wp.launch(
+                update_condition,
+                dim=1,
+                inputs=[
+                    tolerance * tolerance,
+                    float(l2_tolerance_scale) * float(l2_tolerance_scale),
+                    granularity,
+                    max_iterations,
+                    residual,
+                    iteration,
+                    condition,
+                ],
+                device=device,
+            )
+        else:
+            wp.launch(
+                update_batched_condition,
+                dim=1,
+                inputs=[tolerance * tolerance, l2_tolerance_scale, granularity, max_iterations, residual, iteration,
+                        condition],
+                device=device,
+            )
+        wp.launch(
+            _check_correction_due,
+            dim=1,
+            inputs=[condition, coarse_correction.t_star],
+            outputs=[phase, corrections, due_flag],
+            device=device,
+        )
+
+        def check_sph():
+            coarse_correction.check_spherical_dominance(rheology_solver.delta_stress, residual, condition)
+
+        if device.is_capturing:
+            wp.capture_if(due_flag, check_sph)
+        elif int(due_flag.numpy()[0]) != 0:
+            check_sph()
+        wp.launch(
+            _finalize_correction_schedule,
+            dim=1,
+            inputs=[due_flag, coarse_correction.assembled, coarse_correction.sph_dominant],
+            outputs=[phase, corrections, flags],
+            device=device,
+        )
+
+    def batch():
+        sweeps_and_schedule()
+        wp.capture_if(assemble_flag, coarse_correction.assemble)
+        wp.capture_if(topology.changed, coarse_correction.rebuild_topology)
+        wp.capture_if(assemble_flag, coarse_correction.build_coarse_galerkin)
+        wp.capture_if(correct_flag, correct)
+
+    solve_graph = None
+    if use_graph:
+        if device.is_capturing:
+            with _ScopedDisableGC():
+                wp.capture_while(condition, batch)
+        else:
+            with _ScopedDisableGC():
+                with wp.ScopedCapture(force_module_load=False) as capture:
+                    wp.capture_while(condition, batch)
+            solve_graph = capture.graph
+            wp.capture_launch(solve_graph)
+    else:
+        while True:
+            sweeps_and_schedule()
+            state = loop_state.numpy()
+            if state[3] != 0:
+                coarse_correction.assemble()
+                if int(topology.changed.numpy()[0]) != 0:
+                    coarse_correction.rebuild_topology()
+                coarse_correction.build_coarse_galerkin()
+            if state[2] != 0:
+                correct()
+            if state[1] == 0:
+                break
+    if verbose and not device.is_capturing:
+        logger.info(
+            "%s with pressure correction stopped at iteration %s after %s corrections",
+            rheology_solver.name,
+            iteration.numpy()[0],
+            corrections.numpy()[0],
+        )
+
+    if convergence is not None:
+        convergence.release()
+    sweep_state.release()
+    loop_state.release()
     return solve_graph
 
 
@@ -2424,6 +3198,15 @@ def solve_rheology(
     else:
         contact_solver = _NodalContactSolver(momentum, collision, temporary_store, gates)
 
+    vel_free = None
+    cv_free = None
+    if rheology.pressure_levels >= 2 and rheology.node_ijk is not None and rheology.node_world is not None:
+        vel_free = fem.borrow_temporary_like(momentum.velocity, temporary_store)
+        wp.copy(vel_free, momentum.velocity)
+        if collision.rigidity_operator is not None and collision.collider_impulse.shape[0] > 0:
+            cv_free = fem.borrow_temporary_like(collision.collider_velocities, temporary_store)
+            wp.copy(cv_free, collision.collider_velocities)
+
     contact_solver.apply_initial_guess()
 
     delassus_operator = _DelassusOperator(rheology, momentum, delassus_scale, temporary_store)
@@ -2472,6 +3255,10 @@ def solve_rheology(
                 batch_tolerance_scales.release()
             if environment_status is not None:
                 environment_status.release()
+            if vel_free is not None:
+                vel_free.release()
+            if cv_free is not None:
+                cv_free.release()
             return None
 
         # linear solver as warmstart
@@ -2510,11 +3297,6 @@ def solve_rheology(
         rheology_solver = rheology_solver_class(delassus_operator, temporary_store, environment_gates=gates)
     rheology_solver.apply_initial_guess()
 
-    nesterov = None
-    if acceleration == "nesterov":
-        nesterov = _NesterovAcceleration(momentum, rheology, collision, gates, temporary_store)
-        nesterov.reset()
-
     multigrid = None
     if (
         rheology.pressure_levels >= 2
@@ -2522,6 +3304,9 @@ def solve_rheology(
         and rheology.node_world is not None
         and isinstance(rheology_solver, _GaussSeidelSolver)
     ):
+        # The aggregation is kept across solves with the solver's strain matrix (one persistent object per solver;
+        # rebuilt on the device when the cells change); the numeric layer is assembled lazily at the first correction
+        topology = cached_topology(rheology.strain_mat, int(rheology.stress.shape[0]), rheology.pressure_levels, device)
         multigrid = PressureMultigrid(
             delassus_operator,
             collision,
@@ -2531,7 +3316,32 @@ def solve_rheology(
             rheology.pressure_levels,
             temporary_store,
             active=rheology.node_active,
+            environment_status=environment_status,
+            velocity_offsets=momentum.velocity_environment_offsets,
+            topology=topology,
+            contact_solver=contact_solver,
+            environment_gates=gates,
         )
+        multigrid.prepare()
+        multigrid.reproject_warmstart(contact_solver, vel_free=vel_free, cv_free=cv_free)
+    if vel_free is not None:
+        vel_free.release()
+    if cv_free is not None:
+        cv_free.release()
+
+    nesterov = None
+    if acceleration == "nesterov":
+        nesterov = _NesterovAcceleration(
+            momentum,
+            rheology,
+            collision,
+            gates,
+            temporary_store,
+            active_contacts=getattr(contact_solver, "active_contacts", None),
+            active_col_count=getattr(contact_solver, "active_col_count", None),
+            col_stride=getattr(contact_solver, "active_col_stride", 0),
+        )
+        nesterov.reset()
 
     solve_graph = _run_solver_loop(
         rheology_solver,

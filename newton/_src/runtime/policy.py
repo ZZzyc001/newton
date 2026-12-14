@@ -21,6 +21,7 @@ from .introspector import SceneDescriptor
 PriorityMode = Literal["realtime", "balanced", "high_fidelity"]
 
 __all__ = [
+    "PRESSURE_CHECK_BATCH",
     "PriorityMode",
     "UserPreference",
     "DiscretizationPlan",
@@ -30,6 +31,10 @@ __all__ = [
     "ExecutionPlan",
     "PolicySynthesizer",
 ]
+
+PRESSURE_CHECK_BATCH = 5
+"""Sweeps per convergence-check batch in ``SolverImplicitMPM`` (mirrors ``solve_rheology._GRAPH_SOLVE_GRANULARITY``
+without importing Warp)."""
 
 
 @dataclass(frozen=True)
@@ -50,11 +55,12 @@ class UserPreference:
         capacity_override: Explicit capacity requests (``max_contacts``, ``max_particles``,
             ``max_constraints``, ``nconmax``, ``njmax``).
         iteration_scale: Multiplier on the engine-chosen rigid iteration count (>= 1 refines).
-        pressure_vcycle: Opt-in contact-aware pressure V-cycle on the MPM Gauss-Seidel route (every scale). Its step is
-            bounded by the one-sided wall curvature (v1.3 Phase 1.5 Track B: the bilateral wall projection had read
-            almost no curvature along pulling wall modes, and the rigid-liquid scenes of P1.2 R3 exploded with it; none
-            does now). Still off by default: on, a hidden dam-break split falls to FAIL (volume inflation) and the
-            multi-scale floating-body split stays FAIL (Phase 1.5 B R2, ARC 9633898 / 9634211; KNOWN_ISSUES C2).
+        pressure_vcycle: Contact-aware multilevel pressure correction on the MPM projected Gauss-Seidel route (default
+            on, every scale; ``False`` restores the plain Gauss-Seidel route and its Gauss-Seidel-rate iteration cap).
+            Whether a scene carries coarse levels and which cap it takes is decided per scene from its cell spans by
+            ``mpm_builder.pressure_iteration_budget``; within a solve, a coupled contact-reprojected multilevel
+            correction runs between batches of sweeps while the solve continues
+            (``solve_rheology._correction_schedule``).
     """
 
     priority: PriorityMode = "balanced"
@@ -69,7 +75,7 @@ class UserPreference:
     capacity_scale: float = 1.0
     capacity_override: Optional[Dict[str, Any]] = None
     iteration_scale: float = 1.0
-    pressure_vcycle: bool = False
+    pressure_vcycle: bool = True
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ class DiscretizationPlan:
 
 @dataclass(frozen=True)
 class PreconditionerPlan:
-    mpm_solver: str  # "coarse_voxel_vcycle_pcg" | "colored_gs" | "colored_gs_vcycle" (opt-in) | "none"
+    mpm_solver: str  # "colored_gs_vcycle" (default) | "colored_gs" (UserPreference.pressure_vcycle=False) | "none"
     elastic_precond: str  # "morton_sa_amg_gpu" | "mas_rbm_gpu" | "none"
     elastic_sa_omega: float
     elastic_max_precond_reuse: int
@@ -172,23 +178,18 @@ class PolicySynthesizer:
         else:
             p2g_mode = "none"
 
-        # 2. Native-hierarchy preconditioner selection (the label selects the iteration-cap formula of the Gauss-Seidel
-        #    route; the particle-count switch is KNOWN_ISSUES C2, kept until the opt-in V-cycle replaces it)
+        # 2. Native-hierarchy preconditioner selection: one MPM route at every scale (no particle-count or priority
+        #    switch); the builder derives each scene's coarse levels and iteration cap from its cell spans
         if "mpm" in domains:
             if p.pressure_vcycle:
                 mpm_solver = "colored_gs_vcycle"
                 rationale["preconditioner.mpm"] = (
-                    "Opt-in: projected colored Gauss-Seidel + contact-aware pressure V-cycle (2x2x2 aggregation of the "
-                    "P0 strain cells, levels from the fluid extent) at every scale."
+                    "Projected colored Gauss-Seidel + contact-aware coupled multilevel pressure correction between "
+                    "batches (levels and cap from the scene's cell spans)."
                 )
             else:
-                large = desc.num_particles >= 10_000 or p.priority == "high_fidelity"
-                mpm_solver = "coarse_voxel_vcycle_pcg" if large else "colored_gs"
-                rationale["preconditioner.mpm"] = (
-                    "Coarse-Voxel 2-Level V-Cycle PCG exploits native 1^3->2^3 voxel hierarchy."
-                    if mpm_solver == "coarse_voxel_vcycle_pcg"
-                    else "Small grid -> local Colored GS smoother."
-                )
+                mpm_solver = "colored_gs"
+                rationale["preconditioner.mpm"] = "Opt-out: plain projected colored Gauss-Seidel at the Gauss-Seidel-rate cap."
         else:
             mpm_solver = "none"
 

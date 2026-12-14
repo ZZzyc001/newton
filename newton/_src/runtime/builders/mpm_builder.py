@@ -7,8 +7,9 @@
 ``continuum_boundary_recipe`` are pure Python; ``make_config``, ``set_projection_particles``
 and ``instantiate_implicit_mpm`` import Warp / Newton lazily.
 
-Every route takes the Krylov pressure budget of ``pressure_iteration_budget`` (tolerance from
-``UserPreference.conservation_tol``); the grid cell follows from the particle spacing only. The standalone and rigid + MPM
+Every route takes the pressure budget of ``pressure_iteration_budget`` (tolerance from ``UserPreference.conservation_tol``;
+Gauss-Seidel-rate cap on the projected Gauss-Seidel routes, Krylov-rate cap on the tri-media route); the grid cell follows
+from the particle spacing only. The standalone and rigid + MPM
 routes add the v1.1 boundary treatment (``continuum_boundary_recipe``): in-step swept wall push-back with single-source
 impulse booking, the thin-wall transfer mask and, for liquids, the implicit density projection (IDP) whose tolerance is
 the one-particle volume-fraction quantum and whose iteration cap is the Krylov bound of the grid Poisson operator; native
@@ -24,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..policy import PRESSURE_CHECK_BATCH
 from . import continuum_geometry
 from . import legacy_calibration as LC
 from . import routing
@@ -42,6 +44,7 @@ __all__ = [
     "mpm_recipe",
     "pressure_iteration_budget",
     "pressure_vcycle_levels",
+    "seeding_height_m",
     "set_projection_particles",
     "stencil_halo_cells",
     "voxel_size_m",
@@ -107,6 +110,19 @@ def fluid_reference_scales(md: Any, dx: float) -> Tuple[float, float]:
     return float(np.max(hi - lo)), float(v_ref)
 
 
+# PRESSURE_CHECK_BATCH is imported from runtime.policy (mirrors solve_rheology._GRAPH_SOLVE_GRANULARITY).
+
+
+def seeding_height_m(md: Any) -> float:
+    """Vertical extent [m] of the fluid seeding boxes (the depth of the seeded liquid; 0 without fluids)."""
+    boxes = [b for fl in md.fluids for b in fl.seeding_boxes()]
+    if not boxes:
+        return 0.0
+    lo = min(float(b[0][2]) for b in boxes)
+    hi = max(float(b[1][2]) for b in boxes)
+    return max(0.0, hi - lo)
+
+
 def pressure_vcycle_levels(n_cells: float) -> int:
     """Levels of the pressure V-cycle: 2 x 2 x 2 aggregation until one aggregate spans the fluid extent of ``n_cells``
     cells (``ceil(log2 n) + 1``; 0 below two cells, where there is nothing to coarsen)."""
@@ -128,34 +144,33 @@ def pressure_iteration_budget(
     z_ratio: Optional[float] = None,
     rheology_solver: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Pressure tolerance and iteration cap of the implicit MPM solve.
+    """Pressure tolerance, iteration cap and pressure-correction levels of the implicit MPM solve.
 
     ``tol_p = conservation_tol / max(1, Z)`` keeps the interface momentum residual of an impedance ratio ``Z``
-    within the conservation tolerance. The cap is the Krylov bound ``k = ceil(0.5 sqrt(kappa) ln(2 r0 / tol_p))``
-    times ``iteration_scale``, with ``sqrt(kappa) = 2 n / pi`` of the grid Poisson operator over ``n = L_f / dx``
-    cells and the initial residual ``r0 = min(1, v_ref dt / dx)`` (cell CFL number); the device convergence check
-    still stops earlier. The two-level coarse-voxel correction preconditions only the Krylov stages of the rheology
-    solve, so the Gauss-Seidel bound is kept for every preconditioner. A dynamic piston closing a confined
-    column adds its rigid mode to the pressure operator with the added-mass weight ``Z``, which scales the
-    condition number by ``1 + Z`` (``confined_piston``). ``Z`` is the interface added-mass ratio ``z_ratio`` of the
-    coupling recipe when given, else the descriptor's impedance ratio.
+    within the conservation tolerance (``Z``: the interface added-mass ratio ``z_ratio`` of the coupling recipe when given,
+    else the descriptor's impedance ratio). Over the fluid extent of ``n = L_f / dx`` cells (``L_f`` from
+    ``fluid_reference_scales``) with the initial residual ``r0 = min(1, v_ref dt / dx)`` (cell CFL number):
 
-    The rheology solve iterates nonlinear Gauss-Seidel sweeps (Krylov stages are restricted to solids without
-    contacts), so the cap follows the smoother actually used (``rheology_solver``, the plan's ``mpm_solver``):
-
-    - ``"colored_gs"`` (plain colored Gauss-Seidel): the sweep contracts the lowest Poisson mode by the Gauss-Seidel
-      spectral radius ``rho = cos^2(pi / n) ~ 1 - (pi / n)^2`` (``kappa / 4 = (n / pi)^2`` sweeps per e-fold), so
-      ``k = ceil((n / pi)^2 (1 + Z)_{confined} ln(r0 / tol_p))``; the Krylov-rate bound below under-resolves the pressure of
-      small scenes on this path (v1.1 A/B job 9609433: a floating box in a 10-cell tank sank at the Krylov cap and
-      floated at the Gauss-Seidel one);
-    - the two-level coarse-voxel correction (``"coarse_voxel_vcycle_pcg"``) removes the low modes at the coarse level,
-      so the per-sweep contraction is mesh-independent and the Krylov-rate bound above is kept;
-    - ``"colored_gs_vcycle"`` (opt-in, ``UserPreference.pressure_vcycle``): the contact-aware pressure V-cycle in
-      every batch of sweeps removes the smooth pressure modes on its aggregation hierarchy (``pressure_vcycle_levels``),
-      so the sweeps only resolve local modes and the active set; the Krylov-rate bound is kept at every scale. Its
-      coarse operator leaves dynamic-body contacts free (their inertia is not in it), so the rigid mode of a dynamic
-      piston confining the column (``confined_piston``) is not corrected: such scenes keep the Gauss-Seidel rate
-      (with its ``1 + Z`` factor).
+    - The rheology solve iterates projected colored Gauss-Seidel sweeps. A sweep contracts the lowest pressure mode of the
+      span by the Gauss-Seidel spectral radius ``cos^2(pi / n) ~ 1 - (pi / n)^2`` (``(n / pi)^2`` sweeps per e-fold), times
+      ``1 + Z`` when a dynamic piston closes the column (``confined_piston``: its rigid mode joins the pressure operator
+      with the added-mass weight ``Z``), so the cap is the Gauss-Seidel bound
+      ``k = ceil((n / pi)^2 (1 + Z)_confined ln(r0 / tol_p)) * iteration_scale``; the device convergence check stops earlier.
+      Every Gauss-Seidel route takes this cap: the pressure correction (``"colored_gs_vcycle"``, the default) can shorten a
+      solve only by converging it earlier, never by a lower cap (v1.1 A/B job 9609433: a floating box in a 10-cell tank
+      sank at the former Krylov-rate cap and floated at this one).
+    - ``"colored_gs_vcycle"`` (default) carries the contact-aware multilevel pressure correction on
+      ``pressure_vcycle_levels(n)`` levels (2 x 2 x 2 aggregation until one aggregate spans the extent) uniformly
+      across both liquid and granular continua, gated at runtime on spherical residual dominance
+      (``2 ||r_sph||^2 >= ||r||^2``) so deviatoric-dominated sweeps retain uninterrupted momentum while spherical
+      compression stalls receive coarse correction. When no continuum cell lies at least ``PRESSURE_CHECK_BATCH`` cells
+      below a free surface (``n_D = H_f / dx < PRESSURE_CHECK_BATCH``, the seeding height; a column closed by a dynamic
+      piston has no free surface: ``n_D = n``), the sweeps of the first batch already carry a pressure change across
+      the whole span (one cell per sweep) before the first convergence check, so no coarse level carries anything the
+      batch has not, and the scene takes no levels (levels 0: no correction recorded in its solve). ``"colored_gs"``
+      (opt-out, ``UserPreference.pressure_vcycle = False``) runs the plain sweeps (levels 0).
+    - Without a rheology solver label (the tri-media route) the Krylov-rate bound
+      ``ceil(0.5 sqrt(kappa) ln(2 r0 / tol_p))``, ``sqrt(kappa) = 2 n / pi``, is kept, without a correction.
     """
     if z_ratio is None:
         z_ratio = float(getattr(desc, "impedance_ratio_Z", 0.0) or 0.0)
@@ -169,17 +184,18 @@ def pressure_iteration_budget(
     if confined_piston:
         sqrt_kappa *= math.sqrt(1.0 + z_ratio)
     r0 = min(1.0, v_ref * float(dt_mpm) / float(dx))
-    # The V-cycle's coarse operator holds collider nodes as fixed walls: it cannot correct the rigid mode of a dynamic
-    # piston confining the column, which therefore keeps the Gauss-Seidel rate (confined scenes only)
-    gs_rate = rheology_solver == "colored_gs" or (rheology_solver == "colored_gs_vcycle" and confined_piston)
-    if gs_rate:
+    gs_route = rheology_solver in ("colored_gs", "colored_gs_vcycle")
+    if gs_route:
         k = math.ceil((0.5 * sqrt_kappa) ** 2 * math.log(max(1.0, r0 / tol_p)))
     else:
         k = math.ceil(0.5 * sqrt_kappa * math.log(max(1.0, 2.0 * r0 / tol_p)))
     k = max(1, int(math.ceil(k * max(1.0, float(pref.iteration_scale)))))
-    levels = pressure_vcycle_levels(n_cells) if rheology_solver == "colored_gs_vcycle" else 0
+    n_dirichlet = n_cells if confined_piston else max(1.0, seeding_height_m(md) / float(dx))
+    levels = 0
+    if rheology_solver == "colored_gs_vcycle" and n_dirichlet >= PRESSURE_CHECK_BATCH:
+        levels = pressure_vcycle_levels(n_cells)
     return {"tolerance": float(tol_p), "max_iterations": k, "n_cells": n_cells, "r0": r0, "v_ref": v_ref,
-            "rheology_solver": rheology_solver, "pressure_levels": levels}
+            "rheology_solver": rheology_solver, "pressure_levels": levels, "n_dirichlet": n_dirichlet}
 
 
 def fixed_grid_padding_m(dx: float) -> float:
@@ -401,7 +417,9 @@ def make_config(engine: Any, recipe: Dict[str, Any]) -> Any:
     if plan is not None:
         # ColoredBlockGatherP2G needs a dense grid and is not on the step path; the fem gather is order-independent
         want_colored_p2g = False
-        want_coarse_precond = str(plan.preconditioner.mpm_solver) == "coarse_voxel_vcycle_pcg"
+        # The coarse-voxel Krylov preconditioner of the rheology solver only serves Krylov solver stages, which the MPM
+        # routes do not take (KNOWN_ISSUES C1); no plan selects it
+        want_coarse_precond = False
         if hasattr(mc, "use_colored_p2g"):
             mc.use_colored_p2g = bool(want_colored_p2g)
         if hasattr(mc, "use_coarse_voxel_precond"):

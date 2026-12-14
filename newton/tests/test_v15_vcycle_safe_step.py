@@ -10,7 +10,8 @@ separates. Checks:
   modes), so the step ``r.d / d.A d`` never raises the true energy while the bilateral step can;
 - the feasible clamp keeps the pressure in ``[p_min, p_max]`` and the rescaled step still lowers the energy;
 - closed cavities: the constant mode is removed from the direction (zero mean), open worlds keep it;
-- Warp (when installed): ``one_sided_curvature``, ``feasible_step`` and ``remove_closed_constant_mode`` match the twin.
+- Warp (when installed): the correction's ``curvature_tiles`` (one-sided curvature and the safe-step bisection),
+  ``feasible_step_tiles`` and ``remove_closed_constant_mode`` match the twin.
 """
 
 from __future__ import annotations
@@ -112,16 +113,14 @@ class TestOneSidedStep(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_WARP, "warp not installed")
-class TestTrackBKernels(unittest.TestCase):
-    def test_kernels_match_twin(self):
+class TestCorrectionKernels(unittest.TestCase):
+    """The correction's step kernels (``curvature_tiles`` / ``_bracket_update``, ``feasible_step_tiles``,
+    ``remove_closed_constant_mode``) against the column twin."""
+
+    def _column(self, n, closed, rng):
         import warp as wp
 
-        from newton._src.solvers.implicit_mpm import pressure_multigrid as pm
-        from newton._src.solvers.implicit_mpm.rheology_solver_kernels import YieldParamVec, vec6
-
-        rng = np.random.default_rng(11)
-        n = 6
-        b, inv_m, normal = column(n, closed=True, rng=rng)
+        b, inv_m, normal = column(n, closed=closed, rng=rng)
         # transposed strain matrix rows (velocity node -> strain nodes), blocks as vec3 along x
         offsets, columns, values = [0], [], []
         for v in range(n + 1):
@@ -131,75 +130,135 @@ class TestTrackBKernels(unittest.TestCase):
                     values.append([b[j, v], 0.0, 0.0])
             offsets.append(len(columns))
         dev = "cpu"
-        wo = wp.array(offsets, dtype=int, device=dev)
-        wc = wp.array(columns, dtype=int, device=dev)
-        wv = wp.array(np.array(values, dtype=np.float32), dtype=wp.vec3, device=dev)
-        active = wp.ones(n, dtype=int, device=dev)
-        nrm = np.stack([normal, np.zeros(n + 1), np.zeros(n + 1)], axis=1).astype(np.float32)
-        normals = wp.array(nrm, dtype=wp.vec3, device=dev)
-        x = rng.standard_normal(n).astype(np.float32)
-        terms = wp.zeros(n + 1, dtype=float, device=dev)
-        no_capacity = wp.zeros(n + 1, dtype=float, device=dev)
-        vel_world = wp.zeros(n + 1, dtype=int, device=dev)
-        unit = wp.ones(1, dtype=float, device=dev)
-        wp.launch(pm.one_sided_curvature, dim=n + 1,
-                  inputs=[wo, wc, wv, active, wp.array(inv_m.astype(np.float32), dtype=float, device=dev), normals,
-                          no_capacity, vel_world, unit, wp.array(x, dtype=float, device=dev)],
-                  outputs=[terms], device=dev)
-        expect = one_sided_curvature(b, inv_m, normal, x.astype(np.float64))
-        self.assertAlmostEqual(float(terms.numpy().sum()), expect, delta=1e-4 * max(1.0, expect))
-        # A wall whose holding impulse covers the pull stays projected (the bilateral curvature)
-        big = wp.full(n + 1, 1.0e9, dtype=float, device=dev)
-        wp.launch(pm.one_sided_curvature, dim=n + 1,
-                  inputs=[wo, wc, wv, active, wp.array(inv_m.astype(np.float32), dtype=float, device=dev), normals,
-                          big, vel_world, unit, wp.array(x, dtype=float, device=dev)],
-                  outputs=[terms], device=dev)
-        held = bilateral_curvature(b, inv_m, normal, x.astype(np.float64))
-        self.assertAlmostEqual(float(terms.numpy().sum()), held, delta=1e-4 * max(1.0, held))
+        arrays = {
+            "to": wp.array(offsets, dtype=int, device=dev),
+            "tc": wp.array(columns, dtype=int, device=dev),
+            "tv": wp.array(np.array(values, dtype=np.float32), dtype=wp.vec3, device=dev),
+            "inv": wp.array(inv_m.astype(np.float32), dtype=float, device=dev),
+            "normal": wp.array(np.stack([normal, np.zeros(n + 1), np.zeros(n + 1)], axis=1).astype(np.float32),
+                               dtype=wp.vec3, device=dev),
+            "kind": wp.array((normal != 0.0).astype(np.int32), dtype=int, device=dev),
+        }
+        return b, inv_m, normal, arrays
 
+    def _curvature(self, arrays, n, x, capacity, mode, step, re=1.0, lo=0.0, hi=0.0):
+        import warp as wp
+
+        from newton._src.solvers.implicit_mpm import pressure_multigrid as pm
+
+        dev = "cpu"
+        nv = n + 1
+        empty_i = wp.empty(0, dtype=int, device=dev)
+        out = {k: wp.array([v], dtype=float, device=dev) for k, v in (("curv", 0.0), ("lo", lo), ("hi", hi), ("a", step))}
+        wp.launch(
+            pm.curvature_tiles,
+            dim=(1, 1, 1),
+            inputs=[mode, 1, empty_i, 0, nv, wp.zeros(nv, dtype=int, device=dev), arrays["to"], arrays["tc"],
+                    arrays["tv"], wp.ones(n, dtype=int, device=dev), arrays["inv"], arrays["normal"], arrays["kind"],
+                    wp.full(nv, -1, dtype=int, device=dev), wp.zeros(nv, dtype=wp.spatial_vector, device=dev),
+                    wp.zeros(1, dtype=wp.spatial_vector, device=dev), wp.array(capacity, dtype=float, device=dev),
+                    wp.array(x.astype(np.float32), dtype=float, device=dev), wp.array([re], dtype=float, device=dev)],
+            outputs=[wp.zeros(3, dtype=float, device=dev), out["curv"], out["lo"], out["hi"], out["a"]],
+            block_dim=1,
+            device=dev,
+        )
+        return {k: float(v.numpy()[0]) for k, v in out.items()}
+
+    def test_one_sided_curvature_matches_twin(self):
+        rng = np.random.default_rng(11)
+        n = 6
+        b, inv_m, normal, arrays = self._column(n, True, rng)
+        x = rng.standard_normal(n)
+        # No holding impulse: a pulled wall opens (the one-sided twin)
+        got = self._curvature(arrays, n, x, np.zeros(n + 1, np.float32), 0, 1.0)["curv"]
+        expect = one_sided_curvature(b, inv_m, normal, x)
+        self.assertAlmostEqual(got, expect, delta=1e-4 * max(1.0, expect))
+        # A holding impulse covering the pull keeps the wall projected (the bilateral curvature)
+        got = self._curvature(arrays, n, x, np.full(n + 1, 1.0e9, np.float32), 0, 1.0)["curv"]
+        held = bilateral_curvature(b, inv_m, normal, x)
+        self.assertAlmostEqual(got, held, delta=1e-4 * max(1.0, held))
+
+    def test_bisection_closes_on_the_largest_safe_step(self):
+        """The floor holds a pull up to its impulse: the curvature jumps when the step opens it. The device bisection
+        (first bracket from the bilateral step, then ``_STEP_BISECTIONS`` halvings) ends on a safe step within its bracket
+        resolution of the largest safe step found by a fine scan of the twin."""
+        from newton._src.solvers.implicit_mpm import pressure_multigrid as pm
+
+        rng = np.random.default_rng(5)
+        n = 5
+        b, inv_m, normal, arrays = self._column(n, False, rng)
+        pull = np.zeros(n)
+        pull[0] = -1.0  # tension in the floor cell pulls the floor node off the wall
+        r = 1.0
+        g0 = (b.T @ pull)[0]
+        capacity = np.zeros(n + 1, np.float32)
+        held_k = bilateral_curvature(b, inv_m, normal, pull)
+        open_k = one_sided_curvature(b, inv_m, normal, pull)
+        self.assertLess(held_k, open_k)
+        t_open = 0.6 * r / held_k  # the floor opens below the bilateral step
+        capacity[0] = float(np.sqrt(2.0 / 3.0) * normal[0] * g0 * t_open)
+
+        def curvature(t):
+            return held_k if np.sqrt(2.0 / 3.0) * normal[0] * g0 * t <= capacity[0] else open_k
+
+        ts = np.linspace(0.0, r / held_k, 200001)[1:]
+        safe = ts[np.array([t * curvature(t) <= r for t in ts])]
+        largest = float(safe.max())
+        state = {"a": r / held_k, "lo": 0.0, "hi": 0.0}
+        for k in range(pm._STEP_BISECTIONS + 1):
+            mode = 1 if k == 0 else 2
+            state = self._curvature(arrays, n, pull, capacity, mode, state["a"], re=r, lo=state["lo"], hi=state["hi"])
+        lo, hi = state["lo"], state["hi"]
+        self.assertLessEqual(lo * curvature(lo), r * (1.0 + 1e-5))
+        self.assertLessEqual(lo, largest * (1.0 + 1e-5))
+        self.assertGreaterEqual(lo, largest - (hi - lo) - 1e-6 * largest)
+        self.assertLessEqual(hi - lo, (r / held_k) / 2**pm._STEP_BISECTIONS + 1e-6)
+
+    def test_feasible_clamp_and_closed_mode(self):
+        import warp as wp
+
+        from newton._src.solvers.implicit_mpm import pressure_multigrid as pm
+        from newton._src.solvers.implicit_mpm.rheology_solver_kernels import YieldParamVec, vec6
+
+        rng = np.random.default_rng(2)
+        dev = "cpu"
+        n = 6
         world = wp.zeros(n, dtype=int, device=dev)
+        active = wp.ones(n, dtype=int, device=dev)
         s = rng.uniform(0.0, 1.0, size=n).astype(np.float32)
         stress = wp.array(np.concatenate([s[:, None], np.zeros((n, 5), np.float32)], axis=1), dtype=vec6, device=dev)
         yp = np.zeros((n, 6), np.float32)
         yp[:, 0] = 1.0e6  # p_max
         yp[:, 1] = 0.05  # tensile bound: p_min = -0.05
         step = wp.zeros(n, dtype=float, device=dev)
-        re = wp.array([10.0], dtype=float, device=dev)
-        curv = wp.array([1.0], dtype=float, device=dev)
-        alpha = wp.zeros(1, dtype=float, device=dev)
-        wp.launch(pm.initial_step, dim=1, inputs=[re, curv], outputs=[alpha], device=dev)
-        self.assertAlmostEqual(float(alpha.numpy()[0]), 10.0)  # the bilateral minimum r.e / e.A e
-        alpha.fill_(2.0)
+        rd = wp.zeros(1, dtype=float, device=dev)
+        r = wp.array(np.ones(n, np.float32), dtype=float, device=dev)
         e = wp.array(-np.ones(n, np.float32), dtype=float, device=dev)
-        wp.launch(pm.feasible_step, dim=n,
-                  inputs=[active, world, e, alpha, stress, wp.array(yp, dtype=YieldParamVec, device=dev)],
-                  outputs=[step], device=dev)
-        # alpha = 2; the step -2 is clamped to p_min - s
-        np.testing.assert_allclose(step.numpy(), np.maximum(-2.0, -0.05 - s), atol=1e-6)
+        offsets = wp.array([0, n], dtype=int, device=dev)
+        wp.launch(pm.feasible_step_tiles, dim=(1, 1, 1),
+                  inputs=[1, offsets, 1, active, world, e, wp.array([2.0], dtype=float, device=dev), stress,
+                          wp.array(yp, dtype=YieldParamVec, device=dev), r],
+                  outputs=[step, wp.zeros(3, dtype=float, device=dev), rd], block_dim=1, device=dev)
+        expect = np.maximum(-2.0, -0.05 - s)
+        np.testing.assert_allclose(step.numpy(), expect, atol=1e-6)
+        self.assertAlmostEqual(float(rd.numpy()[0]), float(expect.sum()), delta=1e-5)
 
         xs = wp.array(np.array([1.0, 2.0, 3.0, 6.0, 0.0, 0.0], np.float32), dtype=float, device=dev)
         total = wp.array([12.0], dtype=float, device=dev)
         count = wp.array([4.0], dtype=float, device=dev)
         act4 = wp.array([1, 1, 1, 1, 0, 0], dtype=int, device=dev)
-        # Safe-step bisection: the bracket closes on the largest step with alpha * curvature(alpha) <= r.e
-        lo = wp.zeros(1, dtype=float, device=dev)
-        hi = wp.zeros(1, dtype=float, device=dev)
-        a = wp.array([2.0], dtype=float, device=dev)
-        r_e = wp.array([1.0], dtype=float, device=dev)
-        for k in range(12):
-            trial = float(a.numpy()[0])
-            c = 0.25 if trial <= 1.0 else 2.0  # curvature jumps when a wall opens past alpha = 1
-            wp.launch(pm.bracket_step, dim=1, inputs=[r_e, wp.array([c], dtype=float, device=dev), int(k == 0)],
-                      outputs=[lo, hi, a], device=dev)
-        self.assertLessEqual(float(lo.numpy()[0]), 1.0)
-        self.assertGreater(float(lo.numpy()[0]), 0.99)
-        for dirichlet, expect_x in ((0.0, [-2.0, -1.0, 0.0, 3.0, 0.0, 0.0]), (1.0, [1.0, 2.0, 3.0, 6.0, 0.0, 0.0])):
+        cases = (
+            (0.0, 0.0, [-2.0, -1.0, 0.0, 3.0, 0.0, 0.0]),  # closed static cavity: zero mean
+            (1.0, 0.0, [1.0, 2.0, 3.0, 6.0, 0.0, 0.0]),  # a free surface: kept
+            (0.0, 3.0, [1.0, 2.0, 3.0, 6.0, 0.0, 0.0]),  # a movable boundary (body nodes): kept
+        )
+        for dirichlet, rigid, expect_x in cases:
             xx = wp.clone(xs)
             wp.launch(pm.remove_closed_constant_mode, dim=6,
-                      inputs=[act4, world, total, count, wp.array([dirichlet], dtype=float, device=dev)],
+                      inputs=[act4, world, total, count, wp.array([dirichlet], dtype=float, device=dev),
+                              wp.array([rigid], dtype=float, device=dev)],
                       outputs=[xx], device=dev)
             np.testing.assert_allclose(xx.numpy(), expect_x, atol=1e-6)
-
 
 if __name__ == "__main__":
     unittest.main()

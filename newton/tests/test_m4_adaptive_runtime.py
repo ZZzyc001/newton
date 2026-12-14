@@ -156,9 +156,11 @@ class TestM4AdaptiveRuntime(unittest.TestCase):
             self.pol.UserPreference(),
         )
         self.assertEqual(plan_small.discretization.mpm_p2g_mode, "fem_gather")  # no particle-count switch
-        self.assertEqual(plan_b.preconditioner.mpm_solver, "coarse_voxel_vcycle_pcg")
-        plan_v = self.pol.PolicySynthesizer.synthesize(desc_b, self.pol.UserPreference(pressure_vcycle=True))
-        self.assertEqual(plan_v.preconditioner.mpm_solver, "colored_gs_vcycle")  # opt-in V-cycle route
+        # One MPM route at every scale (no particle-count switch); the opt-out restores plain sweeps
+        self.assertEqual(plan_b.preconditioner.mpm_solver, "colored_gs_vcycle")
+        self.assertEqual(plan_small.preconditioner.mpm_solver, "colored_gs_vcycle")
+        plan_v = self.pol.PolicySynthesizer.synthesize(desc_b, self.pol.UserPreference(pressure_vcycle=False))
+        self.assertEqual(plan_v.preconditioner.mpm_solver, "colored_gs")
 
         # Verify ExecutionPlan JSON serialization round-trip
         parsed = json.loads(plan_b.to_json())

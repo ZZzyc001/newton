@@ -381,7 +381,7 @@ class TestVCycleCapacityAndSchedule(unittest.TestCase):
         _, res_plain = solve_column_schedule(2, 12, "none")
         self.assertLess(res_mid, 0.25 * res_plain)
 
-    def test_vcycle_route_is_opt_in_and_uniform_across_scales(self):
+    def test_vcycle_route_is_default_and_uniform_across_scales(self):
         import importlib
         import importlib.util
         import sys
@@ -399,18 +399,23 @@ class TestVCycleCapacityAndSchedule(unittest.TestCase):
         pol = importlib.import_module(f"{pkg}.runtime.policy")
         intro = importlib.import_module(f"{pkg}.runtime.introspector")
         mb = importlib.import_module(f"{pkg}.runtime.builders.mpm_builder")
-        default, opt_in = set(), set()
+        default, opt_out = set(), set()
         for n_p in (2_000, 9_999, 10_000, 50_000, 500_000):
             desc = intro.SceneIntrospector.inspect_arrays(
                 domains_present=("mpm",), num_particles=n_p, fluid_density_kg_m3=1000.0, fluid_volume_m3=0.01,
             )
-            default.add(pol.PolicySynthesizer.synthesize(desc, pol.UserPreference()).preconditioner.mpm_solver)
-            pref = pol.UserPreference(pressure_vcycle=True)
-            opt_in.add(pol.PolicySynthesizer.synthesize(desc, pref).preconditioner.mpm_solver)
-        # Opt-in: one route at every scale. Default: the v1.2 cap route (KNOWN_ISSUES C2: the V-cycle is off after the
-        # v1.3 R3 rigid-liquid explosions; the particle-count switch stays until it can replace it)
-        self.assertEqual(opt_in, {"colored_gs_vcycle"})
-        self.assertEqual(default, {"colored_gs", "coarse_voxel_vcycle_pcg"})
+            for prio in ("realtime", "balanced", "high_fidelity"):
+                pref = pol.UserPreference(priority=prio)
+                default.add(pol.PolicySynthesizer.synthesize(desc, pref).preconditioner.mpm_solver)
+                pref = pol.UserPreference(priority=prio, pressure_vcycle=False)
+                opt_out.add(pol.PolicySynthesizer.synthesize(desc, pref).preconditioner.mpm_solver)
+        # v1.3 Phase 1.7: one route at every scale by default (the 10_000 particle switch of KNOWN_ISSUES C2 is gone);
+        # the opt-out restores plain sweeps
+        self.assertEqual(default, {"colored_gs_vcycle"})
+        self.assertEqual(opt_out, {"colored_gs"})
+        policy_src = (src / "runtime" / "policy.py").read_text()
+        self.assertNotIn("10_000", policy_src)
+        self.assertNotIn("coarse_voxel_vcycle_pcg", policy_src)
         self.assertEqual([mb.pressure_vcycle_levels(n) for n in (1, 2, 3, 4, 5, 8, 9, 64)], [0, 2, 3, 3, 4, 4, 5, 7])
 
 
